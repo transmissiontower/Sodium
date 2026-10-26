@@ -92,6 +92,9 @@ void platform_init(void) {
     arm_uart_puts("  Initializing virtio-blk\n");
     virtio_blk_init();
 
+    arm_uart_puts("  Initializing virtio-net\n");
+    virtio_net_init();
+
     klog_init();
     KLOG_BOOT(LOG_INFO, "Sodium AArch64 boot");
     KLOG_BOOT(LOG_INFO, "kernel_end_phys=%x fb_phys=%x alloc_start=%x", kernel_end_phys, fb_phys,

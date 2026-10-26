@@ -41,7 +41,7 @@ KERNEL_C = src/kernel/core/kernel.c src/kernel/core/tick.c src/drivers/video/boo
  src/kernel/lib/math.c src/kernel/core/scheduler.c src/kernel/core/syscalls.c \
  src/drivers/video/bmp.c src/arch/aarch64/gic.c src/arch/aarch64/mmu.c \
  src/arch/aarch64/arch_timer.c src/drivers/virtio/virtio_gpu.c src/drivers/virtio/virtio_input.c \
- src/drivers/virtio/virtio_blk.c src/drivers/uart/uart_pl011.c src/drivers/rtc/rtc_pl031.c \
+ src/drivers/virtio/virtio_blk.c src/drivers/virtio/virtio_net.c src/drivers/uart/uart_pl011.c src/drivers/rtc/rtc_pl031.c \
  src/arch/aarch64/platform.c src/kernel/core/klog.c
 KERNEL_OBJ = $(KERNEL_C:.c=.o) src/arch/aarch64/boot.o src/arch/aarch64/vectors.o src/arch/aarch64/context.o src/arch/aarch64/modules.o
 DEPS := $(patsubst %.c,%.d,$(KERNEL_C)) $(patsubst %.c,%.d,$(shell find src/user -name '*.c'))
@@ -70,7 +70,7 @@ AARCH64_USER_START_OBJ = $(AARCH64_USER_DIR)/start.o
 AARCH64_USER_LIB_OBJ = $(addprefix $(AARCH64_USER_DIR)/,libapi.o lib.o gfx.o window.o font_atlas.o math.o stdlib.o path.o storage_client.o app_registry.o)
 USER_APP_SRCS := $(wildcard src/user/apps/*.c) src/user/init/init.c
 USER_APP_NAMES := $(basename $(notdir $(USER_APP_SRCS)))
-USER_COMMAND_NAMES := help guide ls list cat beam hex dump touch spawn mkdir hatch exec run procs uptime clear purge kill env setenv getenv echo pwd quill nano mnt mount unmnt unmount
+USER_COMMAND_NAMES := help guide ls list cat beam hex dump touch spawn mkdir hatch exec run procs uptime clear purge kill env setenv getenv echo pwd quill nano mnt mount unmnt unmount net ping
 COMMAND_IMPL_guide := help
 COMMAND_IMPL_list := ls
 COMMAND_IMPL_beam := cat
@@ -212,6 +212,8 @@ run: $(UBOOT) disk
 		-device virtio-gpu-device \
 		-device virtio-keyboard-device \
 		-device virtio-mouse-device \
+		-netdev user,id=net0 \
+		-device virtio-net-device,netdev=net0 \
 		-nographic \
 		-serial mon:stdio
 
@@ -226,6 +228,8 @@ run-gui: $(UBOOT) disk
 		-device virtio-gpu-device \
 		-device virtio-keyboard-device \
 		-device virtio-tablet-device \
+		-netdev user,id=net0 \
+		-device virtio-net-device,netdev=net0 \
 		-serial stdio \
 		-display cocoa \
 		-accel tcg,thread=multi
@@ -253,6 +257,8 @@ run-hvf: disk
 		-device virtio-gpu-device \
 		-device virtio-keyboard-device \
 		-device virtio-tablet-device \
+		-netdev user,id=net0 \
+		-device virtio-net-device,netdev=net0 \
 		-serial stdio \
 		-display cocoa,zoom-to-fit=on
 
@@ -275,6 +281,8 @@ run-hvf-multi: disk data-disks
 		-device virtio-gpu-device \
 		-device virtio-keyboard-device \
 		-device virtio-tablet-device \
+		-netdev user,id=net0 \
+		-device virtio-net-device,netdev=net0 \
 		-serial stdio \
 		-display cocoa,zoom-to-fit=on
 
@@ -291,6 +299,8 @@ run-tcg: $(UBOOT) disk
 		-device virtio-gpu-device,xres=1920,yres=1080 \
 		-device virtio-keyboard-device \
 		-device virtio-tablet-device \
+		-netdev user,id=net0 \
+		-device virtio-net-device,netdev=net0 \
 		-serial stdio \
 		-display cocoa,zoom-to-fit=on
 

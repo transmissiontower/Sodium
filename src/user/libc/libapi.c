@@ -109,6 +109,18 @@ int qk_disk_write(int disk_idx, uint32_t sector, uint32_t count, const void *buf
     blk_io_req_t req = {.sector = sector, .count = count, .buf = (void *)buf};
     return (int)syscall(85, (long)disk_idx, (long)&req, 0);
 }
+int qk_net_status(uint8_t mac[6]) {
+    return (int)syscall(92, (long)mac, 0, 0);
+}
+int qk_net_send(const void *frame, uint32_t length) {
+    return (int)syscall(93, (long)frame, (long)length, 0);
+}
+int qk_net_receive(void *frame, uint32_t capacity) {
+    return (int)syscall(94, (long)frame, (long)capacity, 0);
+}
+int qk_get_monotonic_us(uint64_t *microseconds) {
+    return (int)syscall(95, (long)microseconds, 0, 0);
+}
 void qk_disk_select(int disk_idx) {
     syscall(86, (long)disk_idx, 0, 0);
 }

@@ -22,3 +22,6 @@ boot.log
 empty.tmp
 
 out/
+
+# Local third-party checkout
+third_party/silent-hill-decomp/

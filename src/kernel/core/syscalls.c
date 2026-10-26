@@ -1415,6 +1415,65 @@ void k_syscall_entry(struct InterruptRegisters *regs) {
         regs->eax = 0;
         break;
     }
+    case 92: {
+        uint8_t *mac = (uint8_t *)(uintptr_t)regs->ebx;
+        uint8_t local_mac[6];
+        if (!mac || !is_ptr_safe(mac, sizeof(local_mac))) {
+            regs->eax = (uint32_t)-1;
+            break;
+        }
+        int net_status = virtio_net_get_mac(local_mac);
+        if (net_status != 0) { regs->eax = (uint32_t)net_status; break; }
+        memcpy(mac, local_mac, sizeof(local_mac));
+        regs->eax = 0;
+        break;
+    }
+    case 93: {
+        const void *frame = (const void *)(uintptr_t)regs->ebx;
+        uint32_t length = regs->ecx;
+        static uint8_t net_tx_frame[1514];
+        if (!frame || length > sizeof(net_tx_frame) || length < 14 ||
+            !is_ptr_safe(frame, length)) {
+            regs->eax = (uint32_t)-1;
+            break;
+        }
+        memcpy(net_tx_frame, frame, length);
+        regs->eax = (uint32_t)virtio_net_send(net_tx_frame, length);
+        break;
+    }
+    case 94: {
+        void *frame = (void *)(uintptr_t)regs->ebx;
+        uint32_t capacity = regs->ecx;
+        static uint8_t net_rx_frame[1514];
+        if (!frame || capacity == 0 || capacity > sizeof(net_rx_frame) ||
+            !is_ptr_safe(frame, capacity)) {
+            regs->eax = (uint32_t)-1;
+            break;
+        }
+        int received = virtio_net_receive(net_rx_frame, capacity);
+        if (received > 0)
+            memcpy(frame, net_rx_frame, (uint32_t)received);
+        regs->eax = (uint32_t)received;
+        break;
+    }
+    case 95: {
+        uint64_t *out = (uint64_t *)(uintptr_t)regs->ebx;
+        if (!out || !is_ptr_safe(out, sizeof(*out))) {
+            regs->eax = (uint32_t)-1;
+            break;
+        }
+        uint64_t ticks, frequency;
+        asm volatile("mrs %0, cntpct_el0" : "=r"(ticks));
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+        if (!frequency) {
+            regs->eax = (uint32_t)-1;
+            break;
+        }
+        *out = (ticks / frequency) * 1000000ULL +
+               ((ticks % frequency) * 1000000ULL) / frequency;
+        regs->eax = 0;
+        break;
+    }
     default:
         regs->eax = -1;
         break;

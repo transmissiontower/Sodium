@@ -231,6 +231,12 @@ int virtio_blk_write_sectors(uint64_t sector, uint32_t count, const void *buf);
 int virtio_blk_is_active(void);
 uint64_t virtio_blk_get_capacity(void);
 
+void virtio_net_init(void);
+int virtio_net_is_active(void);
+int virtio_net_get_mac(uint8_t mac[6]);
+int virtio_net_send(const void *frame, uint32_t length);
+int virtio_net_receive(void *frame, uint32_t capacity);
+
 void mm_vmm_unmap_page(uint32_t virt);
 
 #endif

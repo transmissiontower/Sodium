@@ -8,5 +8,7 @@ void command_main(const char *args) {
     tty_print(C_CYAN "  Text   " C_RESET "  echo <text>\n");
     tty_print(C_CYAN "  Editor " C_RESET "  quill <f>\n");
     tty_print(C_CYAN "  System " C_RESET "  procs  kill <pid>  exec <path>  uptime  clear\n");
+    tty_print(C_CYAN "  Network" C_RESET "  net status\n");
+    tty_print(C_CYAN "  Network" C_RESET "  ping <host>\n");
     tty_print(C_CYAN "  Env    " C_RESET "  env  setenv K=V  getenv K\n");
 }
