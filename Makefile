@@ -67,7 +67,7 @@ src/arch/aarch64/context.o: src/arch/aarch64/context.S
 
 AARCH64_USER_DIR = build_aarch64_user
 AARCH64_USER_START_OBJ = $(AARCH64_USER_DIR)/start.o
-AARCH64_USER_LIB_OBJ = $(addprefix $(AARCH64_USER_DIR)/,libapi.o lib.o gfx.o window.o font_atlas.o math.o stdlib.o path.o storage_client.o app_registry.o)
+AARCH64_USER_LIB_OBJ = $(addprefix $(AARCH64_USER_DIR)/,libapi.o lib.o gfx.o window.o font_atlas.o math.o stdlib.o path.o storage_client.o app_registry.o net_client.o)
 USER_APP_SRCS := $(wildcard src/user/apps/*.c) src/user/init/init.c
 USER_APP_NAMES := $(basename $(notdir $(USER_APP_SRCS)))
 USER_COMMAND_NAMES := help guide ls list cat beam hex dump touch spawn mkdir hatch exec run procs uptime clear purge kill env setenv getenv echo pwd quill nano mnt mount unmnt unmount net ping
@@ -121,6 +121,7 @@ $(AARCH64_USER_DIR)/lib.o: src/user/libc/lib.c
 $(AARCH64_USER_DIR)/path.o: src/user/libc/path.c
 $(AARCH64_USER_DIR)/storage_client.o: src/user/clients/storage_client.c
 $(AARCH64_USER_DIR)/app_registry.o: src/user/clients/app_registry.c
+$(AARCH64_USER_DIR)/net_client.o: src/user/clients/net_client.c
 $(AARCH64_USER_DIR)/gfx.o: src/user/libui/gfx.c
 $(AARCH64_USER_DIR)/window.o: src/user/libui/window.c
 $(AARCH64_USER_DIR)/font_atlas.o: src/user/libui/font_atlas.c
