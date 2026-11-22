@@ -21,4 +21,15 @@ typedef uint64_t uintmax_t;
 #define INT32_MAX 2147483647
 #define INT32_MIN (-2147483648)
 #define UINT32_MAX 0xFFFFFFFFU
+#define INT64_MAX 0x7FFFFFFFFFFFFFFFLL
+#define INT64_MIN (-INT64_MAX - 1LL)
+#define UINT64_MAX 0xFFFFFFFFFFFFFFFFULL
+#define INT8_C(value) value
+#define UINT8_C(value) value##U
+#define INT16_C(value) value
+#define UINT16_C(value) value##U
+#define INT32_C(value) value
+#define UINT32_C(value) value##U
+#define INT64_C(value) value##LL
+#define UINT64_C(value) value##ULL
 #endif

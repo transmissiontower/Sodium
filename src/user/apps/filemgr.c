@@ -11,6 +11,7 @@
 #include "user/clients/app_registry.h"
 #include "user/clients/storage_client.h"
 #include "user/libui/window.h"
+#include <string.h>
 #define WIN_W 900
 #define WIN_H 580
 #define HEADER_H 34

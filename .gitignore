@@ -10,6 +10,7 @@ u-boot.bin
 boot/uboot/u-boot.bin
 build/
 build_aarch64_user/
+build_curl/
 
 # Disk images
 sodium.img

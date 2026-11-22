@@ -4,7 +4,8 @@
 
 #define NET_QUEUE_SIZE 8
 #define NET_BUFFER_SIZE 2048
-#define NET_HDR_SIZE 10
+#define NET_HDR_SIZE_LEGACY 10
+#define NET_HDR_SIZE_MODERN 12
 #define VIRTIO_STATUS_ACK 1
 #define VIRTIO_STATUS_DRIVER 2
 #define VIRTIO_STATUS_DRIVER_OK 4
@@ -39,6 +40,11 @@ static uint16_t rx_last, tx_last, tx_avail;
 static uint32_t net_va_to_pa(const void *va) {
     return (uint32_t)(uintptr_t)va - 0xC0000000U + 0x40000000U;
 }
+static uint32_t net_header_size(void) {
+    /* VirtIO 1.x includes num_buffers in the header even when mergeable RX
+       buffers were not negotiated. Legacy devices use the shorter header. */
+    return net_version == 2 ? NET_HDR_SIZE_MODERN : NET_HDR_SIZE_LEGACY;
+}
 static void cache_clean(const void *addr, uint32_t size) {
     uintptr_t a = (uintptr_t)addr;
     for (uint32_t off = 0; off < size; off += 64) asm volatile("dc cvac, %0" :: "r"(a + off) : "memory");
@@ -48,6 +54,17 @@ static void cache_invalidate(void *addr, uint32_t size) {
     uintptr_t a = (uintptr_t)addr;
     for (uint32_t off = 0; off < size; off += 64) asm volatile("dc ivac, %0" :: "r"(a + off) : "memory");
     arm_dsb();
+}
+static void recycle_rx_buffer(uint32_t id) {
+    rxq.desc[id].len = NET_BUFFER_SIZE;
+    rxq.avail->ring[rxq.avail->idx % NET_QUEUE_SIZE] = (uint16_t)id;
+    rxq.avail->idx++;
+    cache_clean(rxbuf[id], NET_BUFFER_SIZE);
+    cache_clean(&rxq.desc[id], sizeof(rxq.desc[id]));
+    cache_clean((void *)rxq.avail, sizeof(*rxq.avail));
+    arm_dmb();
+    mmio_write32(net_base + VIRTIO_MMIO_QUEUE_SEL, 0);
+    mmio_write32(net_base + VIRTIO_MMIO_QUEUE_NOTIFY, 0);
 }
 static int setup_queue(uint32_t base, uint32_t qidx, net_queue_t *q) {
     mmio_write32(base + VIRTIO_MMIO_QUEUE_SEL, qidx);
@@ -151,12 +168,13 @@ int virtio_net_get_mac(uint8_t mac[6]) {
     memcpy(mac, net_mac, 6); return 0;
 }
 int virtio_net_send(const void *frame, uint32_t length) {
-    if (!net_base || !frame || length < 14 || length > NET_BUFFER_SIZE - NET_HDR_SIZE) return -1;
-    memset(txbuf, 0, NET_HDR_SIZE);
-    memcpy(txbuf + NET_HDR_SIZE, frame, length);
-    cache_clean(txbuf, NET_HDR_SIZE + length);
+    uint32_t header_size = net_header_size();
+    if (!net_base || !frame || length < 14 || length > NET_BUFFER_SIZE - header_size) return -1;
+    memset(txbuf, 0, header_size);
+    memcpy(txbuf + header_size, frame, length);
+    cache_clean(txbuf, header_size + length);
     txq.desc[0].addr = net_va_to_pa(txbuf);
-    txq.desc[0].len = NET_HDR_SIZE + length;
+    txq.desc[0].len = header_size + length;
     txq.desc[0].flags = 0;
     txq.avail->ring[tx_avail % NET_QUEUE_SIZE] = 0;
     txq.avail->idx = ++tx_avail;
@@ -172,22 +190,34 @@ int virtio_net_send(const void *frame, uint32_t length) {
 }
 int virtio_net_receive(void *frame, uint32_t capacity) {
     if (!net_base || !frame || capacity == 0) return -1;
+    uint32_t header_size = net_header_size();
+    /* The device owns the used ring and receive buffer until it publishes the
+       used index. Order the index read before consuming the used element. */
+    arm_dmb();
     cache_invalidate((void *)rxq.used, sizeof(*rxq.used));
     if (rx_last == rxq.used->idx) return 0;
     struct net_used_elem e = rxq.used->ring[rx_last % NET_QUEUE_SIZE];
     rx_last++;
-    if (e.id >= NET_QUEUE_SIZE || e.len < NET_HDR_SIZE) return -1;
+    if (e.id >= NET_QUEUE_SIZE) return -1;
+    if (e.len < header_size + 14 || e.len > NET_BUFFER_SIZE) {
+        recycle_rx_buffer(e.id);
+        return -1;
+    }
     cache_invalidate(rxbuf[e.id], e.len);
-    uint32_t length = e.len - NET_HDR_SIZE;
-    if (length > capacity) length = capacity;
-    memcpy(frame, rxbuf[e.id] + NET_HDR_SIZE, length);
-    rxq.desc[e.id].len = NET_BUFFER_SIZE;
-    rxq.avail->ring[rxq.avail->idx % NET_QUEUE_SIZE] = (uint16_t)e.id;
-    rxq.avail->idx++;
-    cache_clean(rxbuf[e.id], NET_BUFFER_SIZE);
-    cache_clean(&rxq.desc[e.id], sizeof(rxq.desc[e.id]));
-    cache_clean((void *)rxq.avail, sizeof(*rxq.avail));
-    mmio_write32(net_base + VIRTIO_MMIO_QUEUE_SEL, 0);
-    mmio_write32(net_base + VIRTIO_MMIO_QUEUE_NOTIFY, 0);
+    if (net_version == 2 && (rxbuf[e.id][10] > 1 || rxbuf[e.id][11] != 0)) {
+        /* Mergeable RX buffers are not negotiated, so a packet must fit the
+           single descriptor. Some devices report zero in num_buffers when
+           mergeable buffers are disabled; accept that and the specified 1. */
+        recycle_rx_buffer(e.id);
+        return -1;
+    }
+    uint32_t length = e.len - header_size;
+    /* Do not turn an oversized frame into a valid-looking truncated packet. */
+    if (length > capacity || length < 14) {
+        recycle_rx_buffer(e.id);
+        return -1;
+    }
+    memcpy(frame, rxbuf[e.id] + header_size, length);
+    recycle_rx_buffer(e.id);
     return (int)length;
 }

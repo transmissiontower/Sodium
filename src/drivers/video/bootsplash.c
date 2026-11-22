@@ -3,6 +3,7 @@
 #include "drivers/video/bmp.h"
 #include "stdbool.h"
 #include "stdlib.h"
+#include "string.h"
 #include "kernel/mm/memory.h"
 #include "kernel/lib/util.h"
 #define BOOT_LOG_MAX_LINES 64

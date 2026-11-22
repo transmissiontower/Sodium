@@ -11,6 +11,7 @@
 #include "stdlib.h"
 #include "kernel/mm/kmalloc.h"
 #include "kernel/mm/memory.h"
+#include "kernel/net/lwip_port.h"
 extern uint32_t _kernel_end;
 extern uint32_t stack_top;
 extern process_t *ready_queue;
@@ -163,6 +164,10 @@ void kmain(boot_info_t *boot_info) {
     boot_log_add("Platform: QEMU virt (AArch64, PSCI)");
     mm_heap_init(0x800000);
     boot_log_add_hex("Kernel heap base: ", 0x00800000);
+    if (lwip_port_init() == 0)
+        boot_log_add("lwIP IPv4/TCP core initialized");
+    else
+        boot_log_add("lwIP initialization failed");
     drv_fb_init(boot_info);
     boot_log_add_framebuffer_info();
     k_scheduler_init();

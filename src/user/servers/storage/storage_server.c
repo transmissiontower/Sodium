@@ -3,6 +3,7 @@
 #include "stdbool.h"
 #include "stdlib.h"
 #include "user/libc/libapi.h"
+#include <string.h>
 typedef struct {
     uint16_t bytes_per_sector;
     uint8_t sectors_per_cluster;

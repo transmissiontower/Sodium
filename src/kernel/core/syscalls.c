@@ -8,6 +8,10 @@
 #include "stdlib.h"
 #include "kernel/mm/memory.h"
 #include "kernel/lib/util.h"
+#include "kernel/net/lwip_port.h"
+#include "kernel/net/tcp_socket.h"
+#include "kernel/net/net_raw.h"
+#include "poll.h"
 #include "arch/aarch64/platform.h"
 extern uint32_t total_alloc;
 extern uint32_t total_phys_pages;
@@ -1240,12 +1244,26 @@ void k_syscall_entry(struct InterruptRegisters *regs) {
         break;
     }
     case 87:
-        regs->eax = (uint32_t)sys_tty_read((int)regs->ebx,
-                                           (void *)(uintptr_t)regs->ecx, regs->edx);
+        if ((int)regs->ebx >= 32) {
+            void *buf = (void *)(uintptr_t)regs->ecx;
+            regs->eax = (uint32_t)(!buf || !is_ptr_safe(buf, regs->edx)
+                ? -14 : regs->edx > 65535 ? -22
+                : tcp_socket_recv((int)regs->ebx, buf, regs->edx));
+        } else {
+            regs->eax = (uint32_t)sys_tty_read((int)regs->ebx,
+                                               (void *)(uintptr_t)regs->ecx, regs->edx);
+        }
         break;
     case 88:
-        regs->eax = (uint32_t)sys_tty_write((int)regs->ebx,
-                                            (const void *)(uintptr_t)regs->ecx, regs->edx);
+        if ((int)regs->ebx >= 32) {
+            const void *buf = (const void *)(uintptr_t)regs->ecx;
+            regs->eax = (uint32_t)(buf && regs->edx <= 65535 &&
+                                   is_ptr_safe(buf, regs->edx)
+                ? tcp_socket_send((int)regs->ebx, buf, regs->edx) : -1);
+        } else {
+            regs->eax = (uint32_t)sys_tty_write((int)regs->ebx,
+                                                (const void *)(uintptr_t)regs->ecx, regs->edx);
+        }
         break;
     case 89:
         regs->eax = (uint32_t)sys_tty_input((int)regs->ebx);
@@ -1437,8 +1455,15 @@ void k_syscall_entry(struct InterruptRegisters *regs) {
             regs->eax = (uint32_t)-1;
             break;
         }
+        uint64_t irq_state = arm_irq_save();
+        if (lwip_port_is_active() || net_raw_claim() != 0) {
+            arm_irq_restore(irq_state);
+            regs->eax = (uint32_t)-1;
+            break;
+        }
         memcpy(net_tx_frame, frame, length);
         regs->eax = (uint32_t)virtio_net_send(net_tx_frame, length);
+        arm_irq_restore(irq_state);
         break;
     }
     case 94: {
@@ -1450,10 +1475,23 @@ void k_syscall_entry(struct InterruptRegisters *regs) {
             regs->eax = (uint32_t)-1;
             break;
         }
+        uint64_t irq_state = arm_irq_save();
+        if (lwip_port_is_active()) {
+            lwip_port_poll();
+            arm_irq_restore(irq_state);
+            regs->eax = 0;
+            break;
+        }
+        if (net_raw_claim() != 0) {
+            arm_irq_restore(irq_state);
+            regs->eax = (uint32_t)-1;
+            break;
+        }
         int received = virtio_net_receive(net_rx_frame, capacity);
         if (received > 0)
             memcpy(frame, net_rx_frame, (uint32_t)received);
         regs->eax = (uint32_t)received;
+        arm_irq_restore(irq_state);
         break;
     }
     case 95: {
@@ -1474,6 +1512,156 @@ void k_syscall_entry(struct InterruptRegisters *regs) {
         regs->eax = 0;
         break;
     }
+    case 97: {
+        uint64_t irq_state = arm_irq_save();
+        int rc = lwip_port_activate();
+        arm_irq_restore(irq_state);
+        regs->eax = (uint32_t)rc;
+        break;
+    }
+    case 98: {
+        uint64_t irq_state = arm_irq_save();
+        lwip_port_poll();
+        arm_irq_restore(irq_state);
+        regs->eax = 0;
+        break;
+    }
+    case 99:
+        regs->eax = (uint32_t)tcp_socket_create((int)regs->ebx, (int)regs->ecx,
+                                                (int)regs->edx);
+        break;
+    case 100: {
+        const uint8_t *sa = (const uint8_t *)(uintptr_t)regs->ecx;
+        uint32_t length = regs->edx;
+        if (!sa || length < 8 || length > 32 || !is_ptr_safe(sa, length) ||
+            sa[0] != 2 || sa[1] != 0) {
+            regs->eax = (uint32_t)-1;
+            break;
+        }
+        uint8_t address[4];
+        memcpy(address, sa + 4, sizeof(address));
+        uint16_t port = (uint16_t)(((uint16_t)sa[2] << 8) | sa[3]);
+        regs->eax = (uint32_t)tcp_socket_connect((int)regs->ebx, address, port);
+        break;
+    }
+    case 101: {
+        const void *buf = (const void *)(uintptr_t)regs->ecx;
+        uint32_t length = regs->edx;
+        if (!buf || length == 0 || length > 65535 || !is_ptr_safe(buf, length)) {
+            regs->eax = (uint32_t)-1;
+            break;
+        }
+        regs->eax = (uint32_t)tcp_socket_send((int)regs->ebx, buf, length);
+        break;
+    }
+    case 102: {
+        void *buf = (void *)(uintptr_t)regs->ecx;
+        uint32_t capacity = regs->edx;
+        if (capacity == 0) {
+            regs->eax = 0;
+            break;
+        }
+        /* TCP pbuf lengths are 16-bit; larger POSIX recv buffers are valid,
+         * but this socket can return at most one 65535-byte window per call. */
+        uint32_t recv_capacity = capacity > 65535U ? 65535U : capacity;
+        if (!buf || !is_ptr_safe(buf, recv_capacity)) {
+            regs->eax = (uint32_t)-14; /* EFAULT */
+            break;
+        }
+        regs->eax = (uint32_t)tcp_socket_recv((int)regs->ebx, buf, recv_capacity);
+        break;
+    }
+    case 103:
+        regs->eax = (uint32_t)tcp_socket_close((int)regs->ebx);
+        break;
+    case 104: {
+        const char *user_name = (const char *)(uintptr_t)regs->ebx;
+        uint8_t *user_ip = (uint8_t *)(uintptr_t)regs->ecx;
+        char name[256];
+        uint8_t address[4];
+        if (!user_ip || !is_ptr_safe(user_ip, sizeof(address)) ||
+            user_str_copy(name, user_name, sizeof(name), 0) < 0) {
+            regs->eax = (uint32_t)-1;
+            break;
+        }
+        int rc = lwip_port_resolve(name, address);
+        if (rc == 0) memcpy(user_ip, address, sizeof(address));
+        regs->eax = (uint32_t)rc;
+        break;
+    }
+    case 112: {
+        const uint8_t (*servers)[4] = (const uint8_t (*)[4])(uintptr_t)regs->ebx;
+        uint32_t count = (uint32_t)regs->ecx;
+        if (!servers || count == 0 || count > 2 ||
+            !is_ptr_safe(servers, count * 4)) {
+            regs->eax = (uint32_t)-1;
+            break;
+        }
+        uint8_t copy[2][4];
+        memcpy(copy, servers, count * 4);
+        regs->eax = (uint32_t)lwip_port_set_dns(copy, count);
+        break;
+    }
+    case 106:
+        net_raw_release();
+        regs->eax = 0;
+        break;
+    case 107:
+        regs->eax = (uint32_t)tcp_socket_fcntl((int)regs->ebx, (int)regs->ecx,
+                                                (int)regs->edx);
+        break;
+    case 108: {
+        struct pollfd *user_fds = (struct pollfd *)(uintptr_t)regs->ebx;
+        uint32_t count = regs->ecx;
+        int timeout = (int)regs->edx;
+        struct pollfd local[16];
+        if (count > 16 || timeout < -1 ||
+            (count && (!user_fds || !is_ptr_safe(user_fds, count * sizeof(*user_fds))))) {
+            regs->eax = (uint32_t)-1;
+            break;
+        }
+        if (count) memcpy(local, user_fds, count * sizeof(*local));
+        uint64_t start = get_uptime_ms();
+        int ready_count;
+        do {
+            ready_count = 0;
+            for (uint32_t i = 0; i < count; ++i) {
+                int revents = 0;
+                if (local[i].fd >= 32)
+                    tcp_socket_poll(local[i].fd, local[i].events, &revents);
+                else
+                    revents = POLLNVAL;
+                local[i].revents = (short)revents;
+                if (revents) ++ready_count;
+            }
+            if (ready_count || timeout == 0 ||
+                (timeout > 0 && get_uptime_ms() - start >= (uint32_t)timeout)) break;
+            block_current_process(1);
+        } while (1);
+        if (count) memcpy(user_fds, local, count * sizeof(*local));
+        regs->eax = (uint32_t)ready_count;
+        break;
+    }
+    case 109: {
+        int *out = (int *)(uintptr_t)regs->ecx;
+        if (!out || !is_ptr_safe(out, sizeof(*out))) { regs->eax = (uint32_t)-1; break; }
+        int error = tcp_socket_error((int)regs->ebx);
+        memcpy(out, &error, sizeof(error));
+        regs->eax = 0;
+        break;
+    }
+    case 110: {
+        int level = (int)((regs->ecx >> 16) & 0xffff);
+        int option = (int)(regs->ecx & 0xffff);
+        uint64_t irq_state = arm_irq_save();
+        int rc = tcp_socket_setsockopt((int)regs->ebx, level, option, (int)regs->edx);
+        arm_irq_restore(irq_state);
+        regs->eax = (uint32_t)rc;
+        break;
+    }
+    case 111:
+        regs->eax = (uint32_t)tcp_socket_shutdown((int)regs->ebx, (int)regs->ecx);
+        break;
     default:
         regs->eax = -1;
         break;
