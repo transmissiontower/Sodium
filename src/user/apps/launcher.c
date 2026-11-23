@@ -8,6 +8,7 @@
 #include "user/libc/libapi.h"
 #include "user/clients/app_registry.h"
 #include "user/libui/window.h"
+#include <string.h>
 
 #define WIN_W     480
 #define WIN_H     470

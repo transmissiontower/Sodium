@@ -37,4 +37,5 @@ void command_main(const char *args) {
     int_to_str((int)config.lease_seconds, lease, 0);
     tty_print(lease);
     tty_print(" s\n");
+    qk_net_raw_release();
 }

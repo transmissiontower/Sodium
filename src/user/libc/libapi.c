@@ -118,6 +118,51 @@ int qk_net_send(const void *frame, uint32_t length) {
 int qk_net_receive(void *frame, uint32_t capacity) {
     return (int)syscall(94, (long)frame, (long)capacity, 0);
 }
+void qk_net_raw_release(void) {
+    syscall(106, 0, 0, 0);
+}
+int qk_net_activate(void) {
+    return (int)syscall(97, 0, 0, 0);
+}
+int qk_net_poll(void) {
+    return (int)syscall(98, 0, 0, 0);
+}
+int qk_net_resolve(const char *hostname, uint8_t address[4]) {
+    return (int)syscall(104, (long)hostname, (long)address, 0);
+}
+int qk_net_set_dns(const uint8_t servers[][4], uint32_t count) {
+    return (int)syscall(112, (long)servers, (long)count, 0);
+}
+int qk_socket_create(int domain, int type, int protocol) {
+    return (int)syscall(99, domain, type, protocol);
+}
+int qk_socket_connect(int fd, const void *address, uint32_t length) {
+    return (int)syscall(100, fd, (long)address, (long)length);
+}
+int qk_socket_send(int fd, const void *buffer, uint32_t length) {
+    return (int)syscall(101, fd, (long)buffer, (long)length);
+}
+int qk_socket_recv(int fd, void *buffer, uint32_t capacity) {
+    return (int)syscall(102, fd, (long)buffer, (long)capacity);
+}
+int qk_socket_close(int fd) {
+    return (int)syscall(103, fd, 0, 0);
+}
+int qk_socket_shutdown(int fd, int how) {
+    return (int)syscall(111, fd, how, 0);
+}
+int qk_socket_fcntl(int fd, int command, int flags) {
+    return (int)syscall(107, fd, command, flags);
+}
+int qk_socket_poll(void *fds, uint32_t count, int timeout_ms) {
+    return (int)syscall(108, (long)fds, (long)count, timeout_ms);
+}
+int qk_socket_error(int fd, int *error_out) {
+    return (int)syscall(109, fd, (long)error_out, 0);
+}
+int qk_socket_setsockopt(int fd, int level, int option, int value) {
+    return (int)syscall(110, fd, ((long)level << 16) | (option & 0xffff), value);
+}
 int qk_get_monotonic_us(uint64_t *microseconds) {
     return (int)syscall(95, (long)microseconds, 0, 0);
 }
@@ -279,11 +324,11 @@ int qk_tty_input(uint8_t ch) {
 int qk_fd_set(int pid, int fd, int object, int kind) {
     return (int)syscall(91, pid, (fd & 0xff) | ((kind & 0xff) << 8), object);
 }
-int read(int fd, void *buf, unsigned int count) {
-    return qk_read(fd, buf, count);
+ssize_t read(int fd, void *buf, size_t count) {
+    return count > UINT32_MAX ? -1 : qk_read(fd, buf, (uint32_t)count);
 }
-int write(int fd, const void *buf, unsigned int count) {
-    return qk_write(fd, buf, count);
+ssize_t write(int fd, const void *buf, size_t count) {
+    return count > UINT32_MAX ? -1 : qk_write(fd, buf, (uint32_t)count);
 }
 int qk_set_alarm(uint32_t ms) {
     return syscall(70, (long)ms, 0, 0);

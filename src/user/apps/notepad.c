@@ -9,6 +9,7 @@
 #include "user/clients/storage_client.h"
 #include "user/clients/app_registry.h"
 #include "user/libui/window.h"
+#include <string.h>
 #define WIN_W 840
 #define WIN_H 620
 #define TOOLBAR_H 40

@@ -5,6 +5,7 @@
 #include "stdint.h"
 #include "kernel/mm/memory.h"
 #include "kernel/lib/util.h"
+#include "drivers/virtio/virtio_rng.h"
 
 extern uint32_t _kernel_end;
 
@@ -94,6 +95,12 @@ void platform_init(void) {
 
     arm_uart_puts("  Initializing virtio-net\n");
     virtio_net_init();
+
+    arm_uart_puts("  Initializing virtio-rng\n");
+    if (virtio_rng_init() == 0)
+        arm_uart_puts("  virtio-rng ready\n");
+    else
+        arm_uart_puts("  virtio-rng unavailable; network sockets disabled\n");
 
     klog_init();
     KLOG_BOOT(LOG_INFO, "Sodium AArch64 boot");

@@ -8,6 +8,7 @@
 #include "user/clients/storage_client.h"
 #include "user/libui/window.h"
 #include <stddef.h>
+#include <string.h>
 
 #define COL_BG 0xFF1E1E1Eu
 #define COL_CURSOR 0xFF888888u
@@ -30,6 +31,7 @@ static int ltotal = 0;
 static char lcur[MAX_COLS];
 static uint8_t lcur_col[MAX_COLS];
 static int lcur_len = 0;
+static int scroll_up = 0;
 
 static int lbuf_idx(int n) {
     return n % MAX_LINES;
@@ -52,7 +54,35 @@ static char esc_buf[16];
 static int esc_len = 0;
 static uint8_t cur_col_idx = 0;
 
+static void term_clear(void) {
+    ltotal = 0;
+    lcur_len = 0;
+    scroll_up = 0;
+    memset(lbuf, 0, sizeof(lbuf));
+}
+
+static int ansi_param(int fallback) {
+    if (esc_len == 0)
+        return fallback;
+    int i = 0;
+    while (i < esc_len && (esc_buf[i] == '?' || esc_buf[i] == '>'))
+        i++;
+    if (i == esc_len || esc_buf[i] < '0' || esc_buf[i] > '9')
+        return fallback;
+    int n = 0;
+    while (i < esc_len && esc_buf[i] >= '0' && esc_buf[i] <= '9') {
+        n = n * 10 + esc_buf[i++] - '0';
+        if (n > 9999)
+            return fallback;
+    }
+    return n;
+}
+
 static void ansi_sgr(void) {
+    if (esc_len == 0) {
+        cur_col_idx = 0;
+        return;
+    }
     int pos = 0;
     while (pos <= esc_len) {
         int n = 0, got = 0;
@@ -117,19 +147,34 @@ static void term_put(char c) {
         }
         esc_state = 0;
     } else if (esc_state == 2) {
-        if (c == 'm') {
+        /* ECMA-48 CSI final bytes are 0x40..0x7e; consume the entire
+         * sequence so private modes and unsupported cursor commands never
+         * leak into the displayed text. */
+        if ((uint8_t)c >= 0x40 && (uint8_t)c <= 0x7e) {
             esc_buf[esc_len] = 0;
-            ansi_sgr();
-            esc_state = 0;
-        } else if (c == 'J') {
-            int mode = esc_len ? (esc_buf[0] - '0') : 0;
-            if (mode == 2 || mode == 3) {
-                ltotal = 0;
-                lcur_len = 0;
-                memset(lbuf, 0, sizeof(lbuf));
+            if (c == 'm') {
+                ansi_sgr();
+            } else if (c == 'J' && (ansi_param(0) == 2 || ansi_param(0) == 3)) {
+                term_clear();
+            } else if ((c == 'H' || c == 'f') && (esc_len == 0 || ansi_param(1) == 1)) {
+                /* Full-screen terminal programs commonly home the cursor at
+                 * the start of each animation frame. Our retained output is
+                 * line based, so home is represented by a clean screen. */
+                term_clear();
+            } else if (c == 'K') {
+                int mode = ansi_param(0);
+                if (mode == 0 || mode == 2)
+                    lcur_len = 0;
+            } else if (c == 'C') {
+                int n = ansi_param(1);
+                while (n-- > 0 && lcur_len < MAX_COLS - 1) {
+                    lcur[lcur_len] = ' ';
+                    lcur_col[lcur_len++] = cur_col_idx;
+                }
+            } else if (c == 'D') {
+                int n = ansi_param(1);
+                lcur_len = n >= lcur_len ? 0 : lcur_len - n;
             }
-            esc_state = 0;
-        } else if (c == 'H' || c == 'f') {
             esc_state = 0;
         } else if (esc_len < 15) {
             esc_buf[esc_len++] = c;
@@ -150,6 +195,7 @@ static void term_put(char c) {
         if (lcur_len > 0)
             lcur_len--;
     } else if (c == '\r') {
+        lcur_len = 0;
     } else if (c == '\t') {
         int spaces = 8 - (lcur_len % 8);
         while (spaces-- > 0 && lcur_len < MAX_COLS - 1) {
@@ -179,7 +225,6 @@ static int win_id = -1;
 static int cell_h = 16;
 static int vis_rows = 20;
 static int output_rows = 19;
-static int scroll_up = 0;
 
 static int max_scroll_up(void) {
     int retained = ltotal < MAX_LINES ? ltotal : MAX_LINES;
@@ -531,7 +576,7 @@ int main(void) {
     if (comp_pid < 0)
         return 1;
 
-    font_atlas_load_from_disk("/SYS/DAT/INTER.TTF");
+    font_atlas_load_from_disk("/SYS/DAT/JETBRAI.TTF");
 
     cell_h = get_font_height();
     if (cell_h < 8 || cell_h > 30)

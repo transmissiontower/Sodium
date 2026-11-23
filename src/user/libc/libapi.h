@@ -3,6 +3,7 @@
 #include "abi/events.h"
 #include "abi/ipc.h"
 #include "stdint.h"
+#include "sys/types.h"
 #define STDIN_FILENO 0
 #define STDOUT_FILENO 1
 #define STDERR_FILENO 2
@@ -90,6 +91,21 @@ int qk_disk_write(int disk_idx, uint32_t sector, uint32_t count, const void *buf
 int qk_net_status(uint8_t mac[6]);
 int qk_net_send(const void *frame, uint32_t length);
 int qk_net_receive(void *frame, uint32_t capacity);
+void qk_net_raw_release(void);
+int qk_net_activate(void);
+int qk_net_poll(void);
+int qk_net_resolve(const char *hostname, uint8_t address[4]);
+int qk_net_set_dns(const uint8_t servers[][4], uint32_t count);
+int qk_socket_create(int domain, int type, int protocol);
+int qk_socket_connect(int fd, const void *sockaddr, uint32_t length);
+int qk_socket_send(int fd, const void *buffer, uint32_t length);
+int qk_socket_recv(int fd, void *buffer, uint32_t capacity);
+int qk_socket_close(int fd);
+int qk_socket_shutdown(int fd, int how);
+int qk_socket_fcntl(int fd, int command, int flags);
+int qk_socket_poll(void *fds, uint32_t count, int timeout_ms);
+int qk_socket_error(int fd, int *error_out);
+int qk_socket_setsockopt(int fd, int level, int option, int value);
 int qk_get_monotonic_us(uint64_t *microseconds);
 void qk_disk_select(int disk_idx);
 int qk_virt_to_phys_list(uint32_t virt, uint32_t size, uint32_t *out);
@@ -116,19 +132,19 @@ int qk_read(int fd, void *buf, uint32_t count);
 int qk_write(int fd, const void *buf, uint32_t count);
 int qk_tty_input(uint8_t ch);
 int qk_fd_set(int pid, int fd, int object, int kind);
-int read(int fd, void *buf, unsigned int count);
-int write(int fd, const void *buf, unsigned int count);
+ssize_t read(int fd, void *buf, size_t count);
+ssize_t write(int fd, const void *buf, size_t count);
 int qk_set_alarm(uint32_t ms);
 int qk_setenv(const char *kv);
 int qk_getenv(const char *key, char *out, uint32_t maxlen);
 int qk_signal_send(int pid, int signum);
-void *malloc(uint32_t size);
-void *realloc(void *ptr, uint32_t new_size);
+void *malloc(size_t size);
+void *realloc(void *ptr, size_t new_size);
 void free(void *ptr);
-void *memcpy(void *dest, const void *src, uint32_t n);
-void *memmove(void *dest, const void *src, uint32_t n);
-void *memset(void *s, int c, uint32_t n);
-int memcmp(const void *s1, const void *s2, uint32_t n);
+void *memcpy(void *dest, const void *src, size_t n);
+void *memmove(void *dest, const void *src, size_t n);
+void *memset(void *s, int c, size_t n);
+int memcmp(const void *s1, const void *s2, size_t n);
 void memcpy32(void *dest, const void *src, uint32_t count_bytes);
 void memset32(void *dest, uint32_t val, uint32_t count_dwords);
 #endif

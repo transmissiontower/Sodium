@@ -3,6 +3,7 @@
 #include "stdlib.h"
 #include "user/libc/libapi.h"
 #include <stddef.h>
+#include <string.h>
 
 #define C_RESET "\033[0m"
 #define C_CYAN "\033[36m"

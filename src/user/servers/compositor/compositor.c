@@ -6,6 +6,7 @@
 #include "user/libui/font_atlas.h"
 #include "user/libui/gfx.h"
 #include "user/libui/icons_def.h"
+#include <string.h>
 #include "user/libc/libapi.h"
 #include "user/libc/path.h"
 #include "user/libui/window.h"

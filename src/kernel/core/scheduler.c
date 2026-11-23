@@ -6,6 +6,8 @@
 #include "kernel/mm/kmalloc.h"
 #include "kernel/mm/memory.h"
 #include "kernel/lib/util.h"
+#include "kernel/net/tcp_socket.h"
+#include "kernel/net/net_raw.h"
 #define KSTACK_SIZE 32768
 #define KSTACK_GUARD 4096
 process_t *volatile current_process = 0;
@@ -408,6 +410,8 @@ spawn_fail:
     return 0;
 }
 void k_proc_terminate(int pid) {
+    tcp_socket_close_owner(pid);
+    net_raw_release_owner(pid);
     if (pid == 0)
         return;
 

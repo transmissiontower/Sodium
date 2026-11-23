@@ -1,18 +1,31 @@
 #include "stdint.h"
+#include "string.h"
 
 static uint8_t ps2_status_latched;
 static uint8_t ps2_data_from_mouse_latched;
 
-void memset(void *dest, uint8_t val, uint32_t n) {
+void *memset(void *dest, int val, size_t n) {
     uint8_t *d = dest;
     while (n--)
-        *d++ = val;
+        *d++ = (uint8_t)val;
+    return dest;
 }
-void memcpy(void *dest, const void *src, uint32_t n) {
+void *memcpy(void *dest, const void *src, size_t n) {
     char *d = dest;
     const char *s = src;
     while (n--)
         *d++ = *s++;
+    return dest;
+}
+void *memmove(void *dest, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dest;
+    const uint8_t *s = (const uint8_t *)src;
+    if (d < s) {
+        for (uint32_t i = 0; i < n; ++i) d[i] = s[i];
+    } else if (d > s) {
+        while (n) { --n; d[n] = s[n]; }
+    }
+    return dest;
 }
 void memcpy32(void *dest, const void *src, uint32_t count) {
     uint32_t *d = (uint32_t *)dest;
@@ -105,7 +118,7 @@ uint32_t isqrt64(uint64_t n) {
     }
     return (uint32_t)res;
 }
-int memcmp(const void *s1, const void *s2, uint32_t n) {
+int memcmp(const void *s1, const void *s2, size_t n) {
     const unsigned char *p1 = s1, *p2 = s2;
     while (n--) {
         if (*p1 != *p2)
