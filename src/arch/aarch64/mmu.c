@@ -654,7 +654,7 @@ void memory_init(uint32_t phys_alloc_start) {
     total_alloc = 0;
 
     uint32_t ram_start = ARM_PHYS_OFFSET;
-    uint32_t ram_size = ARM_RAM_SIZE;
+    uint32_t ram_size = arm_ram_size;
     mm_pmm_free_region(ram_start, ram_size);
     total_phys_pages = ram_size / 4096;
 

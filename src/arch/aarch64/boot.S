@@ -33,6 +33,8 @@
 
 _start:
 
+    mov     x19, x0
+
     // U-Boot enters at EL2. Drop to EL1.
     mrs     x0, CurrentEL
     cmp     x0, #0x8
@@ -200,6 +202,7 @@ _high_entry:
     b       4b
 5:
 
+    mov     x0, x19
     bl      platform_init
 
 6:

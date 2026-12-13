@@ -5,6 +5,7 @@
 #include "stdint.h"
 #include "kernel/mm/memory.h"
 #include "kernel/lib/util.h"
+#include "arch/aarch64/fdt_mem.h"
 
 extern uint32_t _kernel_end;
 
@@ -22,6 +23,8 @@ extern void kmain(boot_info_t *boot_info);
 void arm_install_vectors(void);
 
 #define FB_SIZE (ARM_FB_WIDTH * ARM_FB_HEIGHT * (ARM_FB_BPP / 8))
+
+uint32_t arm_ram_size = ARM_RAM_SIZE;
 
 static boot_info_t boot_info;
 #define MAX_BOOT_MODULES 12
@@ -45,8 +48,21 @@ static int add_module(int idx, uint8_t *start, uint8_t *end, const char *cmdline
     return idx + 1;
 }
 
-void platform_init(void) {
+static void detect_ram_size(uint64_t dtb_phys) {
+    uint64_t map_end = (uint64_t)ARM_PHYS_OFFSET + ARM_RAM_SIZE;
+    if (dtb_phys < ARM_PHYS_OFFSET || dtb_phys + 64 > map_end)
+        dtb_phys = ARM_PHYS_OFFSET;
+    const uint8_t *fdt = (const uint8_t *)(uintptr_t)(dtb_phys - ARM_PHYS_OFFSET + KERNEL_START);
+    uint64_t sz = fdt_find_ram_size(fdt, (uint32_t)(map_end - dtb_phys), ARM_PHYS_OFFSET);
+    sz &= ~0xFFFULL;
+    if (sz >= (16u << 20) && sz < ARM_RAM_SIZE)
+        arm_ram_size = (uint32_t)sz;
+}
+
+void platform_init(uint64_t dtb_phys) {
     arm_uart_puts("Sodium ARM: platform_init (virt machine)\n");
+
+    detect_ram_size(dtb_phys);
 
     arm_install_vectors();
     arm_uart_puts("  Vectors installed\n");
@@ -59,7 +75,7 @@ void platform_init(void) {
     uint32_t phys_alloc_start = fb_phys + ((FB_SIZE + 0xFFF) & ~0xFFF);
 
     memset(&boot_info, 0, sizeof(boot_info));
-    boot_info.ram_size = ARM_RAM_SIZE;
+    boot_info.ram_size = arm_ram_size;
     boot_info.framebuffer_addr = fb_phys;
     boot_info.framebuffer_width = ARM_FB_WIDTH;
     boot_info.framebuffer_height = ARM_FB_HEIGHT;
@@ -82,6 +98,12 @@ void platform_init(void) {
     boot_info.modules_addr = (uint32_t)(uintptr_t)boot_modules;
 
     phys_alloc_start = (phys_alloc_start + 0xFFF) & ~0xFFF;
+
+    if ((uint64_t)phys_alloc_start + ARM_MIN_FREE_AFTER_BOOT > (uint64_t)ARM_PHYS_OFFSET + arm_ram_size) {
+        arm_uart_puts("FATAL: not enough RAM for kernel + framebuffer + heap, increase -m\n");
+        for (;;)
+            arm_wfi();
+    }
 
     arm_uart_puts("  Initializing virtio-gpu\n");
     virtio_gpu_init(fb_phys);

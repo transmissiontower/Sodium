@@ -7,6 +7,9 @@ struct InterruptRegisters;
 
 #define ARM_PHYS_OFFSET 0x40000000
 #define ARM_RAM_SIZE 0x20000000
+#define ARM_MIN_FREE_AFTER_BOOT (10u * 1024 * 1024)
+
+extern uint32_t arm_ram_size;
 
 #define ARM_UART0_BASE 0x09000000
 #define ARM_GIC_DIST_BASE 0x08000000
