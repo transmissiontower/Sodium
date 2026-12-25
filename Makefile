@@ -2,6 +2,7 @@ CROSS ?= aarch64-elf-
 CC      = $(CROSS)gcc
 LD      = $(CROSS)ld
 OBJCOPY = $(CROSS)objcopy
+ELFEDIT = $(CROSS)elfedit
 MCOPY   = mcopy
 KERNEL  = sodium.elf
 KERNEL_BIN = build/sodium.bin
@@ -24,29 +25,32 @@ MKIMAGE ?= $(if $(wildcard $(UBOOT_SRC)/tools/mkimage),$(UBOOT_SRC)/tools/mkimag
 BOOT_SCRIPT = build/boot.scr
 MKFS_FAT ?= $(shell command -v mkfs.fat 2>/dev/null || { prefix=$$(brew --prefix dosfstools 2>/dev/null); if [ -n "$$prefix" ] && [ -x "$$prefix/sbin/mkfs.fat" ]; then printf '%s' "$$prefix/sbin/mkfs.fat"; else printf '%s' mkfs.fat; fi; })
 
-CFLAGS  = -mno-outline-atomics -ffreestanding -Wall -Wextra -O2 -g -mcpu=cortex-a57 -Isrc -Isrc/include -MMD -MP \
+CFLAGS  = -mno-outline-atomics -ffreestanding -Wall -Wextra -O2 -g -mcpu=cortex-a57 -Isrc -Isrc/include -ffunction-sections -fdata-sections -MMD -MP \
            -fno-stack-protector
-USER_CFLAGS = -mno-outline-atomics -ffreestanding -Wall -Wextra -O2 -mcpu=cortex-a57 -mstrict-align -Isrc -Isrc/include -MMD -MP \
+USER_CFLAGS = -mno-outline-atomics -ffreestanding -Wall -Wextra -O2 -mcpu=cortex-a57 -mstrict-align -Isrc -Isrc/include -ffunction-sections -fdata-sections -MMD -MP \
               -fno-stack-protector
 LIBGCC  = $(shell $(CC) -mcpu=cortex-a57 -print-libgcc-file-name)
-LDFLAGS = -T src/arch/aarch64/kernel.ld -nostdlib
-USER_LDFLAGS = -T src/user/linker.ld -nostdlib
+KERNEL_LINKER_SCRIPT = build/kernel.ld
+USER_LINKER_SCRIPT = build/user.ld
+LDFLAGS = -T $(KERNEL_LINKER_SCRIPT) --gc-sections -nostdlib
+USER_LDFLAGS = -T $(USER_LINKER_SCRIPT) --gc-sections -nostdlib
 
 ASSETS_DESK := $(wildcard assets/desk/*)
 ASSETS_SYS  := $(filter-out assets/images/wallpaper.bmp,$(wildcard assets/images/*)) $(wildcard assets/apps/*)
 
 KERNEL_C = src/kernel/core/kernel.c src/kernel/core/tick.c src/drivers/video/bootsplash.c src/kernel/lib/util.c \
  src/drivers/timer.c src/kernel/mm/kmalloc.c src/drivers/video/framebuffer.c \
- src/drivers/video/console_font.c src/kernel/lib/kstdlib.c src/kernel/lib/div64.c \
+ src/drivers/video/console_font.c src/kernel/lib/kstdlib.c \
  src/kernel/lib/math.c src/kernel/core/scheduler.c src/kernel/core/syscalls.c \
  src/drivers/video/bmp.c src/arch/aarch64/gic.c src/arch/aarch64/mmu.c \
  src/arch/aarch64/arch_timer.c src/drivers/virtio/virtio_gpu.c src/drivers/virtio/virtio_input.c \
  src/drivers/virtio/virtio_blk.c src/drivers/uart/uart_pl011.c src/drivers/rtc/rtc_pl031.c \
  src/arch/aarch64/platform.c src/kernel/core/klog.c
 KERNEL_OBJ = $(KERNEL_C:.c=.o) src/arch/aarch64/boot.o src/arch/aarch64/vectors.o src/arch/aarch64/context.o src/arch/aarch64/modules.o
-DEPS := $(patsubst %.c,%.d,$(KERNEL_C)) $(patsubst %.c,%.d,$(shell find src/user -name '*.c'))
--include $(DEPS)
+DEPS := $(KERNEL_OBJ:.o=.d)
+-include $(DEPS) $(wildcard build_aarch64_user/*.d)
 
+.DEFAULT_GOAL := all
 all: image
 
 $(UBOOT):
@@ -58,7 +62,7 @@ $(UBOOT):
 	cp $(UBOOT_SRC)/u-boot.bin $@
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
-src/arch/aarch64/boot.o: src/arch/aarch64/boot.S
+src/arch/aarch64/boot.o: src/arch/aarch64/boot.S src/arch/aarch64/layout.h
 	$(CC) $(CFLAGS) -c $< -o $@
 src/arch/aarch64/vectors.o: src/arch/aarch64/vectors.S
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -131,8 +135,9 @@ $(AARCH64_USER_LIB_OBJ):
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
 define USER_APP_template
-$(AARCH64_USER_DIR)/$(1).elf: $(AARCH64_USER_START_OBJ) $(AARCH64_USER_LIB_OBJ) $(AARCH64_USER_DIR)/$(1).o $$(USER_EXTRA_OBJS_$(1)) src/user/linker.ld
+$(AARCH64_USER_DIR)/$(1).elf: $(AARCH64_USER_START_OBJ) $(AARCH64_USER_LIB_OBJ) $(AARCH64_USER_DIR)/$(1).o $$(USER_EXTRA_OBJS_$(1)) $(USER_LINKER_SCRIPT)
 	$$(LD) $$(USER_LDFLAGS) -o $$@ $$(AARCH64_USER_START_OBJ) $$(AARCH64_USER_LIB_OBJ) $$(AARCH64_USER_DIR)/$(1).o $$(USER_EXTRA_OBJS_$(1)) $$(AARCH64_USER_LIBGCC)
+	$$(ELFEDIT) --output-abiversion 1 $$@
 endef
 $(foreach app,$(USER_APP_NAMES),$(eval $(call USER_APP_template,$(app))))
 $(foreach service,$(USER_SERVICE_NAMES),$(eval $(call USER_APP_template,$(service))))
@@ -145,8 +150,9 @@ define USER_COMMAND_template
 $(AARCH64_USER_DIR)/command_$(1).o: src/user/bin/$(if $(COMMAND_IMPL_$(1)),$(COMMAND_IMPL_$(1)),$(1)).c src/user/bin/command.h
 	@mkdir -p $(AARCH64_USER_DIR)
 	$$(CC) $$(USER_CFLAGS) -c $$< -o $$@
-$(AARCH64_USER_DIR)/command_$(1).elf: $(AARCH64_USER_START_OBJ) $(AARCH64_USER_LIB_OBJ) $(AARCH64_USER_DIR)/command_runtime.o $(AARCH64_USER_DIR)/command_$(1).o src/user/linker.ld
+$(AARCH64_USER_DIR)/command_$(1).elf: $(AARCH64_USER_START_OBJ) $(AARCH64_USER_LIB_OBJ) $(AARCH64_USER_DIR)/command_runtime.o $(AARCH64_USER_DIR)/command_$(1).o $(USER_LINKER_SCRIPT)
 	$$(LD) $$(USER_LDFLAGS) -o $$@ $$(AARCH64_USER_START_OBJ) $$(AARCH64_USER_LIB_OBJ) $$(AARCH64_USER_DIR)/command_runtime.o $$(AARCH64_USER_DIR)/command_$(1).o $$(AARCH64_USER_LIBGCC)
+	$$(ELFEDIT) --output-abiversion 1 $$@
 endef
 $(foreach command,$(USER_COMMAND_NAMES),$(eval $(call USER_COMMAND_template,$(command))))
 
@@ -159,7 +165,13 @@ build/logo.bmp: assets/images/logo.bmp
 src/arch/aarch64/modules.o: src/arch/aarch64/modules.S user_bin build/logo.bmp
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(KERNEL): $(KERNEL_OBJ) src/arch/aarch64/kernel.ld
+$(USER_LINKER_SCRIPT): src/user/linker.ld
+$(KERNEL_LINKER_SCRIPT): src/arch/aarch64/kernel.ld
+$(KERNEL_LINKER_SCRIPT) $(USER_LINKER_SCRIPT): src/arch/aarch64/layout.h
+	@mkdir -p $(dir $@)
+	$(CC) -E -P -x assembler-with-cpp -Isrc $(filter %.ld,$^) -o $@
+
+$(KERNEL): $(KERNEL_OBJ) $(KERNEL_LINKER_SCRIPT)
 	$(LD) $(LDFLAGS) -o $@ $(KERNEL_OBJ) $(LIBGCC)
 
 $(KERNEL_BIN): $(KERNEL)
@@ -239,7 +251,7 @@ $(DATA_DISKS): tools/format_disk.py
 	mv "$@.tmp" "$@"
 
 # QEMU 11.1's HVF backend asserts on a data abort during the U-Boot path.
-# Boot the ELF directly for HVF runs; the kernel embeds its user modules.
+# Boot the AArch64 Image directly for HVF runs.
 run-hvf: disk
 	qemu-system-aarch64 \
 		-M virt,gic-version=3 \
@@ -247,7 +259,7 @@ run-hvf: disk
 		-accel hvf \
 		-m 512M \
 		-rtc base=localtime \
-		-kernel $(KERNEL) \
+		-kernel $(KERNEL_BIN) \
 		-drive if=none,file=$(DISK),format=raw,id=vd0 \
 		-device virtio-blk-device,drive=vd0 \
 		-device virtio-gpu-device \
@@ -263,7 +275,7 @@ run-hvf-multi: disk $(DATA_DISKS)
 		-accel hvf \
 		-m 128M \
 		-rtc base=localtime \
-		-kernel $(KERNEL) \
+		-kernel $(KERNEL_BIN) \
 		-drive if=none,file=$(DISK),format=raw,id=vd0 \
 		-device virtio-blk-device,drive=vd0 \
 		-drive if=none,file=build/data-small.img,format=raw,id=vd1 \
@@ -301,6 +313,6 @@ clean:
 	rm -f boot.log empty.tmp
 	rm -f $(DATA_DISKS)
 	rm -rf build_aarch64_user
-	rm -f build/*.bin build/*.elf build/logo.bmp
+	rm -f build/*.bin build/*.elf build/logo.bmp $(KERNEL_LINKER_SCRIPT) $(USER_LINKER_SCRIPT)
 
 .PHONY: all clean image disk run run-gui run-hvf run-hvf-multi run-tcg user_bin

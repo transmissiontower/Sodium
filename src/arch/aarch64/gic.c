@@ -4,7 +4,7 @@
 #include "kernel/lib/util.h"
 
 #define MAX_IRQ 128
-static void (*irq_handlers[MAX_IRQ])(struct InterruptRegisters *r);
+static void (*irq_handlers[MAX_IRQ])(void);
 
 void arm_gic_init(void) {
     uint32_t dist = GIC_DIST_VIRT;
@@ -93,7 +93,7 @@ void arm_gic_eoi(uint32_t irq) {
     asm volatile("msr ICC_EOIR1_EL1, %0" ::"r"(iar) : "memory");
 }
 
-void arm_gic_install_irq_handler(uint32_t irq, void (*handler)(struct InterruptRegisters *r)) {
+void arm_gic_install_irq_handler(uint32_t irq, void (*handler)(void)) {
     if (irq >= MAX_IRQ)
         return;
     irq_handlers[irq] = handler;
@@ -116,18 +116,10 @@ void arm_irq_dispatch(void) {
     arm_gic_eoi(irq);
 
     if (irq < MAX_IRQ && irq_handlers[irq]) {
-        struct InterruptRegisters fake;
-        memset(&fake, 0, sizeof(fake));
-        irq_handlers[irq](&fake);
+        irq_handlers[irq]();
     }
 
-    extern int virtio_input_get_kbd_irq(void);
-    extern int virtio_input_get_mouse_irq(void);
-    extern void virtio_input_irq(uint32_t irq);
-    extern void virtio_input_poll(void);
-    int ki = virtio_input_get_kbd_irq();
-    int mi = virtio_input_get_mouse_irq();
-    if ((int)irq == ki || (int)irq == mi)
+    if (irq >= ARM_IRQ_VIRTIO_BASE && irq < ARM_IRQ_VIRTIO_BASE + VIRTIO_MMIO_COUNT)
         virtio_input_irq(irq);
 
     if (irq == ARM_IRQ_TIMER || irq == ARM_IRQ_VTIMER) {
@@ -183,7 +175,7 @@ void arm_dabt_handler_c(uint64_t fault_addr, uint32_t fault_status, uint64_t fau
     asm volatile("mov %0, x29" : "=r"(fp));
     KLOG_GIC(LOG_CRIT, "--- Stack trace (FP chain) ---");
     for (int depth = 0; depth < 16 && fp != 0; depth++) {
-        if (fp < 0xC0000000 || fp > 0xFFFFFFFF)
+        if (fp < KERNEL_START || fp > UINT32_MAX)
             break;
         uint64_t *frame = (uint64_t *)fp;
         uint64_t saved_lr = frame[1];
@@ -199,12 +191,12 @@ void arm_dabt_handler_c(uint64_t fault_addr, uint32_t fault_status, uint64_t fau
     extern process_t *volatile current_process;
     if (current_process) {
         KLOG_GIC(LOG_CRIT, "Process: pid=%d name='%s' pd=%x", current_process->pid,
-                 current_process->name, (uint32_t)current_process->pd_phys);
+                 current_process->name, (uint32_t)current_process->root_phys);
     }
 
     {
         uintptr_t cp = (uintptr_t)current_process;
-        int cp_valid = cp >= 0xD0000000UL && cp < 0xE0000000UL;
+        int cp_valid = cp >= KERNEL_HEAP_START && cp < KERNEL_HEAP_LIMIT;
         if (cp_valid && current_process->pid > 0 && current_process->pid < 64) {
             KLOG_PROC(LOG_CRIT, "CRASH pid=%d name='%s' FAR=%x ELR=%x ESR=%x", current_process->pid,
                       current_process->name, (uint32_t)fault_addr, (uint32_t)fault_pc,

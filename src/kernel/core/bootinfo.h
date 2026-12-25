@@ -4,15 +4,16 @@
 #include "stdint.h"
 
 typedef struct {
-    uint32_t start;
-    uint32_t end;
-    uint32_t command_line;
+    const char *name;
+    uint8_t *start;
+    uint8_t *end;
+    int server_type;
 } boot_module_t;
 
 typedef struct {
     uint32_t ram_size;
     uint32_t module_count;
-    uint32_t modules_addr;
+    const boot_module_t *modules;
     uint32_t framebuffer_addr;
     uint32_t framebuffer_width;
     uint32_t framebuffer_height;

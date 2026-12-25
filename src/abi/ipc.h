@@ -47,7 +47,6 @@ typedef struct {
 #define MSG_INPUT_REDIRECT 72
 #define MSG_INPUT_RESTORE 73
 #define MSG_INPUT_INJECT 74
-#define MSG_WAV_PLAY 400
 #define MSG_ALARM 500
 #define MSG_SIGNAL 501
 #define MSG_TERM_ATTACH 600

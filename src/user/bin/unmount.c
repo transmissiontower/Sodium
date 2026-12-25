@@ -28,7 +28,6 @@ void command_main(const char *args) {
         if (current_disk == idx) {
             current_disk = 0;
             current_dir_cluster = 0;
-            qk_disk_select(0);
             qk_setenv("PWD=/sd0");
         }
     } else {

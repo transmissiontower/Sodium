@@ -1,8 +1,12 @@
 #ifndef LIBAPI_H
 #define LIBAPI_H
+#include "abi/block.h"
 #include "abi/events.h"
+#include "abi/input.h"
 #include "abi/ipc.h"
 #include "stdint.h"
+#include "abi/syscalls.h"
+#include "abi/process.h"
 #define STDIN_FILENO 0
 #define STDOUT_FILENO 1
 #define STDERR_FILENO 2
@@ -10,22 +14,9 @@
 #define QK_FD_PIPE_READ 2
 #define QK_FD_PIPE_WRITE 3
 typedef struct {
-    uint32_t width, height, pitch, bpp;
-    void *buffer;
-} fb_info_t;
-typedef struct {
-    uint32_t start, end, flags;
-    char name[16];
-} vmap_region_t;
-typedef struct {
     uint8_t second, minute, hour, day, month;
     uint32_t year;
 } qk_time_t;
-typedef struct {
-    int pid;
-    int state;
-    char name[16];
-} process_info_t;
 typedef enum {
     QK_SERVER_STORAGE = 0,
     QK_SERVER_COMPOSITOR = 1,
@@ -33,25 +24,6 @@ typedef enum {
     QK_SERVER_TTYSH = 3
 } qk_server_type_t;
 
-typedef enum {
-    DISK_TYPE_UNKNOWN = 0,
-    DISK_TYPE_HDD = 1,
-    DISK_TYPE_CDROM = 2,
-    DISK_TYPE_FLOPPY = 3,
-    DISK_TYPE_USB = 4,
-} disk_type_t;
-typedef struct {
-    uint32_t type;
-    uint32_t capacity_lo;
-    uint32_t capacity_hi;
-    uint32_t read_only;
-    uint32_t sector_size;
-} disk_info_t;
-typedef struct {
-    uint32_t sector;
-    uint32_t count;
-    void *buf;
-} blk_io_req_t;
 void qk_sys_exit(int code);
 void qk_sleep(uint32_t ms);
 void qk_yield(void);
@@ -67,8 +39,6 @@ int qk_ipc_recv(message_t *msg);
 int qk_ipc_recv_nb(message_t *msg);
 int qk_ipc_send_recv(int dest_pid, message_t *msg, message_t *reply);
 int qk_sbrk(uint32_t size);
-int qk_map_wallpaper(void **ptr);
-int qk_map_font_atlas(void **ptr);
 int qk_get_vmap(vmap_region_t *out);
 int qk_sys_kill(int pid);
 int qk_get_procs(process_info_t *out, int max);
@@ -79,15 +49,14 @@ void sys_window_close(int id);
 void qk_power_shutdown(void);
 void qk_power_reboot(void);
 void qk_trigger_panic(const char *msg);
-uint8_t qk_input_compat_read(uint16_t port);
-int qk_blk_read(uint32_t sector, uint32_t count, void *buf);
-int qk_blk_write(uint32_t sector, uint32_t count, const void *buf);
+int qk_input_read(input_event_t *events, uint32_t capacity);
+char qk_key_to_char(uint32_t code, uint32_t modifiers);
+uint16_t qk_char_to_key(char c, uint32_t *modifiers);
 
 int qk_disk_count(void);
 int qk_disk_info(int disk_idx, disk_info_t *out);
 int qk_disk_read(int disk_idx, uint32_t sector, uint32_t count, void *buf);
 int qk_disk_write(int disk_idx, uint32_t sector, uint32_t count, const void *buf);
-void qk_disk_select(int disk_idx);
 int qk_virt_to_phys_list(uint32_t virt, uint32_t size, uint32_t *out);
 uint32_t qk_map_phys_list(uint32_t *phys_pages, uint32_t count);
 void *qk_map_foreign_mem(int src_pid, uint32_t src_virt, uint32_t size);

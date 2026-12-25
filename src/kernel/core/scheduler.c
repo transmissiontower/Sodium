@@ -3,6 +3,7 @@
 #include "kernel/core/klog.h"
 #include "kernel/core/process.h"
 #include "stdlib.h"
+#include "abi/syscalls.h"
 #include "kernel/mm/kmalloc.h"
 #include "kernel/mm/memory.h"
 #include "kernel/lib/util.h"
@@ -11,11 +12,10 @@
 process_t *volatile current_process = 0;
 process_t *ready_queue = 0;
 static int next_pid = 1;
-__attribute__((returns_twice)) extern void switch_context(uintptr_t *old_esp, uintptr_t new_esp);
-extern void irq_ret_stub();
+__attribute__((returns_twice)) extern void switch_context(uintptr_t *old_sp, uintptr_t next_sp);
+extern void start_user_context();
 extern uint64_t get_uptime_ms();
 void mm_pmm_free_frame(uint32_t phys);
-void mm_vmm_cleanup_current_dir();
 static process_t *process_to_free = 0;
 
 static void reap_pending(void) {
@@ -23,8 +23,8 @@ static void reap_pending(void) {
     if (!p || p == current_process)
         return;
     process_to_free = 0;
-    if (p->pd_phys)
-        mm_pmm_free_frame((uint32_t)p->pd_phys);
+    if (p->root_phys)
+        mm_pmm_free_frame((uint32_t)p->root_phys);
     if (p->kstack_alloc)
         mm_heap_free((void *)(uintptr_t)p->kstack_alloc);
     mm_heap_free(p);
@@ -33,7 +33,7 @@ static void reap_pending(void) {
 void validate_current(const char *tag) {
     uintptr_t cp = (uintptr_t)current_process;
 
-    if (cp < 0xD0000000UL || cp >= 0xE0000000UL) {
+    if (cp < KERNEL_HEAP_START || cp >= KERNEL_HEAP_LIMIT) {
         KLOG_PROC(LOG_CRIT, "CORRUPT current_process=%lx at %s", (uint64_t)cp, tag);
         extern void kernel_panic(const char *msg);
         kernel_panic("current_process out of range");
@@ -85,12 +85,13 @@ typedef struct __attribute__((packed)) {
     uint32_t type, flags; uint64_t offset, vaddr, paddr, filesz, memsz, align;
 } elf64_phdr_t;
 
-static int load_elf_image(const uint8_t *elf, uint32_t size, uint32_t pd_phys, exec_image_info_t *info) {
+static int load_elf_image(const uint8_t *elf, uint32_t size, uint32_t root_phys, exec_image_info_t *info) {
     if (!elf || !info || size < sizeof(elf64_ehdr_t))
         return -1;
     const elf64_ehdr_t *eh = (const elf64_ehdr_t *)elf;
     if (eh->ident[0] != 0x7f || eh->ident[1] != 'E' || eh->ident[2] != 'L' ||
         eh->ident[3] != 'F' || eh->ident[4] != 2 || eh->ident[5] != 1 || eh->ident[6] != 1 ||
+        eh->ident[8] != 1 || /* Sodium AArch64 x8 syscall ABI */
         eh->version != 1 || eh->machine != 183 || eh->type != 2 ||
         eh->ehsize < sizeof(elf64_ehdr_t) || eh->phentsize < sizeof(elf64_phdr_t) ||
         !eh->phnum || eh->entry > UINT32_MAX || (eh->entry & 3) ||
@@ -100,9 +101,9 @@ static int load_elf_image(const uint8_t *elf, uint32_t size, uint32_t pd_phys, e
     int entry_is_executable = 0;
     for (uint32_t i = 0; i < eh->phnum; i++) {
         const elf64_phdr_t *ph = (const elf64_phdr_t *)(elf + eh->phoff + (uint64_t)i * eh->phentsize);
-        if (ph->type != 1) continue;
+        if (ph->type != 1 || (!ph->memsz && !ph->filesz)) continue;
         if (ph->filesz > ph->memsz || ph->offset > size || ph->filesz > size - ph->offset ||
-            ph->vaddr > UINT32_MAX || ph->memsz > UINT32_MAX || ph->vaddr + ph->memsz > 0x80000000ULL ||
+            ph->vaddr > UINT32_MAX || ph->memsz > UINT32_MAX || ph->vaddr + ph->memsz > USER_FB_VIRT_START ||
             (ph->align > 1 && ((ph->align & (ph->align - 1)) ||
                                (ph->vaddr % ph->align) != (ph->offset % ph->align))) ||
             ((ph->vaddr ^ ph->offset) & 0xFFFU))
@@ -118,7 +119,7 @@ static int load_elf_image(const uint8_t *elf, uint32_t size, uint32_t pd_phys, e
         return -1;
     uint32_t first = (uint32_t)low & ~4095U, end = ((uint32_t)high + 4095U) & ~4095U;
     for (uint32_t va = first; va < end; va += 4096) {
-        uint32_t page_flags = PAGE_FLAG_PRESENT | PAGE_FLAG_USER;
+        uint32_t page_flags = PAGE_FLAG_USER;
         int page_used = 0;
         for (uint32_t i = 0; i < eh->phnum; i++) {
             const elf64_phdr_t *ph = (const elf64_phdr_t *)(elf + eh->phoff + (uint64_t)i * eh->phentsize);
@@ -132,9 +133,9 @@ static int load_elf_image(const uint8_t *elf, uint32_t size, uint32_t pd_phys, e
         if (!page_used) continue;
         uint32_t phys = mm_pmm_alloc_frame(); if (!phys) return -1;
         mm_vmm_map_page(va, phys, page_flags);
-        uint32_t mapped = mm_user_virt_to_phys_dir(pd_phys, va);
+        uint32_t mapped = mm_user_virt_to_phys_in(root_phys, va);
         if (!mapped) return -1;
-        memset((void *)(uintptr_t)(0x80000000U + (mapped & ~0xFFFU)), 0, 4096);
+        memset((void *)arm_ram_virt(mapped & ~0xFFFU), 0, 4096);
     }
     for (uint32_t i = 0; i < eh->phnum; i++) {
         const elf64_phdr_t *ph = (const elf64_phdr_t *)(elf + eh->phoff + (uint64_t)i * eh->phentsize);
@@ -142,11 +143,11 @@ static int load_elf_image(const uint8_t *elf, uint32_t size, uint32_t pd_phys, e
         uint64_t copied = 0;
         while (copied < ph->filesz) {
             uint32_t va = (uint32_t)(ph->vaddr + copied);
-            uint32_t phys = mm_user_virt_to_phys_dir(pd_phys, va);
+            uint32_t phys = mm_user_virt_to_phys_in(root_phys, va);
             if (!phys) return -1;
             uint32_t chunk = 4096U - (phys & 0xFFFU);
             if (chunk > ph->filesz - copied) chunk = (uint32_t)(ph->filesz - copied);
-            memcpy((void *)(uintptr_t)(0x80000000U + phys), elf + ph->offset + copied, chunk);
+            memcpy((void *)arm_ram_virt(phys), elf + ph->offset + copied, chunk);
             copied += chunk;
         }
     }
@@ -158,9 +159,9 @@ static int load_elf_image(const uint8_t *elf, uint32_t size, uint32_t pd_phys, e
                 ph->vaddr + ph->memsz > va) { page_used = 1; break; }
         }
         if (!page_used) continue;
-        uint32_t phys = mm_user_virt_to_phys_dir(pd_phys, va);
+        uint32_t phys = mm_user_virt_to_phys_in(root_phys, va);
         if (!phys) return -1;
-        uintptr_t alias = (uintptr_t)(0x80000000U + (phys & ~0xFFFU));
+        uintptr_t alias = arm_ram_virt(phys & ~0xFFFU);
         for (uint32_t off = 0; off < 4096; off += 64)
             asm volatile("dc cvau, %0" :: "r"((uint64_t)(alias + off)) : "memory");
     }
@@ -171,7 +172,7 @@ void k_scheduler_init() {
     process_t *kernel_proc = (process_t *)mm_heap_alloc(sizeof(process_t));
     kernel_proc->pid = 0;
     kernel_proc->parent_pid = -1;
-    kernel_proc->pd_phys = (uintptr_t)arm_get_ttbr0();
+    kernel_proc->root_phys = (uintptr_t)arm_get_ttbr0();
     kernel_proc->state = PROCESS_RUNNING;
     kernel_proc->next = kernel_proc;
     kernel_proc->ipc_queue.head = 0;
@@ -233,16 +234,16 @@ void k_scheduler_yield() {
     current_process = next_proc;
     current_process->state = PROCESS_RUNNING;
     {
-        uintptr_t new_pd = current_process->pd_phys;
-        uintptr_t new_esp = current_process->esp;
-        arm_set_ttbr0((uint32_t)new_pd);
+        uintptr_t next_root = current_process->root_phys;
+        uintptr_t next_sp = current_process->saved_sp;
+        arm_set_ttbr0((uint32_t)next_root);
         arm_tlb_flush_all();
 
         extern volatile int hvf_ttbr0_changed;
         hvf_ttbr0_changed = 1;
         extern void hvf_sync_pagetables(void);
         hvf_sync_pagetables();
-        switch_context(&old_proc->esp, new_esp);
+        switch_context(&old_proc->saved_sp, next_sp);
         validate_current("yield-post");
     }
     reap_pending();
@@ -308,24 +309,25 @@ process_t *k_proc_spawn(uint8_t *code, uint32_t size) {
     proc->image_end = 0;
     proc->kernel_stack = 0;
     proc->kstack_alloc = 0;
-    proc->esp = 0;
-    uint32_t new_pd_phys = mm_pmm_alloc_frame();
-    if (!new_pd_phys) {
+    proc->saved_sp = 0;
+    uint32_t new_root_phys = mm_pmm_alloc_frame();
+    if (!new_root_phys) {
         mm_heap_free(proc);
         mm_heap_free(temp_code);
         return 0;
     }
-    uint64_t *new_pd_virt64 = (uint64_t *)(uintptr_t)(new_pd_phys + 0x80000000U);
-    memset(new_pd_virt64, 0, 4096);
+    uint64_t *new_l1 = (uint64_t *)arm_ram_virt(new_root_phys);
+    memset(new_l1, 0, 4096);
 
     extern uint64_t aarch64_kernel_l1[];
-    new_pd_virt64[3] = aarch64_kernel_l1[3];
+    new_l1[ARM_KERNEL_L1_INDEX] = aarch64_kernel_l1[ARM_KERNEL_L1_INDEX];
+    new_l1[ARM_DIRECT_L1_INDEX] = aarch64_kernel_l1[ARM_DIRECT_L1_INDEX];
 
     for (int ci = 0; ci < 4096; ci += 64)
-        asm volatile("dc civac, %0" ::"r"((uint64_t)(uintptr_t)new_pd_virt64 + ci) : "memory");
+        asm volatile("dc civac, %0" ::"r"((uint64_t)(uintptr_t)new_l1 + ci) : "memory");
     asm volatile("dsb sy" ::: "memory");
     extern void mm_vmm_set_l1_override(uint64_t *);
-    mm_vmm_set_l1_override(new_pd_virt64);
+    mm_vmm_set_l1_override(new_l1);
     void *kstack_virt = mm_heap_alloc(KSTACK_SIZE + KSTACK_GUARD);
     if (!kstack_virt) {
         KLOG_SCHED(LOG_ERROR, "spawn pid=%d: OOM allocating kernel stack", proc->pid);
@@ -335,21 +337,18 @@ process_t *k_proc_spawn(uint8_t *code, uint32_t size) {
 
     proc->kernel_stack = ((uintptr_t)kstack_virt + KSTACK_SIZE) & ~0xFUL;
     proc->state = PROCESS_READY;
-    uint32_t user_stack_virt = 0xB0000000;
-    uint32_t user_stack_pages = 16;
-    uint32_t user_stack_size = user_stack_pages * 4096;
-    uint32_t flags = PAGE_FLAG_PRESENT | PAGE_FLAG_WRITE | PAGE_FLAG_USER;
-    for (uint32_t s = 0; s < user_stack_pages; s++) {
+    uint32_t flags = PAGE_FLAG_WRITE | PAGE_FLAG_USER;
+    for (uint32_t s = 0; s < USER_STACK_SIZE / 4096; s++) {
         uint32_t user_stack_phys = mm_pmm_alloc_frame();
         if (!user_stack_phys) {
             goto spawn_fail;
         }
-        mm_vmm_map_page(user_stack_virt + s * 4096, user_stack_phys, flags);
-        memset((void *)(uintptr_t)(user_stack_phys + 0x80000000U), 0, 4096);
+        mm_vmm_map_page(USER_STACK_BASE + s * 4096, user_stack_phys, flags);
+        memset((void *)arm_ram_virt(user_stack_phys), 0, 4096);
     }
     exec_image_info_t image_info;
     int load_res = -1;
-    load_res = load_elf_image(temp_code, size, new_pd_phys, &image_info);
+    load_res = load_elf_image(temp_code, size, new_root_phys, &image_info);
     if (load_res != 0) {
         goto spawn_fail;
     }
@@ -363,28 +362,28 @@ process_t *k_proc_spawn(uint8_t *code, uint32_t size) {
         extern void mm_vmm_clear_l1_override(void);
         mm_vmm_clear_l1_override();
     }
-    proc->pd_phys = new_pd_phys;
+    proc->root_phys = new_root_phys;
     proc->heap_end = (image_info.image_end + 0xFFF) & ~0xFFF;
     proc->image_base = image_info.image_base;
     proc->image_end = proc->heap_end;
-    proc->shared_virt_bump = 0x88000000;
+    proc->shared_virt_bump = USER_SHARED_BASE;
     {
         uint64_t *sp64 = (uint64_t *)proc->kernel_stack;
 
-        *--sp64 = (uint64_t)(user_stack_virt + user_stack_size);
+        *--sp64 = (uint64_t)(USER_STACK_BASE + USER_STACK_SIZE);
         *--sp64 = (uint64_t)image_info.entry;
 
         sp64 -= 14;
 
         sp64[10] = 0;
-        sp64[11] = (uint64_t)(uintptr_t)irq_ret_stub;
+        sp64[11] = (uint64_t)(uintptr_t)start_user_context;
 
         for (int i = 0; i < 10; i++)
             sp64[i] = 0;
 
         sp64[12] = 0;
         sp64[13] = 0;
-        proc->esp = (uintptr_t)sp64;
+        proc->saved_sp = (uintptr_t)sp64;
     }
     proc->next = ready_queue->next;
     ready_queue->next = proc;
@@ -397,8 +396,8 @@ spawn_fail:
     mm_vmm_clear_l1_override();
 }
 
-    mm_vmm_cleanup_dir_phys(new_pd_phys); 
-    mm_pmm_free_frame(new_pd_phys);
+    mm_vmm_destroy_address_space(new_root_phys);
+    mm_pmm_free_frame(new_root_phys);
     if (!temp_code_freed)
         mm_heap_free(temp_code);
     if (proc->kernel_stack) {
@@ -440,7 +439,6 @@ void k_proc_terminate(int pid) {
             prev->next = curr->next;
             if (current_process == curr) {
                 KLOG_PROC(LOG_WARN, "KILL-SELF pid=%d → cleanup + yield", pid);
-                mm_vmm_cleanup_current_dir();
 
                 curr->state = PROCESS_ZOMBIE;
                 reap_pending();
@@ -448,9 +446,9 @@ void k_proc_terminate(int pid) {
                 k_scheduler_yield();
             } else {
                 if (curr->state != PROCESS_ZOMBIE) {
-                    mm_vmm_cleanup_dir_phys((uint32_t)curr->pd_phys);
-                    if (curr->pd_phys)
-                        mm_pmm_free_frame((uint32_t)curr->pd_phys);
+                    mm_vmm_destroy_address_space((uint32_t)curr->root_phys);
+                    if (curr->root_phys)
+                        mm_pmm_free_frame((uint32_t)curr->root_phys);
                     if (curr->kstack_alloc)
                         mm_heap_free((void *)(uintptr_t)curr->kstack_alloc);
                     mm_heap_free(curr);
@@ -472,15 +470,15 @@ void k_scheduler_direct_switch(process_t *dest) {
     current_process = dest;
     dest->state = PROCESS_RUNNING;
     {
-        uintptr_t new_pd = dest->pd_phys;
-        uintptr_t new_esp = dest->esp;
-        arm_set_ttbr0((uint32_t)new_pd);
+        uintptr_t next_root = dest->root_phys;
+        uintptr_t next_sp = dest->saved_sp;
+        arm_set_ttbr0((uint32_t)next_root);
         arm_tlb_flush_all();
         extern volatile int hvf_ttbr0_changed;
         hvf_ttbr0_changed = 1;
         extern void hvf_sync_pagetables(void);
         hvf_sync_pagetables();
-        switch_context(&old->esp, new_esp);
+        switch_context(&old->saved_sp, next_sp);
         validate_current("direct-post");
     }
     reap_pending();

@@ -1,3 +1,5 @@
+#include "arch/aarch64/layout.h"
+
 ENTRY(_start)
 OUTPUT_FORMAT("elf64-littleaarch64")
 OUTPUT_ARCH(aarch64)
@@ -8,42 +10,42 @@ PHDRS {
 }
 
 SECTIONS {
-    . = 0xC0010000;
+    . = KERNEL_START + KERNEL_LOAD_OFFSET;
 
-    .boot ALIGN(4K) : AT(ADDR(.boot) - 0xC0000000 + 0x40000000) {
-        *(.boot)
+    .boot ALIGN(4K) : AT(ADDR(.boot) - KERNEL_START + ARM_PHYS_OFFSET) {
+        KEEP(*(.boot))
     } :text
 
-    .vectors ALIGN(4K) : AT(ADDR(.vectors) - 0xC0000000 + 0x40000000) {
-        *(.vectors)
+    .vectors ALIGN(4K) : AT(ADDR(.vectors) - KERNEL_START + ARM_PHYS_OFFSET) {
+        KEEP(*(.vectors))
     } :text
 
-    .text ALIGN(4K) : AT(ADDR(.text) - 0xC0000000 + 0x40000000) {
+    .text ALIGN(4K) : AT(ADDR(.text) - KERNEL_START + ARM_PHYS_OFFSET) {
         *(.text)
     } :text
 
-    .rodata ALIGN(4K) : AT(ADDR(.rodata) - 0xC0000000 + 0x40000000) {
+    .rodata ALIGN(4K) : AT(ADDR(.rodata) - KERNEL_START + ARM_PHYS_OFFSET) {
         *(.rodata*)
     } :text
 
-    .data ALIGN(4K) : AT(ADDR(.data) - 0xC0000000 + 0x40000000) {
-        *(.data)
+    .data ALIGN(4K) : AT(ADDR(.data) - KERNEL_START + ARM_PHYS_OFFSET) {
+        *(.data .data.*)
     } :data
 
 
 
-    .modules ALIGN(4K) : AT(ADDR(.modules) - 0xC0000000 + 0x40000000) {
+    .modules ALIGN(4K) : AT(ADDR(.modules) - KERNEL_START + ARM_PHYS_OFFSET) {
         *(.modules)
     } :data
 
     _bss_start = .;
-    .bss ALIGN(4K) : AT(ADDR(.bss) - 0xC0000000 + 0x40000000) {
+    .bss ALIGN(4K) : AT(ADDR(.bss) - KERNEL_START + ARM_PHYS_OFFSET) {
         *(COMMON)
-        *(.bss)
+        *(.bss .bss.*)
     } :data
     _bss_end = .;
 
     . = ALIGN(4096);
     _kernel_end = .;
-    kernel_end = .;
+    _image_mem_size = _kernel_end - _start;
 }

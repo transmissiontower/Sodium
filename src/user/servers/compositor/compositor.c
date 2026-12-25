@@ -1,4 +1,3 @@
-#include "drivers/video/bitmaps.h"
 #include "user/servers/compositor/output.h"
 #include "user/servers/compositor/desktop_shell.h"
 #include "abi/events.h"
@@ -63,7 +62,6 @@ typedef struct {
 #define POWER_MENU_WIDTH 125
 #define POWER_MENU_ITEM_H 40
 #define POWER_MENU_RADIUS 9
-#define POWER_ICON_SCALE 1
 #define POWER_MENU_UP_OFFSET 8
 #define POWER_MENU_TEXT_COLOR 0xFFE1E5EB
 #define POWER_MENU_SURFACE_COLOR COLOR_WIN_HEADER
@@ -84,8 +82,6 @@ static int blur_snapshot_h = 0;
 static int blur_snapshot_valid = 0;
 static int storage_server_pid = -1;
 static uint32_t current_time_ms = 0;
-static uint32_t desktop_notification_until = 0;
-static char desktop_notification_text[64];
 typedef struct {
     int active;
     int source_pid;
@@ -95,7 +91,6 @@ typedef struct {
     uint8_t data[4096];
 } drag_session_t;
 static drag_session_t g_drag;
-#define DESKTOP_NOTIFICATION_MS 3200
 
 #ifndef ICON_IMAGE
 #define ICON_IMAGE 0xEA06
@@ -108,19 +103,10 @@ static inline int clamp_int(int v, int min, int max) {
         return max;
     return v;
 }
-static inline int abs_int(int v) {
-    return (v < 0) ? -v : v;
-}
 static int ensure_storage_pid(void) {
     if (storage_server_pid < 0)
         storage_server_pid = qk_get_server_pid(QK_SERVER_STORAGE);
     return (storage_server_pid < 0) ? -1 : 0;
-}
-void compositor_notify(const char *text) {
-    if (!text)
-        return;
-    strncpy(desktop_notification_text, text, sizeof(desktop_notification_text) - 1);
-    desktop_notification_until = qk_get_uptime() + DESKTOP_NOTIFICATION_MS;
 }
 static int wait_for_storage_reply(message_t *resp) {
     if (!resp)
@@ -212,9 +198,6 @@ static void *load_file_from_storage(const char *filename, uint32_t *out_size) {
     return buffer;
 }
 
-void *compositor_load_file(const char *path, uint32_t *size) {
-    return load_file_from_storage(path, size);
-}
 
 static int desk_icon_id(const char *name) {
     int len = strlen(name);
@@ -430,21 +413,6 @@ void render_sleep_screen(void) {
     draw_string_vector(&ctx, cx - (int)strlen(hint) * 4, (int)ctx.height / 2 + 20, hint,
                        COLOR_WIN_ACTIVE);
 }
-static void render_desktop_notification(void) {
-    if (!desktop_notification_until || current_time_ms >= desktop_notification_until ||
-        !desktop_notification_text[0])
-        return;
-    int padding = 20;
-    int h = 42;
-    int text_w = (int)strlen(desktop_notification_text) * 8;
-    int w = text_w + padding * 2;
-    if (w < 160)
-        w = 160;
-    int x = 60;
-    int y = (int)ctx.height - h - 60;
-    gfx_rect_rounded_fill(&ctx, x, y, w, h, 16, 0xAA000000);
-    draw_string_vector(&ctx, x + padding, y + 12, desktop_notification_text, COLOR_WIN_ACTIVE);
-}
 void render_debug_overlay(void) {
     if (!debug_overlay_visible)
         return;
@@ -490,8 +458,10 @@ void render_debug_overlay(void) {
 static void process_message(message_t *msg) {
     total_ipc_messages++;
     if (msg->type == MSG_KEY_EVENT || msg->type == MSG_MOUSE_EVENT) {
+        if (msg->sender_pid != qk_get_server_pid(QK_SERVER_INPUT))
+            return;
         Event *e = (Event *)msg->payload;
-        if (e->type == EVENT_KEY_PRESS && msg->data1 == 0x58) {
+        if (e->type == EVENT_KEY_PRESS && e->key == KEY_F12) {
             debug_overlay_visible = !debug_overlay_visible;
             return;
         }
@@ -502,7 +472,7 @@ static void process_message(message_t *msg) {
                 return;
             }
             if (power_overlay_visible) {
-                if (e->type == EVENT_KEY_PRESS && e->key == 0x01)
+                if (e->type == EVENT_KEY_PRESS && e->key == KEY_ESC)
                     close_power_overlay();
                 return;
             }
@@ -825,7 +795,6 @@ void render() {
     }
     render_power_overlay();
     render_sleep_screen();
-    render_desktop_notification();
     render_debug_overlay();
 
     if (g_drag.active && g_drag.data_type == 1 && g_drag.data_len >= 9) {

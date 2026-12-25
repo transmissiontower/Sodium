@@ -86,16 +86,26 @@ void render_ui() {
         const char *st_s = "WAIT";
         uint32_t st_clr = 0xFF666666;
         switch (procs[i].state) {
-        case 0:
+        case PROCESS_READY:
             st_s = "READY";
             st_clr = 0xFFCCCCCC;
             break;
-        case 1:
+        case PROCESS_RUNNING:
             st_s = "RUN";
             st_clr = 0xFFFFFFFF;
             break;
-        case 4:
-            st_s = "IRQ";
+        case PROCESS_BLOCKED:
+            st_s = "BLOCK";
+            break;
+        case PROCESS_ZOMBIE:
+            st_s = "ZOMBIE";
+            break;
+        case PROCESS_IPC_WAIT:
+            st_s = "IPC";
+            st_clr = 0xFF888888;
+            break;
+        case PROCESS_WAIT_PID:
+            st_s = "CHILD";
             st_clr = 0xFF888888;
             break;
         }

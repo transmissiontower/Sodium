@@ -1,7 +1,7 @@
 .section .text
 .global switch_context
 .global enter_user_mode
-.global irq_ret_stub
+.global start_user_context
 .extern hvf_sync_pagetables
 
 switch_context:
@@ -56,7 +56,7 @@ switch_context:
 
     ret
 
-irq_ret_stub:
+start_user_context:
     ldp     x0, x1, [sp], #16
 
 enter_user_mode:

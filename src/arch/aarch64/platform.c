@@ -13,7 +13,6 @@ extern uint8_t _mod_storage_server_start[], _mod_storage_server_end[];
 extern uint8_t _mod_input_server_start[], _mod_input_server_end[];
 extern uint8_t _mod_time_server_start[], _mod_time_server_end[];
 extern uint8_t _mod_comp_start[], _mod_comp_end[];
-extern uint8_t _mod_logo_start[], _mod_logo_end[];
 extern uint8_t _mod_terminal_start[], _mod_terminal_end[];
 extern uint8_t _mod_ttysh_start[], _mod_ttysh_end[];
 extern uint8_t _mod_init_start[], _mod_init_end[];
@@ -27,36 +26,29 @@ void arm_install_vectors(void);
 uint32_t arm_ram_size = ARM_RAM_SIZE;
 
 static boot_info_t boot_info;
-#define MAX_BOOT_MODULES 12
-static boot_module_t boot_modules[MAX_BOOT_MODULES];
-static char module_command_lines[MAX_BOOT_MODULES][128];
-
-static int add_module(int idx, uint8_t *start, uint8_t *end, const char *cmdline) {
-    if (start == end)
-        return idx;
-    uint32_t phys_start = (uint32_t)(uintptr_t)start - 0xC0000000 + ARM_PHYS_OFFSET;
-    uint32_t phys_end = (uint32_t)(uintptr_t)end - 0xC0000000 + ARM_PHYS_OFFSET;
-    boot_modules[idx].start = phys_start;
-    boot_modules[idx].end = phys_end;
-    int len = 0;
-    while (cmdline[len] && len < 126) {
-        module_command_lines[idx][len] = cmdline[len];
-        len++;
-    }
-    module_command_lines[idx][len] = 0;
-    boot_modules[idx].command_line = (uint32_t)(uintptr_t)module_command_lines[idx];
-    return idx + 1;
-}
+static const boot_module_t boot_modules[] = {
+    {"storage_server", _mod_storage_server_start, _mod_storage_server_end, 0},
+    {"input_server", _mod_input_server_start, _mod_input_server_end, 2},
+    {"time_server", _mod_time_server_start, _mod_time_server_end, -1},
+    {"comp", _mod_comp_start, _mod_comp_end, 1},
+    {"ttysh", _mod_ttysh_start, _mod_ttysh_end, 3},
+    {"terminal", _mod_terminal_start, _mod_terminal_end, -1},
+    {"init", _mod_init_start, _mod_init_end, -1},
+};
 
 static void detect_ram_size(uint64_t dtb_phys) {
     uint64_t map_end = (uint64_t)ARM_PHYS_OFFSET + ARM_RAM_SIZE;
-    if (dtb_phys < ARM_PHYS_OFFSET || dtb_phys + 64 > map_end)
-        dtb_phys = ARM_PHYS_OFFSET;
-    const uint8_t *fdt = (const uint8_t *)(uintptr_t)(dtb_phys - ARM_PHYS_OFFSET + KERNEL_START);
-    uint64_t sz = fdt_find_ram_size(fdt, (uint32_t)(map_end - dtb_phys), ARM_PHYS_OFFSET);
-    sz &= ~0xFFFULL;
-    if (sz >= (16u << 20) && sz < ARM_RAM_SIZE)
-        arm_ram_size = (uint32_t)sz;
+    if (dtb_phys >= ARM_PHYS_OFFSET && dtb_phys <= map_end - 64) {
+        const uint8_t *fdt = (const uint8_t *)arm_ram_virt(dtb_phys);
+        uint64_t size = fdt_find_ram_size(fdt, (uint32_t)(map_end - dtb_phys), ARM_PHYS_OFFSET);
+        if (size >= (16u << 20)) {
+            arm_ram_size = size < ARM_RAM_SIZE ? (uint32_t)size & ~0xFFFU : ARM_RAM_SIZE;
+            return;
+        }
+    }
+    arm_uart_puts("FATAL: missing RAM description in boot device tree\n");
+    for (;;)
+        arm_wfi();
 }
 
 void platform_init(uint64_t dtb_phys) {
@@ -70,7 +62,7 @@ void platform_init(uint64_t dtb_phys) {
     arm_gic_init();
     arm_uart_puts("  GIC initialized\n");
 
-    uint32_t kernel_end_phys = (uint32_t)(uintptr_t)&_kernel_end - 0xC0000000 + ARM_PHYS_OFFSET;
+    uint32_t kernel_end_phys = arm_kernel_image_phys(&_kernel_end);
     uint32_t fb_phys = (kernel_end_phys + 0xFFFFF) & ~0xFFFFF;
     uint32_t phys_alloc_start = fb_phys + ((FB_SIZE + 0xFFF) & ~0xFFF);
 
@@ -82,20 +74,8 @@ void platform_init(uint64_t dtb_phys) {
     boot_info.framebuffer_bpp = ARM_FB_BPP;
     boot_info.framebuffer_pitch = ARM_FB_WIDTH * (ARM_FB_BPP / 8);
 
-    int n = 0;
-    n = add_module(n, _mod_storage_server_start, _mod_storage_server_end,
-                   "storage_server role=service");
-    n = add_module(n, _mod_input_server_start, _mod_input_server_end,
-                   "input_server role=service");
-    n = add_module(n, _mod_time_server_start, _mod_time_server_end, "time_server role=service");
-    n = add_module(n, _mod_comp_start, _mod_comp_end, "comp role=service");
-    n = add_module(n, _mod_logo_start, _mod_logo_end, "type=logo");
-    n = add_module(n, _mod_ttysh_start, _mod_ttysh_end, "ttysh");
-    n = add_module(n, _mod_terminal_start, _mod_terminal_end, "terminal");
-    n = add_module(n, _mod_init_start, _mod_init_end, "init");
-
-    boot_info.module_count = n;
-    boot_info.modules_addr = (uint32_t)(uintptr_t)boot_modules;
+    boot_info.module_count = sizeof(boot_modules) / sizeof(boot_modules[0]);
+    boot_info.modules = boot_modules;
 
     phys_alloc_start = (phys_alloc_start + 0xFFF) & ~0xFFF;
 

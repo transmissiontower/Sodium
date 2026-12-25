@@ -408,120 +408,14 @@ static int attach_ttysh_service(void) {
 }
 
 static void term_paste_to_ttysh(int tpid, const char *text, int len) {
-    static const uint8_t asc[26] = {0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17,
-                                    0x24, 0x25, 0x26, 0x32, 0x31, 0x18, 0x19, 0x10, 0x13,
-                                    0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C};
-
-    static const uint8_t dsc[10] = {0x0B, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A};
     for (int i = 0; i < len; i++) {
-        char c = text[i];
-        uint8_t sc = 0;
-        uint32_t mods = 0;
-        if (c >= 'a' && c <= 'z') {
-            sc = asc[c - 'a'];
-        } else if (c >= 'A' && c <= 'Z') {
-            sc = asc[c - 'A'];
-            mods = 0x01;
-        } else if (c >= '0' && c <= '9') {
-            sc = dsc[c - '0'];
-        } else if (c == ' ')
-            sc = 0x39;
-        else if (c == '\n')
-            sc = 0x1C;
-        else if (c == '-')
-            sc = 0x0C;
-        else if (c == '=')
-            sc = 0x0D;
-        else if (c == '[')
-            sc = 0x1A;
-        else if (c == ']')
-            sc = 0x1B;
-        else if (c == ';')
-            sc = 0x27;
-        else if (c == '\'')
-            sc = 0x28;
-        else if (c == '`')
-            sc = 0x29;
-        else if (c == '\\')
-            sc = 0x2B;
-        else if (c == ',')
-            sc = 0x33;
-        else if (c == '.')
-            sc = 0x34;
-        else if (c == '/')
-            sc = 0x35;
-        else if (c == '\t')
-            sc = 0x0F;
-        else if (c == '_') {
-            sc = 0x0C;
-            mods = 0x01;
-        } else if (c == '+') {
-            sc = 0x0D;
-            mods = 0x01;
-        } else if (c == '{') {
-            sc = 0x1A;
-            mods = 0x01;
-        } else if (c == '}') {
-            sc = 0x1B;
-            mods = 0x01;
-        } else if (c == ':') {
-            sc = 0x27;
-            mods = 0x01;
-        } else if (c == '"') {
-            sc = 0x28;
-            mods = 0x01;
-        } else if (c == '~') {
-            sc = 0x29;
-            mods = 0x01;
-        } else if (c == '|') {
-            sc = 0x2B;
-            mods = 0x01;
-        } else if (c == '<') {
-            sc = 0x33;
-            mods = 0x01;
-        } else if (c == '>') {
-            sc = 0x34;
-            mods = 0x01;
-        } else if (c == '?') {
-            sc = 0x35;
-            mods = 0x01;
-        } else if (c == '!') {
-            sc = 0x02;
-            mods = 0x01;
-        } else if (c == '@') {
-            sc = 0x03;
-            mods = 0x01;
-        } else if (c == '#') {
-            sc = 0x04;
-            mods = 0x01;
-        } else if (c == '$') {
-            sc = 0x05;
-            mods = 0x01;
-        } else if (c == '%') {
-            sc = 0x06;
-            mods = 0x01;
-        } else if (c == '^') {
-            sc = 0x07;
-            mods = 0x01;
-        } else if (c == '&') {
-            sc = 0x08;
-            mods = 0x01;
-        } else if (c == '*') {
-            sc = 0x09;
-            mods = 0x01;
-        } else if (c == '(') {
-            sc = 0x0A;
-            mods = 0x01;
-        } else if (c == ')') {
-            sc = 0x0B;
-            mods = 0x01;
-        } else
+        uint32_t mods;
+        uint16_t code = qk_char_to_key(text[i], &mods);
+        if (!code)
             continue;
-        message_t km;
-        memset(&km, 0, sizeof(km));
-        km.type = MSG_KEY_EVENT;
-        km.data1 = (uint32_t)sc;
-        km.data2 = mods;
+        message_t km = {.type = MSG_KEY_EVENT, .data1 = code, .data2 = mods};
+        Event *event = (Event *)km.payload;
+        *event = (Event){.type = EVENT_KEY_PRESS, .key = code};
         qk_sys_ipc_send(tpid, &km);
     }
 }
@@ -632,55 +526,25 @@ int main(void) {
         if (msg.type != MSG_KEY_EVENT)
             continue;
 
-        uint32_t raw = msg.data1;
-        bool is_rel = (raw & 0x80) != 0;
-        uint8_t code = (uint8_t)(raw & 0x7F);
-        bool ext = (raw & 0x100) != 0;
-
-        static int awaiting_ext = 0;
-        static bool ctrl_held = false;
-        if (code == 0x1D) {
-            ctrl_held = !is_rel;
-        }
-        if (!ext && code == 0x00) {
-            awaiting_ext = 1;
+        if (((Event *)msg.payload)->type != EVENT_KEY_PRESS)
             continue;
-        }
-        if (is_rel) {
-            awaiting_ext = 0;
-            continue;
-        }
+        uint32_t code = msg.data1;
+        bool ctrl_held = (msg.data2 & KEY_MOD_CTRL) != 0;
 
-        if (awaiting_ext || ext) {
-            awaiting_ext = 0;
-            if (code == 0x49) {
-                scroll_up += vis_rows / 2;
-                clamp_scroll_up();
-                term_render();
-            } else if (code == 0x51) {
-                scroll_up -= vis_rows / 2;
-                clamp_scroll_up();
-                term_render();
-            } else if (ttysh_pid > 0) {
-                qk_sys_ipc_send(ttysh_pid, &msg);
-            }
-            continue;
-        }
-
-        if (code == 0x49) {
+        if (code == KEY_PAGEUP) {
             scroll_up += vis_rows / 2;
             clamp_scroll_up();
             term_render();
             continue;
         }
-        if (code == 0x51) {
+        if (code == KEY_PAGEDOWN) {
             scroll_up -= vis_rows / 2;
             clamp_scroll_up();
             term_render();
             continue;
         }
 
-        if (ctrl_held && code == 0x2E && sel_line0 >= 0 &&
+        if (ctrl_held && code == KEY_C && sel_line0 >= 0 &&
             !(sel_line0 == sel_line1 && sel_col0 == sel_col1)) {
             int a_line, a_col, b_line, b_col;
             if (sel_line0 < sel_line1 || (sel_line0 == sel_line1 && sel_col0 <= sel_col1)) {
@@ -715,7 +579,7 @@ int main(void) {
             continue;
         }
 
-        if (ctrl_held && code == 0x2F && ttysh_pid > 0) {
+        if (ctrl_held && code == KEY_V && ttysh_pid > 0) {
             char cbuf[4096];
             int clen = clip_get(cbuf, sizeof(cbuf));
             if (clen > 0)

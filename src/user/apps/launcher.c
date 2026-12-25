@@ -32,8 +32,6 @@
 #define C_CURSOR   0xFFBBBBBBu
 #define C_ICON_BG  0xFF333333u
 
-#define KEY_MOD_SHIFT 0x01u
-#define KEY_MOD_CAPS  0x08u
 
 typedef struct {
     char name[64];
@@ -652,26 +650,6 @@ static void launch(int app_idx) {
     spawn_app(apps[app_idx].path);
 }
 
-static char sc_to_char(uint8_t code, uint32_t mods) {
-    bool shift = (mods & KEY_MOD_SHIFT) != 0;
-    bool caps = (mods & KEY_MOD_CAPS) != 0;
-    const char *digits = "1234567890-=", *shift_digits = "!@#$%^&*()_+";
-    const char *row_q = "qwertyuiop[]", *shift_q = "QWERTYUIOP{}";
-    const char *row_a = "asdfghjkl;'`", *shift_a = "ASDFGHJKL:\"~";
-    const char *row_z = "zxcvbnm,./", *shift_z = "ZXCVBNM<>?";
-    bool upper = shift ^ caps;
-    if (code >= 0x02 && code <= 0x0D)
-        return shift ? shift_digits[code - 0x02] : digits[code - 0x02];
-    if (code >= 0x10 && code <= 0x1B)
-        return upper ? shift_q[code - 0x10] : row_q[code - 0x10];
-    if (code == 0x2B)
-        return shift ? '|' : '\\';
-    if (code >= 0x1E && code <= 0x29)
-        return (code <= 0x26 ? upper : shift) ? shift_a[code - 0x1E] : row_a[code - 0x1E];
-    if (code >= 0x2C && code <= 0x35)
-        return (code <= 0x32 ? upper : shift) ? shift_z[code - 0x2C] : row_z[code - 0x2C];
-    return code == 0x39 ? ' ' : 0;
-}
 
 static bool ext_is(const char *name, int nl, const char *ext) {
 
@@ -753,7 +731,6 @@ int main(void) {
     maybe_resize();
     render();
 
-    uint32_t mods        = 0;
     bool     last_cursor = false;
     uint32_t last_frame  = 0;
 #define FRAME_MS 30u
@@ -768,13 +745,10 @@ int main(void) {
                 dirty = true;
             } else if (ev.type == MSG_KEY_EVENT) {
                 Event *e   = (Event *)ev.payload;
-                uint8_t sc = (uint8_t)(e->key & 0x7Fu);
+                uint32_t sc = e->key;
                 if (e->type == EVENT_KEY_PRESS) {
-                    if (sc == 0x2A || sc == 0x36) mods |=  KEY_MOD_SHIFT;
-                    if (sc == 0x3A)                mods ^=  KEY_MOD_CAPS;
-
                     int cur_n = file_mode ? nfile_results : calc_mode ? 0 : nresults;
-                    if (sc == 0x01) {
+                    if (sc == KEY_ESC) {
                         if (qlen > 0) {
                             qlen = 0; query[0] = 0;
                             file_mode = false; calc_mode = false;
@@ -782,17 +756,17 @@ int main(void) {
                         } else {
                             qk_sys_exit(0);
                         }
-                    } else if (sc == 0x1C) {
+                    } else if (sc == KEY_ENTER) {
                         if (cur_n > 0) {
                             if (file_mode) launch_file(sel);
                             else           launch(results[sel]);
                             qk_sys_exit(0);
                         }
-                    } else if (sc == 0x48) {
+                    } else if (sc == KEY_UP) {
                         if (sel > 0) { sel--; dirty = true; }
-                    } else if (sc == 0x50) {
+                    } else if (sc == KEY_DOWN) {
                         if (sel < cur_n - 1) { sel++; dirty = true; }
-                    } else if (sc == 0x0E) {
+                    } else if (sc == KEY_BACKSPACE) {
                         if (qlen > 0) {
                             query[--qlen] = 0;
                             bool new_fm = (qlen > 0 && query[0] == '!');
@@ -802,7 +776,7 @@ int main(void) {
                             dirty = true;
                         }
                     } else {
-                        char c = sc_to_char(sc, mods);
+                        char c = qk_key_to_char(sc, ev.data2);
                         if (c && qlen < QUERY_MAX - 1) {
                             query[qlen++] = c;
                             query[qlen]   = 0;
@@ -813,8 +787,6 @@ int main(void) {
                             dirty = true;
                         }
                     }
-                } else if (e->type == EVENT_KEY_RELEASE) {
-                    if (sc == 0x2A || sc == 0x36) mods &= ~KEY_MOD_SHIFT;
                 }
             } else if (ev.type == MSG_MOUSE_EVENT) {
                 Event *e = (Event *)ev.payload;

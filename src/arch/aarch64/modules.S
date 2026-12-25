@@ -43,7 +43,5 @@ _mod_init_start:
 _mod_init_end:
 
 .global _mod_logo_start
-.global _mod_logo_end
 _mod_logo_start:
 .incbin "build/logo.bmp"
-_mod_logo_end:

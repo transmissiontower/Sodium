@@ -1,3 +1,5 @@
+#include "arch/aarch64/layout.h"
+
 OUTPUT_FORMAT("elf64-littleaarch64")
 OUTPUT_ARCH(aarch64)
 ENTRY(_start)
@@ -10,7 +12,7 @@ PHDRS
 
 SECTIONS
 {
-    . = 0x400000;
+    . = USER_IMAGE_BASE;
 
     .text : {
         KEEP(*(.text.start))
@@ -25,13 +27,13 @@ SECTIONS
     . = ALIGN(0x1000);
 
     .data : {
-        *(.data)
+        *(.data .data.*)
     } :data
 
     . = ALIGN(0x1000);
 
     .bss : {
-        *(.bss)
+        *(.bss .bss.*)
         *(COMMON)
     } :data
 }

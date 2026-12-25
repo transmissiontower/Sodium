@@ -5,20 +5,21 @@
 #include "kernel/lib/util.h"
 #include "drivers/video/framebuffer.h"
 
-#define PHYS_TO_VIRT(p) ((uint32_t)(p) + 0x80000000U)
-#define VIRT_TO_PHYS(v) ((uint32_t)(v) - 0x80000000U)
 
 #define DESC_FAULT 0x0ULL
 #define DESC_BLOCK 0x1ULL
 #define DESC_TABLE 0x3ULL
-#define DESC_PAGE 0x3ULL
+#define DESC_PAGE_ADDR 0x0000FFFFFFFFF000ULL
+#define DESC_BLOCK_ADDR (DESC_PAGE_ADDR & ~(uint64_t)(ARM_L2_BLOCK_SIZE - 1))
+
+#define RAM_PAGES (ARM_RAM_SIZE / 4096)
+#define BITMAP_SIZE (RAM_PAGES / 8)
 
 #define L3_VALID (1ULL << 0)
 #define L3_PAGE (1ULL << 1)
 #define L3_AF (1ULL << 10)
 
 #define L3_ATTR_NORMAL (0ULL << 2)
-#define L3_ATTR_DEVICE (1ULL << 2)
 
 #define L3_AP_KERN_RW (0ULL << 6)
 #define L3_AP_FULL (1ULL << 6)
@@ -29,23 +30,22 @@
 #define L3_UXN (1ULL << 54)
 #define L3_SW_SHARED (1ULL << 55) 
 #define L3_EL0_ACCESS (1ULL << 6)
+#define L3_READ_ONLY (1ULL << 7)
 
 static uint8_t phys_mem_bitmap[BITMAP_SIZE];
 static uint32_t page_frame_min;
-static uint32_t page_frame_max;
 uint32_t total_alloc;
 uint32_t total_phys_pages;
 static uint32_t last_search_index = 0;
 int mem_num_vpages;
 
-#define REFCOUNT_PAGES (ARM_RAM_SIZE / 4096)
-static uint8_t page_refcount[REFCOUNT_PAGES];
-static uint8_t page_exported[REFCOUNT_PAGES / 8 + 1];
-static uint32_t page_export_owner[REFCOUNT_PAGES];
+static uint8_t page_refcount[RAM_PAGES];
+static uint8_t page_exported[RAM_PAGES / 8 + 1];
+static uint32_t page_export_owner[RAM_PAGES];
 
 void mm_page_mark_exported(uint32_t phys, int owner_pid) {
     uint32_t idx = (phys - ARM_PHYS_OFFSET) >> 12;
-    if (idx < REFCOUNT_PAGES) {
+    if (idx < RAM_PAGES) {
         if (page_exported[idx >> 3] & (uint8_t)(1u << (idx & 7)))
             return;
         page_exported[idx >> 3] |= (uint8_t)(1u << (idx & 7));
@@ -55,21 +55,21 @@ void mm_page_mark_exported(uint32_t phys, int owner_pid) {
 
 int mm_page_is_exported(uint32_t phys) {
     uint32_t idx = (phys - ARM_PHYS_OFFSET) >> 12;
-    if (idx >= REFCOUNT_PAGES)
+    if (idx >= RAM_PAGES)
         return 0;
     return (page_exported[idx >> 3] >> (idx & 7)) & 1;
 }
 
 int mm_page_export_owner(uint32_t phys) {
     uint32_t idx = (phys - ARM_PHYS_OFFSET) >> 12;
-    if (idx >= REFCOUNT_PAGES || !mm_page_is_exported(phys))
+    if (idx >= RAM_PAGES || !mm_page_is_exported(phys))
         return -1;
     return (int)page_export_owner[idx];
 }
 
 static void mm_page_clear_exported(uint32_t phys) {
     uint32_t idx = (phys - ARM_PHYS_OFFSET) >> 12;
-    if (idx < REFCOUNT_PAGES) {
+    if (idx < RAM_PAGES) {
         page_exported[idx >> 3] &= (uint8_t)~(1u << (idx & 7));
         page_export_owner[idx] = 0;
     }
@@ -77,13 +77,13 @@ static void mm_page_clear_exported(uint32_t phys) {
 
 void mm_page_ref_inc(uint32_t phys) {
     uint32_t idx = (phys - ARM_PHYS_OFFSET) >> 12;
-    if (idx < REFCOUNT_PAGES && page_refcount[idx] < 255)
+    if (idx < RAM_PAGES && page_refcount[idx] < 255)
         page_refcount[idx]++;
 }
 
 int mm_page_ref_dec(uint32_t phys) {
     uint32_t idx = (phys - ARM_PHYS_OFFSET) >> 12;
-    if (idx >= REFCOUNT_PAGES)
+    if (idx >= RAM_PAGES)
         return 1;
     if (page_refcount[idx] == 0)
         return 1;
@@ -93,12 +93,11 @@ int mm_page_ref_dec(uint32_t phys) {
 
 uint8_t mm_page_ref_get(uint32_t phys) {
     uint32_t idx = (phys - ARM_PHYS_OFFSET) >> 12;
-    if (idx >= REFCOUNT_PAGES)
+    if (idx >= RAM_PAGES)
         return 0;
     return page_refcount[idx];
 }
 
-static uint32_t module_virt_alloc_ptr = MODULE_VIRT_START;
 
 static uint64_t *override_l1 = 0;
 void mm_vmm_set_l1_override(uint64_t *l1) {
@@ -145,12 +144,6 @@ static void phex64(uint64_t v) {
     phex((uint32_t)v);
 }
 
-void debug_print_hex32(uint64_t v) {
-    phex((uint32_t)v);
-}
-void debug_print_hex64(uint64_t v) {
-    phex64(v);
-}
 
 volatile int hvf_ttbr0_changed = 0;
 
@@ -175,31 +168,6 @@ void hvf_sync_pagetables(void) {
     hvf_ttbr0_changed = 0;
 }
 
-static int debug_irq_count = 0;
-void debug_check_el0_return(uint64_t elr) {
-    if (debug_irq_count >= 10)
-        return;
-    debug_irq_count++;
-
-    uint64_t ttbr0;
-    asm volatile("mrs %0, ttbr0_el1" : "=r"(ttbr0));
-
-    asm volatile("at s1e0r, %0" ::"r"(elr));
-    asm volatile("isb" ::: "memory");
-    uint64_t par;
-    asm volatile("mrs %0, PAR_EL1" : "=r"(par));
-
-    arm_uart_puts("IRQ_RET: elr=0x");
-    phex((uint32_t)elr);
-    arm_uart_puts(" ttbr0=0x");
-    phex((uint32_t)ttbr0);
-    arm_uart_puts(" par=0x");
-    phex64(par);
-    if (par & 1)
-        arm_uart_puts(" FAIL");
-    arm_uart_putc('\n');
-}
-
 void debug_dump_pt_walk(uint64_t entry_va) {
     uint64_t ttbr0;
     asm volatile("mrs %0, ttbr0_el1" : "=r"(ttbr0));
@@ -210,7 +178,7 @@ void debug_dump_pt_walk(uint64_t entry_va) {
     arm_uart_puts(" TTBR0=0x");
     phex(ttbr0_32);
 
-    uint64_t *l1 = (uint64_t *)(uintptr_t)PHYS_TO_VIRT(ttbr0_32);
+    uint64_t *l1 = (uint64_t *)arm_ram_virt(ttbr0_32);
     uint32_t l1_idx = ((uint32_t)entry_va >> 30) & 0x1FF;
     uint64_t l1e = l1[l1_idx];
     arm_uart_puts(" L1[");
@@ -223,8 +191,8 @@ void debug_dump_pt_walk(uint64_t entry_va) {
         return;
     }
 
-    uint32_t l2_phys = (uint32_t)(l1e & 0xFFFFF000ULL);
-    uint64_t *l2 = (uint64_t *)(uintptr_t)PHYS_TO_VIRT(l2_phys);
+    uint32_t l2_phys = (uint32_t)(l1e & DESC_PAGE_ADDR);
+    uint64_t *l2 = (uint64_t *)arm_ram_virt(l2_phys);
     uint32_t l2_idx = ((uint32_t)entry_va >> 21) & 0x1FF;
     uint64_t l2e = l2[l2_idx];
     arm_uart_puts(" L2[");
@@ -237,8 +205,8 @@ void debug_dump_pt_walk(uint64_t entry_va) {
         return;
     }
 
-    uint32_t l3_phys = (uint32_t)(l2e & 0xFFFFF000ULL);
-    uint64_t *l3 = (uint64_t *)(uintptr_t)PHYS_TO_VIRT(l3_phys);
+    uint32_t l3_phys = (uint32_t)(l2e & DESC_PAGE_ADDR);
+    uint64_t *l3 = (uint64_t *)arm_ram_virt(l3_phys);
     uint32_t l3_idx = ((uint32_t)entry_va >> 12) & 0x1FF;
     uint64_t l3e = l3[l3_idx];
     arm_uart_puts(" L3[");
@@ -248,49 +216,32 @@ void debug_dump_pt_walk(uint64_t entry_va) {
     arm_uart_puts(" OK\n");
 }
 
-void mm_vmm_tlb_flush_single(uint32_t addr) {
-    arm_tlb_flush_single(addr);
-}
-
-void assert_valid_kernel_ptr(const void *ptr, const char *context) {
-    uintptr_t addr = (uintptr_t)ptr;
-    if (!ptr) {
-        KLOG_VMM(LOG_CRIT, "NULL kernel pointer in %s", context);
-        kernel_panic("NULL kernel pointer dereference");
-    }
-    if (addr < KERNEL_START || addr > 0xFFFFFFFF) {
-        KLOG_VMM(LOG_CRIT, "invalid kernel ptr %p in %s (not in 0x%x-0xFFFFFFFF)", ptr, context,
-                 KERNEL_START);
-        kernel_panic("invalid kernel pointer");
-    }
-}
-
 uint32_t mm_virt_to_phys(uint32_t virt) {
     uint64_t ttbr0;
     asm volatile("mrs %0, ttbr0_el1" : "=r"(ttbr0));
     uint32_t ttbr0_32 = (uint32_t)ttbr0;
 
-    uint64_t *l1 = (uint64_t *)(uintptr_t)PHYS_TO_VIRT(ttbr0_32);
+    uint64_t *l1 = (uint64_t *)arm_ram_virt(ttbr0_32);
     uint32_t l1_idx = (virt >> 30) & 0x1FF;
     uint64_t l1e = l1[l1_idx];
     if ((l1e & 0x3) != 0x3)
         return 0;
 
-    uint32_t l2_phys = (uint32_t)(l1e & 0xFFFFF000ULL);
-    uint64_t *l2 = (uint64_t *)(uintptr_t)PHYS_TO_VIRT(l2_phys);
+    uint32_t l2_phys = (uint32_t)(l1e & DESC_PAGE_ADDR);
+    uint64_t *l2 = (uint64_t *)arm_ram_virt(l2_phys);
     uint32_t l2_idx = (virt >> 21) & 0x1FF;
     uint64_t l2e = l2[l2_idx];
     if ((l2e & 0x3) != 0x3)
         return 0;
 
-    uint32_t l3_phys = (uint32_t)(l2e & 0xFFFFF000ULL);
-    uint64_t *l3 = (uint64_t *)(uintptr_t)PHYS_TO_VIRT(l3_phys);
+    uint32_t l3_phys = (uint32_t)(l2e & DESC_PAGE_ADDR);
+    uint64_t *l3 = (uint64_t *)arm_ram_virt(l3_phys);
     uint32_t l3_idx = (virt >> 12) & 0x1FF;
     uint64_t l3e = l3[l3_idx];
     if (!(l3e & 0x1))
         return 0;
 
-    return (uint32_t)(l3e & 0xFFFFF000ULL) | (virt & 0xFFF);
+    return (uint32_t)(l3e & DESC_PAGE_ADDR) | (virt & 0xFFF);
 }
 
 static uint64_t user_pte_lookup(uint64_t *l1, uint32_t virt) {
@@ -299,71 +250,55 @@ static uint64_t user_pte_lookup(uint64_t *l1, uint32_t virt) {
     uint64_t l1e = l1[(virt >> 30) & 0x1FF];
     if ((l1e & 0x3) != 0x3)
         return 0;
-    uint64_t *l2 = (uint64_t *)(uintptr_t)PHYS_TO_VIRT((uint32_t)(l1e & 0xFFFFF000ULL));
+    uint64_t *l2 = (uint64_t *)arm_ram_virt((uint32_t)(l1e & DESC_PAGE_ADDR));
     uint64_t l2e = l2[(virt >> 21) & 0x1FF];
     if ((l2e & 0x3) != 0x3)
         return 0;
-    uint64_t *l3 = (uint64_t *)(uintptr_t)PHYS_TO_VIRT((uint32_t)(l2e & 0xFFFFF000ULL));
+    uint64_t *l3 = (uint64_t *)arm_ram_virt((uint32_t)(l2e & DESC_PAGE_ADDR));
     uint64_t l3e = l3[(virt >> 12) & 0x1FF];
     if (!(l3e & L3_VALID) || !(l3e & L3_EL0_ACCESS))
         return 0;
     return l3e;
 }
 
-uint32_t mm_user_virt_to_phys_dir(uint32_t pd_phys, uint32_t virt) {
-    uint64_t *l1 = (uint64_t *)(uintptr_t)PHYS_TO_VIRT(pd_phys);
+uint32_t mm_user_virt_to_phys_in(uint32_t root_phys, uint32_t virt) {
+    uint64_t *l1 = (uint64_t *)arm_ram_virt(root_phys);
     uint64_t e = user_pte_lookup(l1, virt);
     if (!e)
         return 0;
-    return (uint32_t)(e & 0xFFFFF000ULL) | (virt & 0xFFF);
+    return (uint32_t)(e & DESC_PAGE_ADDR) | (virt & 0xFFF);
 }
 
 uint32_t mm_user_virt_to_phys(uint32_t virt) {
-    return mm_user_virt_to_phys_dir(arm_get_ttbr0(), virt);
+    return mm_user_virt_to_phys_in(arm_get_ttbr0(), virt);
 }
 
-int mm_user_range_ok(uint32_t virt, uint32_t size) {
+static int user_range_ok(uint32_t virt, uint32_t size, int write) {
     if (size == 0)
         return 1;
     uint64_t end = (uint64_t)virt + size;
     if (end > KERNEL_START)
         return 0;
-    uint64_t *l1 = (uint64_t *)(uintptr_t)PHYS_TO_VIRT(arm_get_ttbr0());
+    uint64_t *l1 = (uint64_t *)arm_ram_virt(arm_get_ttbr0());
     for (uint64_t a = virt & ~0xFFFULL; a < end; a += 4096) {
-        if (!user_pte_lookup(l1, (uint32_t)a))
+        uint64_t entry = user_pte_lookup(l1, (uint32_t)a);
+        if (!entry || (write && (entry & L3_READ_ONLY)))
             return 0;
     }
     return 1;
 }
 
-void mm_pmm_lock_region(uint32_t base, uint32_t size) {
-    uint32_t start = base >> 12;
-    uint32_t count = (size + 0xFFF) >> 12;
-    for (uint32_t i = 0; i < count; i++) {
-        uint32_t page = start + i;
-        if (page >= MAX_PHYS_PAGES)
-            break;
-        phys_mem_bitmap[page >> 3] |= (1 << (page & 7));
-    }
+int mm_user_range_ok(uint32_t virt, uint32_t size) {
+    return user_range_ok(virt, size, 0);
 }
 
-void mm_pmm_free_region(uint32_t base, uint32_t size) {
-    uint32_t start = (base + 0xFFF) >> 12;
-    uint32_t end = (base + size) >> 12;
-    for (uint32_t page = start; page < end; page++) {
-        if (page >= MAX_PHYS_PAGES)
-            break;
-        phys_mem_bitmap[page >> 3] &= ~(1 << (page & 7));
-        if (page > page_frame_max)
-            page_frame_max = page;
-    }
+int mm_user_writable_range(uint32_t virt, uint32_t size) {
+    return user_range_ok(virt, size, 1);
 }
 
 uint32_t mm_pmm_alloc_frame(void) {
     uint32_t start_byte = page_frame_min >> 3;
-    uint32_t end_byte = (page_frame_max >> 3) + 1;
-    if (end_byte > BITMAP_SIZE)
-        end_byte = BITMAP_SIZE;
+    uint32_t end_byte = (total_phys_pages + 7) >> 3;
     uint32_t current_byte = last_search_index;
     if (current_byte < start_byte || current_byte >= end_byte)
         current_byte = start_byte;
@@ -374,7 +309,7 @@ uint32_t mm_pmm_alloc_frame(void) {
                     phys_mem_bitmap[b] |= (1 << i);
                     total_alloc++;
                     last_search_index = b;
-                    return (b * 8 + i) << 12;
+                    return ARM_PHYS_OFFSET + ((b * 8 + i) << 12);
                 }
             }
         }
@@ -386,7 +321,7 @@ uint32_t mm_pmm_alloc_frame(void) {
                     phys_mem_bitmap[b] |= (1 << i);
                     total_alloc++;
                     last_search_index = b;
-                    return (b * 8 + i) << 12;
+                    return ARM_PHYS_OFFSET + ((b * 8 + i) << 12);
                 }
             }
         }
@@ -395,8 +330,8 @@ uint32_t mm_pmm_alloc_frame(void) {
 }
 
 void mm_pmm_free_frame(uint32_t phys) {
-    uint32_t page = phys >> 12;
-    if (page >= MAX_PHYS_PAGES) {
+    uint32_t page = (phys - ARM_PHYS_OFFSET) >> 12;
+    if ((phys & 0xFFFu) || page < page_frame_min || page >= total_phys_pages) {
         KLOG_PMM(LOG_ERROR, "free out of range: phys=%x page=%u", phys, page);
         return;
     }
@@ -420,7 +355,7 @@ void mm_vmm_map_page(uint32_t virt, uint32_t phys, uint32_t flags) {
         l1 = override_l1;
     else {
         uint32_t ttbr0 = arm_get_ttbr0();
-        l1 = (uint64_t *)((uintptr_t)PHYS_TO_VIRT(ttbr0));
+        l1 = (uint64_t *)arm_ram_virt(ttbr0);
     }
 
     if ((l1[l1_idx] & 0x3) != DESC_TABLE) {
@@ -430,7 +365,7 @@ void mm_vmm_map_page(uint32_t virt, uint32_t phys, uint32_t flags) {
             kernel_panic("OOM: L2 alloc");
             return;
         }
-        uint64_t *l2 = (uint64_t *)((uintptr_t)PHYS_TO_VIRT(l2_phys));
+        uint64_t *l2 = (uint64_t *)arm_ram_virt(l2_phys);
         memset(l2, 0, 4096);
         page_clean(l2);
         arm_dsb();
@@ -444,26 +379,25 @@ void mm_vmm_map_page(uint32_t virt, uint32_t phys, uint32_t flags) {
         arm_tlb_flush_all();
 
         if (virt >= KERNEL_START) {
-            uint64_t *master = (uint64_t *)((uintptr_t)PHYS_TO_VIRT(
-                VIRT_TO_PHYS((uint32_t)(uintptr_t)aarch64_kernel_l1)));
+            uint64_t *master = aarch64_kernel_l1;
             master[l1_idx] = l1[l1_idx];
             pte_clean(&master[l1_idx]);
             arm_tlb_flush_all();
         }
     }
 
-    uint32_t l2_phys = (uint32_t)(l1[l1_idx] & 0xFFFFF000ULL);
-    uint64_t *l2 = (uint64_t *)((uintptr_t)PHYS_TO_VIRT(l2_phys));
+    uint32_t l2_phys = (uint32_t)(l1[l1_idx] & DESC_PAGE_ADDR);
+    uint64_t *l2 = (uint64_t *)arm_ram_virt(l2_phys);
 
     if ((l2[l2_idx] & 0x3) == DESC_BLOCK) {
-        uint64_t block_pa = l2[l2_idx] & 0xFFFFE00000ULL;
+        uint64_t block_pa = l2[l2_idx] & DESC_BLOCK_ADDR;
         uint32_t l3_phys_split = mm_pmm_alloc_frame();
         if (!l3_phys_split) {
             KLOG_VMM(LOG_ERROR, "OOM splitting L2 block for virt=%x", virt);
             kernel_panic("OOM: L3 alloc for block split");
             return;
         }
-        uint64_t *l3 = (uint64_t *)((uintptr_t)PHYS_TO_VIRT(l3_phys_split));
+        uint64_t *l3 = (uint64_t *)arm_ram_virt(l3_phys_split);
 
         memset(l3, 0, 4096);
         page_clean(l3);
@@ -495,7 +429,7 @@ void mm_vmm_map_page(uint32_t virt, uint32_t phys, uint32_t flags) {
             kernel_panic("OOM: L3 alloc");
             return;
         }
-        uint64_t *l3 = (uint64_t *)((uintptr_t)PHYS_TO_VIRT(l3_phys_new));
+        uint64_t *l3 = (uint64_t *)arm_ram_virt(l3_phys_new);
         memset(l3, 0, 4096);
         page_clean(l3);
         arm_dsb();
@@ -511,22 +445,17 @@ void mm_vmm_map_page(uint32_t virt, uint32_t phys, uint32_t flags) {
         hvf_sync_pagetables();
 
         if (virt >= KERNEL_START) {
-            uint64_t *master_l1 = (uint64_t *)((uintptr_t)PHYS_TO_VIRT(
-                VIRT_TO_PHYS((uint32_t)(uintptr_t)aarch64_kernel_l1)));
-            uint32_t master_l2_phys = (uint32_t)(master_l1[l1_idx] & 0xFFFFF000ULL);
-            uint64_t *master_l2 = (uint64_t *)((uintptr_t)PHYS_TO_VIRT(master_l2_phys));
+            uint64_t *master_l1 = aarch64_kernel_l1;
+            uint32_t master_l2_phys = (uint32_t)(master_l1[l1_idx] & DESC_PAGE_ADDR);
+            uint64_t *master_l2 = (uint64_t *)arm_ram_virt(master_l2_phys);
             master_l2[l2_idx] = l2[l2_idx];
             pte_clean(&master_l2[l2_idx]);
             arm_tlb_flush_all();
         }
     }
 
-    uint32_t l3_phys = (uint32_t)(l2[l2_idx] & 0xFFFFF000ULL);
-    uint64_t *l3 = (uint64_t *)((uintptr_t)PHYS_TO_VIRT(l3_phys));
-
-    uint64_t attr = L3_ATTR_NORMAL;
-    if (flags & PAGE_FLAG_UNCACHED)
-        attr = L3_ATTR_DEVICE;
+    uint32_t l3_phys = (uint32_t)(l2[l2_idx] & DESC_PAGE_ADDR);
+    uint64_t *l3 = (uint64_t *)arm_ram_virt(l3_phys);
 
     uint64_t ap = L3_AP_KERN_RW;
     if (flags & PAGE_FLAG_USER)
@@ -538,15 +467,15 @@ void mm_vmm_map_page(uint32_t virt, uint32_t phys, uint32_t flags) {
 
     uint64_t old_e = l3[l3_idx];
     if ((old_e & L3_VALID) && (old_e & L3_SW_SHARED))
-        mm_page_ref_dec((uint32_t)(old_e & 0xFFFFF000ULL));
+        mm_page_ref_dec((uint32_t)(old_e & DESC_PAGE_ADDR));
 
     uint64_t sw = 0;
     if ((flags & PAGE_FLAG_USER) && (flags & PAGE_FLAG_SHARED)) {
         sw = L3_SW_SHARED;
-        mm_page_ref_inc(phys & 0xFFFFF000U);
+        mm_page_ref_inc(phys & ~0xFFFU);
     }
 
-    l3[l3_idx] = ((uint64_t)phys & 0xFFFFF000ULL) | L3_VALID | L3_PAGE | L3_AF | attr | ap |
+    l3[l3_idx] = ((uint64_t)phys & DESC_PAGE_ADDR) | L3_VALID | L3_PAGE | L3_AF | L3_ATTR_NORMAL | ap |
                  L3_SH_INNER | xn | sw;
     pte_clean(&l3[l3_idx]);
 
@@ -569,23 +498,23 @@ void mm_vmm_unmap_page(uint32_t virt) {
         l1 = override_l1;
     else {
         uint32_t ttbr0 = arm_get_ttbr0();
-        l1 = (uint64_t *)((uintptr_t)PHYS_TO_VIRT(ttbr0));
+        l1 = (uint64_t *)arm_ram_virt(ttbr0);
     }
 
     if ((l1[l1_idx] & 0x3) != DESC_TABLE)
         return;
 
-    uint32_t l2_phys = (uint32_t)(l1[l1_idx] & 0xFFFFF000ULL);
-    uint64_t *l2 = (uint64_t *)((uintptr_t)PHYS_TO_VIRT(l2_phys));
+    uint32_t l2_phys = (uint32_t)(l1[l1_idx] & DESC_PAGE_ADDR);
+    uint64_t *l2 = (uint64_t *)arm_ram_virt(l2_phys);
 
     if ((l2[l2_idx] & 0x3) != DESC_TABLE)
         return;
 
-    uint32_t l3_phys = (uint32_t)(l2[l2_idx] & 0xFFFFF000ULL);
-    uint64_t *l3 = (uint64_t *)((uintptr_t)PHYS_TO_VIRT(l3_phys));
+    uint32_t l3_phys = (uint32_t)(l2[l2_idx] & DESC_PAGE_ADDR);
+    uint64_t *l3 = (uint64_t *)arm_ram_virt(l3_phys);
 
     if ((l3[l3_idx] & L3_VALID) && (l3[l3_idx] & L3_SW_SHARED))
-        mm_page_ref_dec((uint32_t)(l3[l3_idx] & 0xFFFFF000ULL));
+        mm_page_ref_dec((uint32_t)(l3[l3_idx] & DESC_PAGE_ADDR));
     l3[l3_idx] = DESC_FAULT;
     pte_clean(&l3[l3_idx]);
     arm_tlb_flush_single(virt);
@@ -594,20 +523,20 @@ void mm_vmm_unmap_page(uint32_t virt) {
 }
 
 static void cleanup_l1(uint64_t *l1) {
-    for (uint32_t i = 0; i < 3; i++) {
+    for (uint32_t i = 0; i < ARM_KERNEL_L1_INDEX; i++) {
         if ((l1[i] & 0x3) != DESC_TABLE)
             continue;
 
-        uint32_t l2_phys = (uint32_t)(l1[i] & 0xFFFFF000ULL);
-        uint64_t *l2 = (uint64_t *)((uintptr_t)PHYS_TO_VIRT(l2_phys));
+        uint32_t l2_phys = (uint32_t)(l1[i] & DESC_PAGE_ADDR);
+        uint64_t *l2 = (uint64_t *)arm_ram_virt(l2_phys);
 
         for (int j = 0; j < 512; j++) {
             if ((l2[j] & 0x3) == DESC_TABLE) {
-                uint32_t l3_phys = (uint32_t)(l2[j] & 0xFFFFF000ULL);
-                uint64_t *l3 = (uint64_t *)((uintptr_t)PHYS_TO_VIRT(l3_phys));
+                uint32_t l3_phys = (uint32_t)(l2[j] & DESC_PAGE_ADDR);
+                uint64_t *l3 = (uint64_t *)arm_ram_virt(l3_phys);
                 for (int k = 0; k < 512; k++) {
                     if (l3[k] & L3_VALID) {
-                        uint32_t fphys = (uint32_t)(l3[k] & 0xFFFFF000ULL);
+                        uint32_t fphys = (uint32_t)(l3[k] & DESC_PAGE_ADDR);
                         if (l3[k] & L3_SW_SHARED) {
                             mm_page_ref_dec(fphys);
                         } else if (mm_page_ref_get(fphys) == 0) {
@@ -619,7 +548,7 @@ static void cleanup_l1(uint64_t *l1) {
                 mm_pmm_free_frame(l3_phys);
                 l2[j] = 0;
             } else if ((l2[j] & 0x3) == DESC_BLOCK) {
-                uint32_t block_phys = (uint32_t)(l2[j] & 0xFFE00000ULL);
+                uint32_t block_phys = (uint32_t)(l2[j] & DESC_BLOCK_ADDR);
                 for (int p = 0; p < 512; p++)
                     mm_pmm_free_frame(block_phys + p * 4096);
                 l2[j] = 0;
@@ -630,15 +559,8 @@ static void cleanup_l1(uint64_t *l1) {
     }
 }
 
-void mm_vmm_cleanup_current_dir(void) {
-    uint32_t ttbr0 = arm_get_ttbr0();
-    uint64_t *l1 = (uint64_t *)((uintptr_t)PHYS_TO_VIRT(ttbr0));
-    cleanup_l1(l1);
-    arm_tlb_flush_all();
-}
-
-void mm_vmm_cleanup_dir_phys(uint32_t pd_phys) {
-    uint64_t *l1 = (uint64_t *)((uintptr_t)PHYS_TO_VIRT(pd_phys));
+void mm_vmm_destroy_address_space(uint32_t root_phys) {
+    uint64_t *l1 = (uint64_t *)arm_ram_virt(root_phys);
     cleanup_l1(l1);
 }
 
@@ -649,40 +571,16 @@ void memory_init(uint32_t phys_alloc_start) {
     memset(page_refcount, 0, sizeof(page_refcount));
     memset(page_exported, 0, sizeof(page_exported));
     memset(page_export_owner, 0, sizeof(page_export_owner));
-    page_frame_min = 0;
-    page_frame_max = 0;
-    total_alloc = 0;
+    total_phys_pages = arm_ram_size / 4096;
+    page_frame_min = (phys_alloc_start - ARM_PHYS_OFFSET + 0xFFFu) >> 12;
+    if (page_frame_min >= total_phys_pages || total_phys_pages > RAM_PAGES)
+        kernel_panic("Invalid allocatable RAM range");
 
-    uint32_t ram_start = ARM_PHYS_OFFSET;
-    uint32_t ram_size = arm_ram_size;
-    mm_pmm_free_region(ram_start, ram_size);
-    total_phys_pages = ram_size / 4096;
-
-    mm_pmm_lock_region(0, phys_alloc_start);
-    mm_pmm_lock_region(0x5FF00000, 0x100000);
-
-    page_frame_min = (phys_alloc_start + 0xFFF) >> 12;
+    for (uint32_t page = page_frame_min; page < total_phys_pages; page++)
+        phys_mem_bitmap[page >> 3] &= ~(1u << (page & 7));
+    total_alloc = page_frame_min;
     last_search_index = page_frame_min >> 3;
 
     KLOG_PMM(LOG_INFO, "memory initialized: %u pages free, alloc_start=%x",
              total_phys_pages - total_alloc, phys_alloc_start);
-}
-
-void *map_module(uint32_t phys_addr, uint32_t size) {
-    uint32_t virt_addr = module_virt_alloc_ptr;
-    if (virt_addr % 4096)
-        virt_addr = (virt_addr & ~0xFFF) + 0x1000;
-    uint32_t aligned_size = (size + 0xFFF) & ~0xFFF;
-    if (virt_addr + aligned_size > MODULE_VIRT_END)
-        return 0;
-
-    uint32_t start_page = phys_addr & 0xFFFFF000;
-    uint32_t end_page = (phys_addr + size - 1) & 0xFFFFF000;
-    uint32_t offset = 0;
-    for (uint32_t phys = start_page; phys <= end_page; phys += 4096) {
-        mm_vmm_map_page(virt_addr + offset, phys, PAGE_FLAG_PRESENT | PAGE_FLAG_WRITE);
-        offset += 4096;
-    }
-    module_virt_alloc_ptr = virt_addr + offset;
-    return (void *)(uintptr_t)(virt_addr + (phys_addr & 0xFFF));
 }

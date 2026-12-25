@@ -2,7 +2,7 @@
 #include "kernel/core/klog.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/rtc/rtc.h"
-#include "drivers/timer.h"
+#include "kernel/core/tick.h"
 #include "abi/ipc.h"
 #include "kernel/core/process.h"
 #include "stdlib.h"
@@ -11,36 +11,13 @@
 #include "arch/aarch64/platform.h"
 extern uint32_t total_alloc;
 extern uint32_t total_phys_pages;
-extern uint32_t k_font_phys_addr;
-extern uint32_t k_font_size;
-extern void *k_font_virt_addr;
-extern uint32_t k_wallpaper_phys_addr;
-extern uint32_t k_wallpaper_size;
-static int is_ptr_safe(const void *ptr, uint32_t size);
 int sys_pipe_write(int pipe_id, const uint8_t *buf, uint32_t len);
 int sys_pipe_read(int pipe_id, uint8_t *buf, uint32_t len);
 int sys_fd_set(int pid, int fd, int object, int kind);
-int sys_map_wallpaper(uint32_t *virt_addr_out) {
-    if (!is_ptr_safe(virt_addr_out, 4))
-        return -1;
-    if (k_wallpaper_phys_addr == 0)
-        return -1;
-    uint32_t virt_start = 0x93000000;
-    uint32_t phys_base = k_wallpaper_phys_addr & ~0xFFFU;
-    uint32_t offset = k_wallpaper_phys_addr & 0xFFFU;
-    uint32_t pages = (k_wallpaper_size + offset + 4095) / 4096;
-    for (uint32_t i = 0; i < pages; i++) {
-        mm_vmm_map_page(virt_start + i * 4096, phys_base + i * 4096,
-                        PAGE_FLAG_PRESENT | PAGE_FLAG_USER | PAGE_FLAG_SHARED);
-    }
-    *virt_addr_out = virt_start + offset;
-    return 0;
-}
 static int storage_server_pid = -1;
 static int compositor_server_pid = -1;
 static int input_server_pid = -1;
 static int ttysh_server_pid = -1;
-#define SHARED_VIRT_LIMIT 0x90000000U
 static uint32_t kphys_list[4096];
 typedef struct {
     int dest_pid;
@@ -50,13 +27,19 @@ typedef struct {
 } foreign_map_grant_t;
 static foreign_map_grant_t foreign_map_grants[64];
 
-static int is_ptr_safe(const void *ptr, uint32_t size) {
+static int user_input_ok(const void *ptr, uint32_t size) {
     uintptr_t addr = (uintptr_t)ptr;
     if (addr < 0x1000)
         return 0;
     if (addr >= KERNEL_START || (addr + size) > KERNEL_START || (addr + size) < addr)
         return 0;
     return mm_user_range_ok((uint32_t)addr, size);
+}
+
+static int user_output_ok(const void *ptr, uint32_t size) {
+    uintptr_t addr = (uintptr_t)ptr;
+    return addr >= 0x1000 && addr < KERNEL_START && size <= KERNEL_START - addr &&
+           mm_user_writable_range((uint32_t)addr, size);
 }
 
 static int user_str_copy(char *dst, const char *src, uint32_t cap, int truncate) {
@@ -198,7 +181,7 @@ int sys_sleep(uint32_t ms) {
 int sys_spawn(void *buffer, uint32_t size) {
     if (!buffer || size == 0)
         return -1;
-    if (!is_ptr_safe(buffer, size))
+    if (!user_input_ok(buffer, size))
         return -1;
     process_t *proc = k_proc_spawn((uint8_t *)buffer, size);
     if (!proc)
@@ -206,7 +189,7 @@ int sys_spawn(void *buffer, uint32_t size) {
     return proc->pid;
 }
 int sys_map_fb(fb_info_t *user_info) {
-    if (!is_ptr_safe(user_info, sizeof(fb_info_t)))
+    if (!user_output_ok(user_info, sizeof(fb_info_t)))
         return -1;
     uint32_t virt_start = USER_FB_VIRT_START;
     uint32_t phys_base = fb_phy_addr & ~0xFFF;
@@ -214,7 +197,7 @@ int sys_map_fb(fb_info_t *user_info) {
     uint32_t size = (fb_size_bytes + offset + 0xFFF) & ~0xFFF;
     for (uint32_t i = 0; i < size; i += 4096)
         mm_vmm_map_page(virt_start + i, phys_base + i,
-                        PAGE_FLAG_PRESENT | PAGE_FLAG_WRITE | PAGE_FLAG_USER | PAGE_FLAG_SHARED);
+                        PAGE_FLAG_WRITE | PAGE_FLAG_USER | PAGE_FLAG_SHARED);
     user_info->width = fb_width;
     user_info->height = fb_height;
     user_info->pitch = fb_pitch;
@@ -236,7 +219,7 @@ static message_t *ipc_dequeue(process_t *proc) {
     return slot;
 }
 int sys_ipc_send(int dest_pid, message_t *user_msg) {
-    if (!is_ptr_safe(user_msg, sizeof(message_t)))
+    if (!user_input_ok(user_msg, sizeof(message_t)))
         return -1;
     process_t *dest = k_proc_find_by_id(dest_pid);
     if (!dest) {
@@ -267,9 +250,9 @@ int sys_ipc_send(int dest_pid, message_t *user_msg) {
     return 0;
 }
 int sys_ipc_send_recv(int dest_pid, message_t *send_msg, message_t *recv_msg) {
-    if (!is_ptr_safe(send_msg, sizeof(message_t)))
+    if (!user_input_ok(send_msg, sizeof(message_t)))
         return -1;
-    if (!is_ptr_safe(recv_msg, sizeof(message_t)))
+    if (!user_output_ok(recv_msg, sizeof(message_t)))
         return -1;
     process_t *dest = k_proc_find_by_id(dest_pid);
     if (!dest) {
@@ -321,7 +304,7 @@ int sys_ipc_send_recv(int dest_pid, message_t *send_msg, message_t *recv_msg) {
     return 0;
 }
 int sys_ipc_recv(message_t *user_msg) {
-    if (!is_ptr_safe(user_msg, sizeof(message_t)))
+    if (!user_output_ok(user_msg, sizeof(message_t)))
         return -1;
     while (current_process->ipc_queue.count == 0) {
         current_process->state = PROCESS_IPC_WAIT;
@@ -334,7 +317,7 @@ int sys_ipc_recv(message_t *user_msg) {
     return 0;
 }
 int sys_ipc_recv_nb(message_t *user_msg) {
-    if (!is_ptr_safe(user_msg, sizeof(message_t)))
+    if (!user_output_ok(user_msg, sizeof(message_t)))
         return -1;
     if (current_process->ipc_queue.count == 0)
         return -1;
@@ -355,7 +338,7 @@ static int tty_reader_pid = -1;
 int sys_tty_read(int fd, void *ubuf, uint32_t count) {
     if (fd < 0 || fd > 2 || current_process->fd_kind[fd] == 0 || (!ubuf && count)) return -1;
     if (!count) return 0;
-    if (!is_ptr_safe(ubuf, count)) return -1;
+    if (!user_output_ok(ubuf, count)) return -1;
     if (current_process->fd_kind[fd] == FD_KIND_PIPE_READ)
         return sys_pipe_read(current_process->fd_object[fd], (uint8_t *)ubuf, count);
     if (fd != 0 || current_process->fd_kind[fd] != FD_KIND_TTY) return -1;
@@ -384,7 +367,7 @@ int sys_tty_read(int fd, void *ubuf, uint32_t count) {
 int sys_tty_write(int fd, const void *ubuf, uint32_t count) {
     if (fd < 0 || fd > 2 || current_process->fd_kind[fd] == 0 || (!ubuf && count)) return -1;
     if (!count) return 0;
-    if (!is_ptr_safe(ubuf, count)) return -1;
+    if (!user_input_ok(ubuf, count)) return -1;
     if (current_process->fd_kind[fd] == FD_KIND_PIPE_WRITE)
         return sys_pipe_write(current_process->fd_object[fd], (const uint8_t *)ubuf, count);
     if ((fd != 1 && fd != 2) || current_process->fd_kind[fd] != FD_KIND_TTY) return -1;
@@ -435,39 +418,6 @@ int sys_tty_input(int ch) {
     }
     return 0;
 }
-int sys_map_font_atlas(uint32_t *virt_addr_out) {
-    if (!is_ptr_safe(virt_addr_out, 4))
-        return -1;
-    uint32_t virt_start = 0x90000000;
-    if (k_font_phys_addr != 0 && k_font_size != 0) {
-        uint32_t phys_base = k_font_phys_addr & ~0xFFFu;
-        uint32_t offset = k_font_phys_addr & 0xFFFu;
-        uint32_t font_pages = (k_font_size + offset + 4095) / 4096;
-        for (uint32_t i = 0; i < font_pages; i++) {
-            mm_vmm_map_page(virt_start + i * 4096, phys_base + i * 4096,
-                            PAGE_FLAG_PRESENT | PAGE_FLAG_USER | PAGE_FLAG_SHARED);
-        }
-        *virt_addr_out = virt_start + offset;
-        return 0;
-    }
-
-    if (!k_font_virt_addr || k_font_size == 0)
-        return -1;
-    uint32_t offset = (uint32_t)(uintptr_t)k_font_virt_addr & 0xFFFu;
-    uint32_t font_pages = (offset + k_font_size + 4095) / 4096;
-    uint32_t base = (uint32_t)(uintptr_t)k_font_virt_addr & ~0xFFFu;
-    for (uint32_t i = 0; i < font_pages; i++) {
-        uint32_t addr = base + i * 4096;
-        uint32_t phys;
-        phys = mm_virt_to_phys(addr) & ~0xFFFu;
-        if (!phys)
-            continue;
-        mm_vmm_map_page(virt_start + i * 4096, phys,
-                        PAGE_FLAG_PRESENT | PAGE_FLAG_USER | PAGE_FLAG_SHARED);
-    }
-    *virt_addr_out = virt_start + ((uint32_t)(uintptr_t)k_font_virt_addr & 0xFFFu);
-    return 0;
-}
 int sys_sbrk(uint32_t size) {
     uint32_t old_heap_end = current_process->heap_end;
     if (size == 0)
@@ -483,8 +433,8 @@ int sys_sbrk(uint32_t size) {
         uint32_t phys = mm_pmm_alloc_frame();
         if (!phys)
             goto fail;
-        memset((void *)(uintptr_t)(phys + 0x80000000U), 0, 4096);
-        mm_vmm_map_page(addr, phys, PAGE_FLAG_PRESENT | PAGE_FLAG_WRITE | PAGE_FLAG_USER);
+        memset((void *)arm_ram_virt(phys), 0, 4096);
+        mm_vmm_map_page(addr, phys, PAGE_FLAG_WRITE | PAGE_FLAG_USER);
     }
     current_process->heap_end = new_heap_end;
     return (int)old_heap_end;
@@ -509,15 +459,15 @@ static void vmap_set(vmap_region_t *r, uint32_t start, uint32_t end, uint32_t fl
         r->name[i] = 0;
 }
 int sys_get_vmap(vmap_region_t *out_regions) {
-    if (!is_ptr_safe(out_regions, 4 * sizeof(vmap_region_t)))
+    if (!user_output_ok(out_regions, 4 * sizeof(vmap_region_t)))
         return -1;
     process_t *p = current_process;
     int i = 0;
-    vmap_set(&out_regions[i++], 0x400000, p->heap_end, 0x07, "Code/Data/Heap");
-    vmap_set(&out_regions[i++], 0xAFF00000, 0xB0000000, 0x07, "User Stack");
-    vmap_set(&out_regions[i++], 0x80000000, 0x80000000 + (fb_width * fb_height * 4), 0x07,
+    vmap_set(&out_regions[i++], p->image_base, p->heap_end, 0x07, "Code/Data/Heap");
+    vmap_set(&out_regions[i++], USER_STACK_BASE, USER_STACK_BASE + USER_STACK_SIZE, 0x07, "User Stack");
+    vmap_set(&out_regions[i++], USER_FB_VIRT_START, USER_FB_VIRT_START + fb_size_bytes, 0x07,
              "Framebuffer");
-    vmap_set(&out_regions[i++], 0xC0000000, 0xFFFFFFFF, 0x03, "Kernel Space");
+    vmap_set(&out_regions[i++], KERNEL_START, UINT32_MAX, 0x03, "Kernel Space");
     return i;
 }
 int sys_get_procs(process_info_t *out, int max) {
@@ -526,7 +476,7 @@ int sys_get_procs(process_info_t *out, int max) {
         return -1;
     if (max > 256)
         max = 256;
-    if (!is_ptr_safe(out, (uint32_t)max * sizeof(process_info_t)))
+    if (!user_output_ok(out, (uint32_t)max * sizeof(process_info_t)))
         return -1;
     if (!ready_queue)
         return 0;
@@ -559,7 +509,7 @@ int sys_set_proc_name(int pid, const char *name) {
 }
 int sys_get_time(Time *user_time) {
     extern volatile Time sys_time;
-    if (!is_ptr_safe(user_time, sizeof(Time)))
+    if (!user_output_ok(user_time, sizeof(Time)))
         return -1;
     user_time->second = sys_time.second;
     user_time->minute = sys_time.minute;
@@ -579,7 +529,7 @@ int sys_power_action(int action) {
     return -1;
 }
 int sys_get_stats(uint32_t *used, uint32_t *total, uint32_t *cpu) {
-    if (!is_ptr_safe(used, 4) || !is_ptr_safe(total, 4) || !is_ptr_safe(cpu, 4))
+    if (!user_output_ok(used, 4) || !user_output_ok(total, 4) || !user_output_ok(cpu, 4))
         return -1;
     extern uint32_t total_alloc;
     extern uint32_t total_phys_pages;
@@ -601,7 +551,7 @@ int sys_virt_to_phys_list(uint32_t virt, uint32_t size, uint32_t *out) {
     if (pages64 > 4096)
         return -1;
     uint32_t pages = (uint32_t)pages64;
-    if (!is_ptr_safe(out, pages * 4))
+    if (!user_output_ok(out, pages * 4))
         return -1;
     for (uint32_t i = 0; i < pages; i++) {
         if (!mm_user_virt_to_phys(page_base + i * 4096))
@@ -618,11 +568,11 @@ int sys_virt_to_phys_list(uint32_t virt, uint32_t size, uint32_t *out) {
 uint32_t sys_map_phys_list(uint32_t *phys_pages, uint32_t count) {
     if (!phys_pages || count == 0 || count > 4096)
         return 0;
-    if (!is_ptr_safe(phys_pages, count * 4))
+    if (!user_input_ok(phys_pages, count * 4))
         return 0;
     memcpy(kphys_list, phys_pages, count * 4);
     uint32_t virt_start = current_process->shared_virt_bump;
-    if ((uint64_t)virt_start + (uint64_t)count * 4096 > SHARED_VIRT_LIMIT)
+    if ((uint64_t)virt_start + (uint64_t)count * 4096 > USER_SHARED_LIMIT)
         return 0;
     for (uint32_t i = 0; i < count; i++) {
         uint32_t phys = kphys_list[i];
@@ -634,7 +584,7 @@ uint32_t sys_map_phys_list(uint32_t *phys_pages, uint32_t count) {
     }
     for (uint32_t i = 0; i < count; i++) {
         mm_vmm_map_page(virt_start + i * 4096, kphys_list[i],
-                        PAGE_FLAG_PRESENT | PAGE_FLAG_WRITE | PAGE_FLAG_USER | PAGE_FLAG_SHARED);
+                        PAGE_FLAG_WRITE | PAGE_FLAG_USER | PAGE_FLAG_SHARED);
     }
     current_process->shared_virt_bump += count * 4096;
     return virt_start;
@@ -672,17 +622,17 @@ static uint32_t sys_map_foreign(int src_pid, uint32_t src_virt, uint32_t size) {
     if (page_count > 4096)
         return 0;
     uint32_t virt_start = current_process->shared_virt_bump;
-    if ((uint64_t)virt_start + (uint64_t)page_count * 4096 > SHARED_VIRT_LIMIT)
+    if ((uint64_t)virt_start + (uint64_t)page_count * 4096 > USER_SHARED_LIMIT)
         return 0;
     for (uint32_t i = 0; i < page_count; i++) {
-        uint32_t phys = mm_user_virt_to_phys_dir((uint32_t)src->pd_phys, page_base + i * 4096);
+        uint32_t phys = mm_user_virt_to_phys_in((uint32_t)src->root_phys, page_base + i * 4096);
         if (!phys)
             return 0;
         kphys_list[i] = phys & 0xFFFFF000U;
     }
     for (uint32_t i = 0; i < page_count; i++) {
         mm_vmm_map_page(virt_start + i * 4096, kphys_list[i],
-                        PAGE_FLAG_PRESENT | PAGE_FLAG_WRITE | PAGE_FLAG_USER | PAGE_FLAG_SHARED);
+                        PAGE_FLAG_WRITE | PAGE_FLAG_USER | PAGE_FLAG_SHARED);
     }
     current_process->shared_virt_bump += page_count * 4096;
     return virt_start + offset;
@@ -805,7 +755,7 @@ int sys_pipe_write(int pipe_id, const uint8_t *buf, uint32_t len) {
     if (!len) return 0;
     if (p->id == 0 || !buf || p->readers == 0)
         return -1;
-    if (!is_ptr_safe(buf, len))
+    if (!user_input_ok(buf, len))
         return -1;
     for (uint32_t w = 0; w < len; w++) {
         if (p->id == 0 || p->readers == 0) return w ? (int)w : -1;
@@ -836,7 +786,7 @@ int sys_pipe_read(int pipe_id, uint8_t *buf, uint32_t len) {
     if (!len) return 0;
     if (!buf)
         return -1;
-    if (!is_ptr_safe(buf, len))
+    if (!user_output_ok(buf, len))
         return -1;
     while (p->count == 0 && p->id != 0 && p->writers != 0) {
             p->blocked_reader = current_process->pid;
@@ -1038,7 +988,7 @@ int sys_getenv(const char *ukey, char *out, uint32_t maxlen) {
         return -1;
     if (user_str_copy(key, ukey, sizeof(key), 0) < 0)
         return -1;
-    if (!is_ptr_safe(out, maxlen))
+    if (!user_output_ok(out, maxlen))
         return -1;
     uint32_t klen = 0;
     while (key[klen])
@@ -1094,266 +1044,157 @@ static int blk_allowed(void) {
     int pid = current_process->pid;
     return pid <= 1 || pid == storage_server_pid;
 }
-void k_syscall_entry(struct InterruptRegisters *regs) {
-    switch (regs->eax) {
+long k_syscall_dispatch_aarch64(unsigned long number, uintptr_t arg0, uintptr_t arg1,
+                                uintptr_t arg2) {
+    switch (number) {
     case 0:
-        regs->eax = sys_exit(regs->ebx);
-        break;
+        return sys_exit(arg0);
     case 6:
-        regs->eax = sys_uptime();
-        break;
+        return sys_uptime();
     case 7:
-        regs->eax = sys_sleep(regs->ebx);
-        break;
+        if (arg0 > UINT32_MAX)
+            return -1;
+        return sys_sleep(arg0);
     case 9:
-        regs->eax = sys_spawn((void *)(uintptr_t)regs->ebx, regs->ecx);
-        break;
+        if (arg1 > UINT32_MAX)
+            return -1;
+        return sys_spawn((void *)arg0, arg1);
     case 11:
-        regs->eax = sys_map_fb((fb_info_t *)(uintptr_t)regs->ebx);
-        break;
+        return sys_map_fb((fb_info_t *)arg0);
     case 12:
-        regs->eax = sys_ipc_recv_nb((message_t *)(uintptr_t)regs->ebx);
-        break;
+        return sys_ipc_recv_nb((message_t *)arg0);
     case 13:
-        regs->eax = sys_ipc_send(regs->ebx, (message_t *)(uintptr_t)regs->ecx);
-        break;
+        return sys_ipc_send(arg0, (message_t *)arg1);
     case 14:
-        regs->eax = sys_ipc_recv((message_t *)(uintptr_t)regs->ebx);
-        break;
+        return sys_ipc_recv((message_t *)arg0);
     case 15:
-        regs->eax = sys_ipc_send_recv(regs->ebx, (message_t *)(uintptr_t)regs->ecx,
-                                      (message_t *)(uintptr_t)regs->edx);
-        break;
+        return sys_ipc_send_recv(arg0, (message_t *)arg1, (message_t *)arg2);
     case 19:
-        regs->eax = sys_set_server_pid_user((int)regs->ebx, (int)regs->ecx);
-        break;
-    case 20:
-        regs->eax = virtio_input_compat_read((uint16_t)regs->ebx);
-        break;
+        return sys_set_server_pid_user((int)arg0, (int)arg1);
+    case 20: {
+        uintptr_t address = arg0;
+        uintptr_t capacity = arg1;
+        if (current_process->pid != input_server_pid || !capacity || capacity > INPUT_READ_MAX ||
+            !user_output_ok((void *)address, capacity * sizeof(input_event_t))) {
+            return -1;
+        }
+        input_event_t events[INPUT_READ_MAX];
+        uint32_t count = virtio_input_read(events, capacity);
+        memcpy((void *)(uintptr_t)address, events, count * sizeof(input_event_t));
+        return count;
+    }
     case 24:
-        regs->eax = sys_kill(regs->ebx);
-        break;
-    case 25:
-        regs->eax = sys_map_font_atlas((uint32_t *)(uintptr_t)regs->ebx);
-        break;
+        return sys_kill(arg0);
     case 26:
-        regs->eax = sys_sbrk(regs->ebx);
-        break;
-    case 33:
-        regs->eax = sys_map_wallpaper((uint32_t *)(uintptr_t)regs->ebx);
-        break;
+        if (arg0 > UINT32_MAX)
+            return -1;
+        return sys_sbrk(arg0);
     case 35:
-        regs->eax = sys_get_vmap((vmap_region_t *)(uintptr_t)regs->ebx);
-        break;
+        return sys_get_vmap((vmap_region_t *)arg0);
     case 36:
-        regs->eax = sys_get_time((Time *)(uintptr_t)regs->ebx);
-        break;
+        return sys_get_time((Time *)arg0);
     case 37:
-        regs->eax =
-            sys_get_stats((uint32_t *)(uintptr_t)regs->ebx, (uint32_t *)(uintptr_t)regs->ecx,
-                          (uint32_t *)(uintptr_t)regs->edx);
-        break;
+        return sys_get_stats((uint32_t *)arg0, (uint32_t *)arg1, (uint32_t *)arg2);
     case 40:
-        regs->eax = sys_get_procs((process_info_t *)(uintptr_t)regs->ebx, regs->ecx);
-        break;
+        return sys_get_procs((process_info_t *)arg0, arg1);
     case 41:
-        regs->eax = sys_set_proc_name(regs->ebx, (const char *)(uintptr_t)regs->ecx);
-        break;
+        return sys_set_proc_name(arg0, (const char *)arg1);
     case 45:
-        regs->eax = sys_power_action(regs->ebx);
-        break;
+        return sys_power_action(arg0);
     case 46:
-        regs->eax = sys_get_server_pid(regs->ebx);
-        break;
+        return sys_get_server_pid(arg0);
     case 47:
-        regs->eax = sys_trigger_panic((const char *)(uintptr_t)regs->ebx);
-        break;
+        return sys_trigger_panic((const char *)arg0);
     case 48:
         k_scheduler_yield();
-        regs->eax = 0;
-        break;
+        return 0;
     case 55:
-        regs->eax = current_process->pid;
-        break;
+        return current_process->pid;
     case 56:
-        regs->eax = (uint32_t)sys_virt_to_phys_list(regs->ebx, regs->ecx,
-                                                    (uint32_t *)(uintptr_t)regs->edx);
-        break;
+        if (arg0 > UINT32_MAX || arg1 > UINT32_MAX)
+            return -1;
+        return sys_virt_to_phys_list(arg0, arg1, (uint32_t *)arg2);
     case 57:
-        regs->eax = sys_map_phys_list((uint32_t *)(uintptr_t)regs->ebx, regs->ecx);
-        break;
+        if (arg1 > UINT32_MAX)
+            return 0;
+        return sys_map_phys_list((uint32_t *)arg0, arg1);
     case 58:
-        regs->eax = sys_map_foreign((int)regs->ebx, (uint32_t)regs->ecx, (uint32_t)regs->edx);
-        break;
+        if (arg1 > UINT32_MAX || arg2 > UINT32_MAX)
+            return 0;
+        return sys_map_foreign((int)arg0, (uint32_t)arg1, (uint32_t)arg2);
     case 59:
-        regs->eax = (uint32_t)sys_grant_foreign_map((int)regs->ebx, (uint32_t)regs->ecx,
-                                                    (uint32_t)regs->edx);
-        break;
+        if (arg1 > UINT32_MAX || arg2 > UINT32_MAX)
+            return -1;
+        return sys_grant_foreign_map((int)arg0, (uint32_t)arg1, (uint32_t)arg2);
     case 64:
-        regs->eax = (uint32_t)sys_waitpid((int)regs->ebx);
-        break;
+        return sys_waitpid((int)arg0);
     case 65:
-        regs->eax = (uint32_t)sys_pipe_create((const char *)(uintptr_t)regs->ebx);
-        break;
+        return sys_pipe_create((const char *)arg0);
     case 66:
-        regs->eax = (uint32_t)sys_pipe_open((const char *)(uintptr_t)regs->ebx);
-        break;
+        return sys_pipe_open((const char *)arg0);
     case 67:
-        regs->eax = (uint32_t)sys_pipe_write((int)regs->ebx,
-                                             (const uint8_t *)(uintptr_t)regs->ecx, regs->edx);
-        break;
+        if (arg2 > UINT32_MAX)
+            return -1;
+        return sys_pipe_write((int)arg0, (const uint8_t *)arg1, arg2);
     case 68:
-        regs->eax = (uint32_t)sys_pipe_read((int)regs->ebx, (uint8_t *)(uintptr_t)regs->ecx,
-                                            regs->edx);
-        break;
+        if (arg2 > UINT32_MAX)
+            return -1;
+        return sys_pipe_read((int)arg0, (uint8_t *)arg1, arg2);
     case 69:
-        regs->eax = (uint32_t)sys_pipe_close((int)regs->ebx);
-        break;
+        return sys_pipe_close((int)arg0);
     case 70:
-        regs->eax = (uint32_t)sys_set_alarm(regs->ebx);
-        break;
+        if (arg0 > UINT32_MAX)
+            return -1;
+        return sys_set_alarm(arg0);
     case 71:
-        regs->eax = (uint32_t)sys_setenv((const char *)(uintptr_t)regs->ebx);
-        break;
+        return sys_setenv((const char *)arg0);
     case 72:
-        regs->eax = (uint32_t)sys_getenv((const char *)(uintptr_t)regs->ebx,
-                                         (char *)(uintptr_t)regs->ecx, regs->edx);
-        break;
+        if (arg2 > UINT32_MAX)
+            return -1;
+        return sys_getenv((const char *)arg0, (char *)arg1, arg2);
     case 73:
-        regs->eax = (uint32_t)sys_signal_send((int)regs->ebx, (int)regs->ecx);
-        break;
+        return sys_signal_send((int)arg0, (int)arg1);
     case 74:
-    {
-        extern void virtio_gpu_flush(void);
         virtio_gpu_flush();
-    }
-        regs->eax = 0;
-        break;
-        static int blk_active_disk = 0;
-    case 86: {
-        if (!blk_allowed()) {
-            regs->eax = (uint32_t)-1;
-            break;
-        }
-        blk_active_disk = (int)regs->ebx;
-        regs->eax = 0;
-        break;
-    }
+        return 0;
     case 87:
-        regs->eax = (uint32_t)sys_tty_read((int)regs->ebx,
-                                           (void *)(uintptr_t)regs->ecx, regs->edx);
-        break;
+        if (arg2 > UINT32_MAX)
+            return -1;
+        return sys_tty_read((int)arg0, (void *)arg1, arg2);
     case 88:
-        regs->eax = (uint32_t)sys_tty_write((int)regs->ebx,
-                                            (const void *)(uintptr_t)regs->ecx, regs->edx);
-        break;
+        if (arg2 > UINT32_MAX)
+            return -1;
+        return sys_tty_write((int)arg0, (const void *)arg1, arg2);
     case 89:
-        regs->eax = (uint32_t)sys_tty_input((int)regs->ebx);
-        break;
+        return sys_tty_input((int)arg0);
     case 91:
-        regs->eax = (uint32_t)sys_fd_set((int)regs->ebx, (int)(regs->ecx & 0xff),
-                                         (int)regs->edx, (int)((regs->ecx >> 8) & 0xff));
-        break;
-    case 80: {
-        extern int virtio_blk_transfer_disk(int idx, uint64_t sector, uint32_t count, void *buf,
-                                            int write);
-        extern int virtio_blk_get_disk_count(void);
-        if (!blk_allowed() || blk_active_disk >= virtio_blk_get_disk_count()) {
-            regs->eax = (uint32_t)-1;
-            break;
-        }
-        uint32_t sector = regs->ebx;
-        uint32_t count = regs->ecx;
-        void *buf = (void *)(uintptr_t)regs->edx;
-        if (!buf || count == 0 || count > 128 || !is_ptr_safe(buf, count * 512)) {
-            regs->eax = (uint32_t)-1;
-            break;
-        }
-        static uint8_t blk_bounce_r[512 * 8] __attribute__((aligned(64)));
-        uint32_t done = 0;
-        int ok = 1;
-        while (done < count && ok) {
-            uint32_t chunk = count - done;
-            if (chunk > 8)
-                chunk = 8;
-            if (virtio_blk_transfer_disk(blk_active_disk, (uint64_t)(sector + done), chunk,
-                                         blk_bounce_r, 0) != 0)
-                ok = 0;
-            else {
-                memcpy((uint8_t *)buf + done * 512, blk_bounce_r, chunk * 512);
-                done += chunk;
-            }
-        }
-        regs->eax = ok ? 0 : (uint32_t)-1;
-        break;
-    }
-    case 81: {
-        extern int virtio_blk_transfer_disk(int idx, uint64_t sector, uint32_t count, void *buf,
-                                            int write);
-        extern int virtio_blk_get_disk_count(void);
-        if (!blk_allowed() || blk_active_disk >= virtio_blk_get_disk_count()) {
-            regs->eax = (uint32_t)-1;
-            break;
-        }
-        uint32_t sector = regs->ebx;
-        uint32_t count = regs->ecx;
-        const void *buf = (const void *)(uintptr_t)regs->edx;
-        if (!buf || count == 0 || count > 128 || !is_ptr_safe(buf, count * 512)) {
-            regs->eax = (uint32_t)-1;
-            break;
-        }
-        static uint8_t blk_bounce_w[512 * 8] __attribute__((aligned(64)));
-        uint32_t done = 0;
-        int ok = 1;
-        while (done < count && ok) {
-            uint32_t chunk = count - done;
-            if (chunk > 8)
-                chunk = 8;
-            memcpy(blk_bounce_w, (const uint8_t *)buf + done * 512, chunk * 512);
-            if (virtio_blk_transfer_disk(blk_active_disk, (uint64_t)(sector + done), chunk,
-                                         blk_bounce_w, 1) != 0)
-                ok = 0;
-            else
-                done += chunk;
-        }
-        regs->eax = ok ? 0 : (uint32_t)-1;
-        break;
-    }
+        return sys_fd_set((int)arg0, (int)(arg1 & 0xff), (int)arg2, (int)((arg1 >> 8) & 0xff));
     case 82: {
-        extern int virtio_blk_get_disk_count(void);
-        regs->eax = (uint32_t)virtio_blk_get_disk_count();
-        break;
+        return virtio_blk_get_disk_count();
     }
     case 83: {
-        extern int virtio_blk_get_disk_info(int idx, disk_info_t *out);
-        int disk_idx = (int)regs->ebx;
-        disk_info_t *info = (disk_info_t *)(uintptr_t)regs->ecx;
-        if (!info || !is_ptr_safe(info, sizeof(disk_info_t))) {
-            regs->eax = (uint32_t)-1;
-            break;
+        int disk_idx = (int)arg0;
+        disk_info_t *info = (disk_info_t *)arg1;
+        if (!info || !user_output_ok(info, sizeof(disk_info_t))) {
+            return -1;
         }
         disk_info_t tmp;
         int r = virtio_blk_get_disk_info(disk_idx, &tmp);
         if (r == 0)
             memcpy(info, &tmp, sizeof(disk_info_t));
-        regs->eax = (uint32_t)r;
-        break;
+        return r;
     }
     case 84: {
-        extern int virtio_blk_transfer_disk(int idx, uint64_t sector, uint32_t count, void *buf,
-                                            int write);
-        int disk_idx = (int)regs->ebx;
-        blk_io_req_t *req = (blk_io_req_t *)(uintptr_t)regs->ecx;
-        if (!blk_allowed() || !req || !is_ptr_safe(req, sizeof(blk_io_req_t))) {
-            regs->eax = (uint32_t)-1;
-            break;
+        int disk_idx = (int)arg0;
+        blk_io_req_t *req = (blk_io_req_t *)arg1;
+        if (!blk_allowed() || !req || !user_input_ok(req, sizeof(blk_io_req_t))) {
+            return -1;
         }
         blk_io_req_t r;
         memcpy(&r, req, sizeof(r));
         void *buf = r.buf;
-        if (!buf || r.count == 0 || r.count > 128 || !is_ptr_safe(buf, r.count * 512)) {
-            regs->eax = (uint32_t)-1;
-            break;
+        if (!buf || r.count == 0 || r.count > 128 || !user_output_ok(buf, r.count * 512)) {
+            return -1;
         }
         static uint8_t blk_bounce_dr[512 * 8] __attribute__((aligned(64)));
         uint32_t done = 0;
@@ -1362,32 +1203,27 @@ void k_syscall_entry(struct InterruptRegisters *regs) {
             uint32_t chunk = r.count - done;
             if (chunk > 8)
                 chunk = 8;
-            if (virtio_blk_transfer_disk(disk_idx, (uint64_t)(r.sector + done), chunk,
-                                         blk_bounce_dr, 0) != 0)
+            if (virtio_blk_transfer_disk(disk_idx, (uint64_t)r.sector + done, chunk, blk_bounce_dr,
+                                         0) != 0)
                 ok = 0;
             else {
                 memcpy((uint8_t *)buf + done * 512, blk_bounce_dr, chunk * 512);
                 done += chunk;
             }
         }
-        regs->eax = ok ? 0 : (uint32_t)-1;
-        break;
+        return ok ? 0 : -1;
     }
     case 85: {
-        extern int virtio_blk_transfer_disk(int idx, uint64_t sector, uint32_t count, void *buf,
-                                            int write);
-        int disk_idx = (int)regs->ebx;
-        blk_io_req_t *req = (blk_io_req_t *)(uintptr_t)regs->ecx;
-        if (!blk_allowed() || !req || !is_ptr_safe(req, sizeof(blk_io_req_t))) {
-            regs->eax = (uint32_t)-1;
-            break;
+        int disk_idx = (int)arg0;
+        blk_io_req_t *req = (blk_io_req_t *)arg1;
+        if (!blk_allowed() || !req || !user_input_ok(req, sizeof(blk_io_req_t))) {
+            return -1;
         }
         blk_io_req_t r;
         memcpy(&r, req, sizeof(r));
         const void *buf = r.buf;
-        if (!buf || r.count == 0 || r.count > 128 || !is_ptr_safe(buf, r.count * 512)) {
-            regs->eax = (uint32_t)-1;
-            break;
+        if (!buf || r.count == 0 || r.count > 128 || !user_input_ok(buf, r.count * 512)) {
+            return -1;
         }
         static uint8_t blk_bounce_dw[512 * 8] __attribute__((aligned(64)));
         uint32_t done = 0;
@@ -1397,26 +1233,23 @@ void k_syscall_entry(struct InterruptRegisters *regs) {
             if (chunk > 8)
                 chunk = 8;
             memcpy(blk_bounce_dw, (const uint8_t *)buf + done * 512, chunk * 512);
-            if (virtio_blk_transfer_disk(disk_idx, (uint64_t)(r.sector + done), chunk,
-                                         blk_bounce_dw, 1) != 0)
+            if (virtio_blk_transfer_disk(disk_idx, (uint64_t)r.sector + done, chunk, blk_bounce_dw,
+                                         1) != 0)
                 ok = 0;
             else
                 done += chunk;
         }
-        regs->eax = ok ? 0 : (uint32_t)-1;
-        break;
+        return ok ? 0 : -1;
     }
     case 90: {
         extern void arm_uart_puts(const char *);
-        const char *msg = (const char *)(uintptr_t)regs->ebx;
+        const char *msg = (const char *)arg0;
         char kbuf[256];
         if (msg && user_str_copy(kbuf, msg, sizeof(kbuf), 1) >= 0)
             arm_uart_puts(kbuf);
-        regs->eax = 0;
-        break;
+        return 0;
     }
     default:
-        regs->eax = -1;
-        break;
+        return -1;
     }
 }

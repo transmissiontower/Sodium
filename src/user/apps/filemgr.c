@@ -164,20 +164,6 @@ static int disk_ejected[SB_MAX_DISKS];
 #define ICON_EJECT 0xEAF8u
 static void rebuild_path(void);
 static void load_dir(void);
-static const char *disk_type_str(uint32_t type) {
-    switch (type) {
-    case 1:
-        return "HDD";
-    case 2:
-        return "CD-ROM";
-    case 3:
-        return "Floppy";
-    case 4:
-        return "USB";
-    default:
-        return "Disk";
-    }
-}
 static void init_disk_sidebar(void) {
     int ndisks = qk_disk_count();
     if (ndisks <= 0)
@@ -197,7 +183,7 @@ static void init_disk_sidebar(void) {
         if (qk_disk_info(i, &info) != 0)
             continue;
         uint32_t mb = info.capacity_lo / 2048;
-        const char *ts = disk_type_str(info.type);
+        const char *ts = info.read_only ? "RO" : "Disk";
 
         int p = 0;
         disk_labels[i][p++] = 's';
@@ -639,22 +625,6 @@ static void do_global_search(void) {
         }
     }
     selected = (entry_count > 0) ? 0 : -1;
-}
-static char sc_to_char(uint8_t sc) {
-    static const char map[] = {
-        0,   0,   '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', 0,   0,   0,   'q', 'w',
-        'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', 0,   0,   0,   0,   'a', 's', 'd', 'f', 'g', 'h',
-        'j', 'k', 'l', 0,   0,   0,   0,   0,   'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/',
-    };
-    if (sc < (uint8_t)sizeof(map))
-        return map[sc];
-    return 0;
-}
-static char sc_to_upper(uint8_t sc) {
-    char c = sc_to_char(sc);
-    if (c >= 'a' && c <= 'z')
-        c -= 32;
-    return c;
 }
 static int pfn_x_to_col(int mx) {
     int tx = SIDEBAR_W + 10 + 8;
@@ -1517,36 +1487,22 @@ int main(void) {
                     comp_drag_started = 0;
                 }
             } else if (msg.type == MSG_KEY_EVENT) {
-                uint8_t sc = (uint8_t)(msg.data1 & 0x7F);
-                bool released = (msg.data1 & 0x80) != 0;
-                static bool lshift = false, rshift = false, lctrl = false;
-                if (sc == 0x2A) {
-                    lshift = !released;
-                    continue;
-                }
-                if (sc == 0x36) {
-                    rshift = !released;
-                    continue;
-                }
-                if (sc == 0x1D) {
-                    lctrl = !released;
-                    continue;
-                }
-                int shifted = lshift || rshift;
-                if (!released) {
+                uint32_t sc = msg.data1;
+                bool ctrl = (msg.data2 & KEY_MOD_CTRL) != 0;
+                if (((Event *)msg.payload)->type == EVENT_KEY_PRESS) {
                     if (picker_fn_editing) {
-                        if (lctrl && sc == 0x1E) {
+                        if (ctrl && sc == KEY_A) {
                             pfn_sel_start = 0;
                             pfn_sel_end = picker_fn_len;
                             pfn_cursor = picker_fn_len;
                             needs_render = 1;
-                        } else if (lctrl && sc == 0x2E) {
+                        } else if (ctrl && sc == KEY_C) {
                             if (pfn_sel_start >= 0 && pfn_sel_start != pfn_sel_end) {
                                 int cs0 = pfn_sel_start < pfn_sel_end ? pfn_sel_start : pfn_sel_end;
                                 int cs1 = pfn_sel_start < pfn_sel_end ? pfn_sel_end : pfn_sel_start;
                                 clip_set_fm(picker_filename + cs0, cs1 - cs0);
                             }
-                        } else if (lctrl && sc == 0x2D) {
+                        } else if (ctrl && sc == KEY_X) {
                             if (pfn_sel_start >= 0 && pfn_sel_start != pfn_sel_end) {
                                 int cs0 = pfn_sel_start < pfn_sel_end ? pfn_sel_start : pfn_sel_end;
                                 int cs1 = pfn_sel_start < pfn_sel_end ? pfn_sel_end : pfn_sel_start;
@@ -1558,7 +1514,7 @@ int main(void) {
                                 pfn_sel_start = pfn_sel_end = -1;
                                 needs_render = 1;
                             }
-                        } else if (lctrl && sc == 0x2F) {
+                        } else if (ctrl && sc == KEY_V) {
                             char cb[64];
                             int cl = clip_get_fm(cb, sizeof(cb));
                             if (cl > 0) {
@@ -1583,17 +1539,17 @@ int main(void) {
                                     needs_render = 1;
                                 }
                             }
-                        } else if (sc == 0x01) {
+                        } else if (sc == KEY_ESC) {
                             picker_fn_editing = 0;
                             pfn_sel_start = pfn_sel_end = -1;
                             needs_render = 1;
-                        } else if (sc == 0x1C) {
+                        } else if (sc == KEY_ENTER) {
                             if (picker_filename[0]) {
                                 char fp[128];
                                 picker_build_path(fp, sizeof(fp), picker_filename);
                                 picker_send_result(fp);
                             }
-                        } else if (sc == 0x0E) {
+                        } else if (sc == KEY_BACKSPACE) {
                             if (pfn_sel_start >= 0 && pfn_sel_start != pfn_sel_end) {
                                 int ps0 = pfn_sel_start < pfn_sel_end ? pfn_sel_start : pfn_sel_end;
                                 int ps1 = pfn_sel_start < pfn_sel_end ? pfn_sel_end : pfn_sel_start;
@@ -1612,7 +1568,7 @@ int main(void) {
                                 needs_render = 1;
                             }
                         } else {
-                            char ch = shifted ? sc_to_upper(sc) : sc_to_char(sc);
+                            char ch = qk_key_to_char(sc, msg.data2);
                             if (ch) {
                                 if (pfn_sel_start >= 0 && pfn_sel_start != pfn_sel_end) {
                                     int ps0 =
@@ -1636,22 +1592,22 @@ int main(void) {
                             }
                         }
                     } else if (path_editing) {
-                        if (sc == 0x01) {
+                        if (sc == KEY_ESC) {
                             path_editing = 0;
                             needs_render = 1;
-                        } else if (sc == 0x1C) {
+                        } else if (sc == KEY_ENTER) {
                             path_editing = 0;
                             if (navigate_to_path(edit_buf)) {
                                 load_dir();
                             }
                             needs_render = 1;
-                        } else if (sc == 0x0E) {
+                        } else if (sc == KEY_BACKSPACE) {
                             if (edit_len > 0) {
                                 edit_buf[--edit_len] = 0;
                                 needs_render = 1;
                             }
                         } else {
-                            char ch = sc_to_char(sc);
+                            char ch = qk_key_to_char(sc, msg.data2);
                             if (ch && edit_len < 126) {
                                 edit_buf[edit_len++] = ch;
                                 edit_buf[edit_len] = 0;
@@ -1659,19 +1615,19 @@ int main(void) {
                             }
                         }
                     } else if (search_active) {
-                        if (sc == 0x01) {
+                        if (sc == KEY_ESC) {
                             search_active = 0;
                             search_buf[0] = 0;
                             search_len = 0;
                             load_dir();
                             needs_render = 1;
-                        } else if (sc == 0x0E) {
+                        } else if (sc == KEY_BACKSPACE) {
                             if (search_len > 0) {
                                 search_buf[--search_len] = 0;
                                 do_global_search();
                                 needs_render = 1;
                             }
-                        } else if (sc == 0x1C) {
+                        } else if (sc == KEY_ENTER) {
                             if (selected >= 0 && selected < entry_count) {
                                 if (needs_render)
                                     render();
@@ -1679,7 +1635,7 @@ int main(void) {
                                 launch_entry(selected);
                             }
                         } else {
-                            char ch = sc_to_char(sc);
+                            char ch = qk_key_to_char(sc, msg.data2);
                             if (ch && search_len < 63) {
                                 search_buf[search_len++] = ch;
                                 search_buf[search_len] = 0;
@@ -1693,30 +1649,30 @@ int main(void) {
                         int max_s = rows_total_k - rows_vis_k;
                         if (max_s < 0)
                             max_s = 0;
-                        if (sc == 0x4B) {
+                        if (sc == KEY_LEFT) {
                             if (selected > 0)
                                 selected--;
                             needs_render = 1;
-                        } else if (sc == 0x4D) {
+                        } else if (sc == KEY_RIGHT) {
                             if (selected < entry_count - 1)
                                 selected++;
                             needs_render = 1;
-                        } else if (sc == 0x48) {
+                        } else if (sc == KEY_UP) {
                             if (selected >= GCOLS)
                                 selected -= GCOLS;
                             needs_render = 1;
-                        } else if (sc == 0x50) {
+                        } else if (sc == KEY_DOWN) {
                             if (selected + GCOLS < entry_count)
                                 selected += GCOLS;
                             needs_render = 1;
-                        } else if (sc == 0x1C) {
+                        } else if (sc == KEY_ENTER) {
                             if (selected >= 0) {
                                 if (needs_render)
                                     render();
                                 needs_render = 0;
                                 launch_entry(selected);
                             }
-                        } else if (sc == 0x0E) {
+                        } else if (sc == KEY_BACKSPACE) {
                             if (dir_depth > 0) {
                                 dir_depth--;
                                 cur_cluster = dir_stack[dir_depth];
@@ -1724,7 +1680,7 @@ int main(void) {
                                 load_dir();
                                 needs_render = 1;
                             }
-                        } else if (sc == 0x3F) {
+                        } else if (sc == KEY_F5) {
                             load_dir();
                             needs_render = 1;
                         }

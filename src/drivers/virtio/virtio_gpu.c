@@ -137,10 +137,6 @@ static uint32_t gpu_version;
 
 static uint32_t saved_fb_phys;
 
-static inline uint32_t va_to_pa(void *va) {
-    return (uint32_t)(uintptr_t)va - 0xC0000000 + 0x40000000;
-}
-
 static void vq_init(void) {
     for (int i = 0; i < QUEUE_SIZE; i++) {
         vq_desc[i].next = (uint16_t)(i + 1);
@@ -207,12 +203,12 @@ static void virtio_gpu_send_cmd(void *req, uint32_t req_len, void *rsp, uint32_t
     uint16_t d0 = alloc_desc();
     uint16_t d1 = alloc_desc();
 
-    vq_desc[d0].addr = (uint64_t)va_to_pa(req);
+    vq_desc[d0].addr = (uint64_t)arm_kernel_image_phys(req);
     vq_desc[d0].len = req_len;
     vq_desc[d0].flags = VIRTQ_DESC_F_NEXT;
     vq_desc[d0].next = d1;
 
-    vq_desc[d1].addr = (uint64_t)va_to_pa(rsp);
+    vq_desc[d1].addr = (uint64_t)arm_kernel_image_phys(rsp);
     vq_desc[d1].len = rsp_len;
     vq_desc[d1].flags = VIRTQ_DESC_F_WRITE;
     vq_desc[d1].next = 0;
@@ -289,9 +285,9 @@ static int virtio_dev_init(uint32_t base, uint32_t version) {
 
     vq_init();
 
-    uint32_t desc_pa = va_to_pa((void *)vq_desc);
-    uint32_t avail_pa = va_to_pa((void *)vq_avail_buf);
-    uint32_t used_pa = va_to_pa((void *)vq_used_buf);
+    uint32_t desc_pa = arm_kernel_image_phys((void *)vq_desc);
+    uint32_t avail_pa = arm_kernel_image_phys((void *)vq_avail_buf);
+    uint32_t used_pa = arm_kernel_image_phys((void *)vq_used_buf);
 
     if (version == 2) {
         mmio_write32(base + VIRTIO_MMIO_QUEUE_DESC_LOW, desc_pa);

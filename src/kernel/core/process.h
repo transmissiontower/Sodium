@@ -3,24 +3,17 @@
 #include "abi/ipc.h"
 #include "kernel/ipc/kipc.h"
 #include "stdint.h"
-typedef enum {
-    PROCESS_READY,
-    PROCESS_RUNNING,
-    PROCESS_BLOCKED,
-    PROCESS_ZOMBIE,
-    PROCESS_IPC_WAIT,
-    PROCESS_WAIT_PID
-} process_state_t;
+#include "abi/process.h"
 #define FD_KIND_TTY 1
 #define FD_KIND_PIPE_READ 2
 #define FD_KIND_PIPE_WRITE 3
 typedef struct process {
     int pid;
     int parent_pid;
-    uintptr_t esp;
+    uintptr_t saved_sp;
     uintptr_t kernel_stack;
     uintptr_t kstack_alloc;
-    uintptr_t pd_phys;
+    uintptr_t root_phys;
     uint32_t heap_end;
     uint32_t image_base;
     uint32_t image_end;
@@ -39,11 +32,6 @@ typedef struct process {
     int fd_object[3];
     char env[256];
 } process_t;
-typedef struct {
-    int pid;
-    process_state_t state;
-    char name[16];
-} process_info_t;
 extern process_t *volatile current_process;
 void k_scheduler_init(void);
 void k_scheduler_update_sleeps(void);
@@ -55,6 +43,6 @@ process_t *k_proc_find_by_id(int pid);
 void k_proc_terminate(int pid);
 process_t *get_current_process(void);
 
-long k_syscall_dispatch_aarch64(long num, long arg1, long arg2, long arg3);
+long k_syscall_dispatch_aarch64(unsigned long number, uintptr_t arg0, uintptr_t arg1, uintptr_t arg2);
 
 #endif

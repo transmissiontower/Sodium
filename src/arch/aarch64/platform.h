@@ -1,12 +1,11 @@
 #ifndef AARCH64_PLATFORM_H
 #define AARCH64_PLATFORM_H
 
+#include "abi/block.h"
 #include "stdint.h"
+#include "arch/aarch64/layout.h"
+#include "abi/input.h"
 
-struct InterruptRegisters;
-
-#define ARM_PHYS_OFFSET 0x40000000
-#define ARM_RAM_SIZE 0x20000000
 #define ARM_MIN_FREE_AFTER_BOOT (10u * 1024 * 1024)
 
 extern uint32_t arm_ram_size;
@@ -42,9 +41,8 @@ extern uint32_t arm_ram_size;
 #define VIRTIO_MMIO_QUEUE_DEVICE_LOW 0x0a0
 #define VIRTIO_MMIO_QUEUE_DEVICE_HIGH 0x0a4
 
-#define ARM_PERIPH_VIRT 0xF4000000
 
-#define ARM_MB_VIRT(phys) ((phys) - 0x08000000 + ARM_PERIPH_VIRT)
+#define ARM_MB_VIRT(phys) ((phys) - ARM_PERIPH_PHYS + ARM_PERIPH_VIRT)
 #define ARM_GIC_VIRT_ADDR(phys) ARM_MB_VIRT(phys)
 
 #define UART0_VIRT ARM_MB_VIRT(ARM_UART0_BASE)
@@ -53,8 +51,14 @@ extern uint32_t arm_ram_size;
 
 #define VIRTIO_MMIO_VIRT(n) ARM_MB_VIRT(VIRTIO_MMIO_BASE + (n) * VIRTIO_MMIO_STRIDE)
 
-#define KERNEL_START 0xC0000000
-#define MODULE_VIRT_START 0xD2000000
+
+static inline uintptr_t arm_ram_virt(uint32_t phys) {
+    return ARM_DIRECT_MAP_BASE + (uintptr_t)(phys - ARM_PHYS_OFFSET);
+}
+
+static inline uint32_t arm_kernel_image_phys(const void *addr) {
+    return ARM_PHYS_OFFSET + (uint32_t)((uintptr_t)addr - KERNEL_START);
+}
 
 static inline void mmio_write32(uint32_t addr, uint32_t val) {
     asm volatile("str %w0, [%1]" ::"r"(val), "r"((uintptr_t)addr) : "memory");
@@ -63,14 +67,6 @@ static inline uint32_t mmio_read32(uint32_t addr) {
     uint32_t val;
     asm volatile("ldr %w0, [%1]" : "=r"(val) : "r"((uintptr_t)addr) : "memory");
     return val;
-}
-static inline void mmio_write16(uint32_t addr, uint16_t val) {
-    asm volatile("strh %w0, [%1]" ::"r"((uint32_t)val), "r"((uintptr_t)addr) : "memory");
-}
-static inline uint16_t mmio_read16(uint32_t addr) {
-    uint32_t val;
-    asm volatile("ldrh %w0, [%1]" : "=r"(val) : "r"((uintptr_t)addr) : "memory");
-    return (uint16_t)val;
 }
 static inline void mmio_write8(uint32_t addr, uint8_t val) {
     asm volatile("strb %w0, [%1]" ::"r"((uint32_t)val), "r"((uintptr_t)addr) : "memory");
@@ -135,16 +131,10 @@ static inline void arm_tlb_flush_single(uint32_t va) {
     arm_isb();
 }
 
-#define PAGE_DESC_PAGE (1UL << 1)
 
-#define PAGE_FLAG_AF (1UL << 10)
 
-#define PAGE_ATTR_NORMAL (0UL << 2)
-#define PAGE_ATTR_DEVICE (1UL << 2)
 
-#define PAGE_TABLE_DESC (0x3UL)
 
-#define PAGE_BLOCK_DESC (0x1UL)
 
 #define UART_DR 0x000
 #define UART_FR 0x018
@@ -183,7 +173,7 @@ extern void arm_uart_puts(const char *s);
 void arm_gic_init(void);
 void arm_gic_enable_irq(uint32_t irq);
 void arm_gic_disable_irq(uint32_t irq);
-void arm_gic_install_irq_handler(uint32_t irq, void (*handler)(struct InterruptRegisters *r));
+void arm_gic_install_irq_handler(uint32_t irq, void (*handler)(void));
 uint32_t arm_gic_ack(void);
 void arm_gic_eoi(uint32_t irq);
 void arm_timer_init(void);
@@ -195,32 +185,8 @@ void virtio_input_init(void);
 void virtio_input_poll(void);
 void virtio_input_irq(uint32_t irq);
 
-int virtio_input_kbd_has_data(void);
-uint8_t virtio_input_kbd_read(void);
-int virtio_input_mouse_has_data(void);
-uint8_t virtio_input_mouse_read(void);
+uint32_t virtio_input_read(input_event_t *events, uint32_t capacity);
 
-typedef enum {
-    DISK_TYPE_UNKNOWN = 0,
-    DISK_TYPE_HDD = 1,
-    DISK_TYPE_CDROM = 2,
-    DISK_TYPE_FLOPPY = 3,
-    DISK_TYPE_USB = 4,
-} disk_type_t;
-
-typedef struct {
-    uint32_t type;
-    uint32_t capacity_lo;
-    uint32_t capacity_hi;
-    uint32_t read_only;
-    uint32_t sector_size;
-} disk_info_t;
-
-typedef struct {
-    uint32_t sector;
-    uint32_t count;
-    void *buf;
-} blk_io_req_t;
 
 #define MAX_BLK_DEVS 8
 
@@ -229,10 +195,6 @@ int virtio_blk_get_disk_count(void);
 int virtio_blk_get_disk_info(int idx, disk_info_t *out);
 int virtio_blk_transfer_disk(int idx, uint64_t sector, uint32_t count, void *buf, int write);
 
-int virtio_blk_read_sectors(uint64_t sector, uint32_t count, void *buf);
-int virtio_blk_write_sectors(uint64_t sector, uint32_t count, const void *buf);
-int virtio_blk_is_active(void);
-uint64_t virtio_blk_get_capacity(void);
 
 void mm_vmm_unmap_page(uint32_t virt);
 

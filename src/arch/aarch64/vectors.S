@@ -1,4 +1,3 @@
-.extern k_syscall_entry
 .extern k_syscall_dispatch_aarch64
 .extern arm_irq_dispatch
 .extern arm_dabt_handler_c
@@ -222,44 +221,10 @@ _el0_sync_handler:
     eret
 
 _el0_svc_dispatch:
-
-    ldr     x4, [sp, #0x000]
-    ldr     x5, [sp, #0x008]
-    ldr     x6, [sp, #0x010]
-    ldr     x7, [sp, #0x018]
-
-    sub     sp, sp, #80
-
-    mov     x8, #0
-    str     w8, [sp, #0]
-    str     w8, [sp, #4]
-    str     w8, [sp, #8]
-    str     w8, [sp, #12]
-    str     w8, [sp, #16]
-    str     w8, [sp, #20]
-
-    str     w5, [sp, #24]
-    str     w7, [sp, #28]
-    str     w6, [sp, #32]
-    str     w4, [sp, #36]
-
-    mov     w8, #128
-    str     w8, [sp, #40]
-    mov     w8, #0
-    str     w8, [sp, #44]
-    str     w8, [sp, #48]
-    str     w8, [sp, #52]
-    str     w8, [sp, #56]
-    str     w8, [sp, #60]
-    str     w8, [sp, #64]
-
-    mov     x0, sp
-    bl      k_syscall_entry
-
-    ldr     w0, [sp, #36]
-
-    add     sp, sp, #80
-
+    ldr     x0, [sp, #0x040]
+    ldp     x1, x2, [sp, #0x000]
+    ldr     x3, [sp, #0x010]
+    bl      k_syscall_dispatch_aarch64
     str     x0, [sp, #0x000]
 
     bl      hvf_sync_pagetables

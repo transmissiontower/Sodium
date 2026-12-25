@@ -12,14 +12,10 @@
 #define HISTORY_MAX 16
 #define MAX_PATH_DEPTH 16
 #define MAX_PIPELINE_COMMANDS 4
-#define SCANCODE_ARROW_UP 0x48
-#define SCANCODE_ARROW_DOWN 0x50
-#define SCANCODE_CTRL 0x1D
 
 static int master_pid = -1;
 static int storage_pid = -1;
 static int active_command_pid = -1;
-static int active_ctrl_down;
 static int launch_input_pipe = -1, launch_output_pipe = -1;
 static int defer_launch_message;
 static message_t staged_launch_message;
@@ -46,7 +42,7 @@ typedef struct {
 typedef struct {
     char buf[CMD_BUF_SIZE];
     int len;
-    int ctrl_down;
+
 } readline_t;
 
 static void tty_print(const char *text) {
@@ -83,24 +79,6 @@ static int equal_folded(const char *a, const char *b) {
 
 static char upcase(char c) {
     return c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c;
-}
-
-static char scancode_to_char(uint8_t code, uint32_t mods) {
-    bool shift = (mods & 1) != 0, caps = (mods & 8) != 0;
-    const char *r1 = "1234567890-=", *r1s = "!@#$%^&*()_+";
-    const char *r2 = "qwertyuiop[]", *r2s = "QWERTYUIOP{}";
-    const char *r3 = "asdfghjkl;'`", *r3s = "ASDFGHJKL:\"~";
-    const char *r4 = "zxcvbnm,./", *r4s = "ZXCVBNM<>?";
-    bool upper = shift ^ caps;
-    if (code >= 0x02 && code <= 0x0D) return shift ? r1s[code - 0x02] : r1[code - 0x02];
-    if (code >= 0x10 && code <= 0x1B) return upper ? r2s[code - 0x10] : r2[code - 0x10];
-    if (code == 0x2B) return shift ? '|' : '\\';
-    if (code >= 0x1E && code <= 0x29) return (code <= 0x26 ? upper : shift) ? r3s[code - 0x1E] : r3[code - 0x1E];
-    if (code >= 0x2C && code <= 0x35) return (code <= 0x32 ? upper : shift) ? r4s[code - 0x2C] : r4[code - 0x2C];
-    if (code == 0x39) return ' ';
-    if (code == 0x1C) return '\n';
-    if (code == 0x0E) return '\b';
-    return 0;
 }
 
 static void rebuild_path(void) {
@@ -201,7 +179,7 @@ static void cd_one(const char *target) {
         if (d >= qk_disk_count()) { tty_print("cd: no such disk\n"); return; }
         current_disk = d; current_dir_cluster = 0; dir_depth = 0;
         memset(dir_stack, 0, sizeof(dir_stack)); memset(dir_names, 0, sizeof(dir_names));
-        qk_disk_select(d); rebuild_path(); return;
+        rebuild_path(); return;
     }
     int old_disk = current_disk;
     int disk = current_disk;
@@ -254,7 +232,6 @@ static void cd_one(const char *target) {
     if (failed) { tty_print("cd: not a directory\n"); return; }
     current_dir_cluster = cluster; dir_depth = depth;
     memcpy(dir_stack, stack, sizeof(stack)); memcpy(dir_names, names, sizeof(names));
-    if (current_disk >= 0) qk_disk_select(current_disk);
     rebuild_path();
 }
 
@@ -551,7 +528,7 @@ static void show_prompt(void) {
 }
 
 static void readline_reset(readline_t *rl) {
-    memset(rl->buf, 0, sizeof(rl->buf)); rl->len = 0; rl->ctrl_down = 0; history_pos = -1;
+    memset(rl->buf, 0, sizeof(rl->buf)); rl->len = 0; history_pos = -1;
 }
 
 static void history_push(const char *line) {
@@ -567,22 +544,18 @@ static void readline_replace(readline_t *rl, const char *s) {
     rl->len = strlen(rl->buf); tty_echo(rl->buf);
 }
 
-static int readline_feed(readline_t *rl, uint32_t raw, uint32_t mods, int *ctrl_c) {
+static int readline_feed(readline_t *rl, uint32_t code, uint32_t mods, int *ctrl_c) {
     *ctrl_c = 0;
-    int released = (raw & 0x80) != 0, ext = (raw & 0x100) != 0;
-    uint8_t sc = (uint8_t)(raw & 0x7F);
-    if (released) { if (sc == SCANCODE_CTRL) rl->ctrl_down = 0; return 0; }
-    if (sc == SCANCODE_CTRL) { rl->ctrl_down = 1; return 0; }
-    if (ext && sc == SCANCODE_ARROW_UP) {
+    if (code == KEY_UP) {
         if (history_count) { if (history_pos < 0) history_pos = history_count - 1; if (history_pos >= 0) readline_replace(rl, history[history_pos % HISTORY_MAX]); }
         return 0;
     }
-    if (ext && sc == SCANCODE_ARROW_DOWN) {
+    if (code == KEY_DOWN) {
         if (history_pos >= 0) { history_pos++; if (history_pos >= history_count) { history_pos = -1; readline_replace(rl, ""); } else readline_replace(rl, history[history_pos % HISTORY_MAX]); }
         return 0;
     }
-    if (rl->ctrl_down && sc == 0x2E) { *ctrl_c = 1; return 1; }
-    char c = scancode_to_char(sc, mods);
+    if ((mods & KEY_MOD_CTRL) && code == KEY_C) { *ctrl_c = 1; return 1; }
+    char c = qk_key_to_char(code, mods);
     if (!c) return 0;
     if (c == '\n') { tty_echo("\r\n"); return 1; }
     if (c == '\b') { if (rl->len) { rl->buf[--rl->len] = 0; tty_echo("\b \b"); } return 0; }
@@ -645,14 +618,12 @@ int main(void) {
             }
             continue;
         }
-        if (msg.type != MSG_KEY_EVENT) continue;
+        if (msg.type != MSG_KEY_EVENT || ((Event *)msg.payload)->type != EVENT_KEY_PRESS)
+            continue;
+        uint32_t code = msg.data1;
+        bool ctrl = (msg.data2 & KEY_MOD_CTRL) != 0;
         if (pipeline_count > 0) {
-            uint32_t raw = msg.data1;
-            int released = (raw & 0x80) != 0;
-            int ext = (raw & 0x100) != 0;
-            uint8_t sc = (uint8_t)(raw & 0x7f);
-            if (sc == SCANCODE_CTRL) { active_ctrl_down = !released; continue; }
-            if (!released && !ext && active_ctrl_down && sc == 0x2e) {
+            if (ctrl && code == KEY_C) {
                 qk_tty_input(3);
                 for (int i = 0; i < pipeline_count; i++) if (pipeline_pids[i] >= 0) qk_sys_kill(pipeline_pids[i]);
                 for (int i = 0; i < pipeline_count - 1; i++) close_pipeline_pipe(i);
@@ -661,24 +632,18 @@ int main(void) {
             continue;
         }
         if (active_command_pid >= 0) {
-            uint32_t raw = msg.data1;
-            int released = (raw & 0x80) != 0;
-            int ext = (raw & 0x100) != 0;
-            uint8_t sc = (uint8_t)(raw & 0x7f);
-            if (sc == SCANCODE_CTRL) { active_ctrl_down = !released; continue; }
-            if (released || ext) continue;
-            if (active_ctrl_down && sc == 0x2e) {
+            if (ctrl && code == KEY_C) {
                 qk_tty_input(3);
                 qk_sys_kill(active_command_pid);
                 active_command_pid = -1;
                 tty_print("^C\n"); show_prompt();
                 continue;
             }
-            if (active_ctrl_down && sc == 0x20) {
+            if (ctrl && code == KEY_D) {
                 qk_tty_input(4);
                 continue;
             }
-            char c = scancode_to_char(sc, msg.data2);
+            char c = qk_key_to_char(code, msg.data2);
             if (!c) continue;
             if (qk_tty_input((uint8_t)c) == 0) {
                 if (c == '\b') tty_echo("\b \b");

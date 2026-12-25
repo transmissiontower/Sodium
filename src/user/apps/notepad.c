@@ -417,35 +417,6 @@ static void render(void) {
     }
     qk_win_dirty(comp_pid);
 }
-static char scancode_to_char(uint8_t code, bool shift) {
-    if (code == 0x39)
-        return ' ';
-    if (code == 0x1C)
-        return '\n';
-    if (code == 0x0E)
-        return '\b';
-    if (code == 0x0F)
-        return '\t';
-    const char *r1 = "1234567890-=";
-    const char *r1s = "!@#$%^&*()_+";
-    if (code >= 0x02 && code <= 0x0D)
-        return shift ? r1s[code - 0x02] : r1[code - 0x02];
-    const char *r2 = "qwertyuiop[]";
-    const char *r2s = "QWERTYUIOP{}";
-    if (code >= 0x10 && code <= 0x1B)
-        return shift ? r2s[code - 0x10] : r2[code - 0x10];
-    if (code == 0x2B)
-        return shift ? '|' : '\\';
-    const char *r3 = "asdfghjkl;'`";
-    const char *r3s = "ASDFGHJKL:\"~";
-    if (code >= 0x1E && code <= 0x29)
-        return shift ? r3s[code - 0x1E] : r3[code - 0x1E];
-    const char *r4 = "zxcvbnm,./";
-    const char *r4s = "ZXCVBNM<>?";
-    if (code >= 0x2C && code <= 0x35)
-        return shift ? r4s[code - 0x2C] : r4[code - 0x2C];
-    return 0;
-}
 static void render(void);
 
 static void load_file(const char *path) {
@@ -568,7 +539,6 @@ int main(void) {
     storage_pid = qk_get_server_pid(QK_SERVER_STORAGE);
     if (comp_pid < 0 || storage_pid < 0)
         return 1;
-    void *font_addr = 0;
     font_atlas_load_from_disk("/SYS/DAT/INTER.TTF");
     message_t msg;
     memset(&msg, 0, sizeof(msg));
@@ -647,7 +617,6 @@ int main(void) {
         strncpy(tfile, "untitled.txt", 63);
     }
     render();
-    bool lshift = false, rshift = false, lctrl = false;
     while (1) {
         qk_ipc_recv(&msg);
 
@@ -671,100 +640,82 @@ int main(void) {
             continue;
         }
         if (msg.type == MSG_KEY_EVENT) {
-            uint32_t raw = msg.data1;
-            uint8_t sc = (uint8_t)(raw & 0x7F);
-            bool released = (raw & 0x80) != 0;
-            int ext = (raw & 0x100) != 0;
-            if (sc == 0x2A) {
-                lshift = !released;
+            if (((Event *)msg.payload)->type != EVENT_KEY_PRESS)
                 continue;
-            }
-            if (sc == 0x36) {
-                rshift = !released;
-                continue;
-            }
-            if (sc == 0x1D) {
-                lctrl = !released;
-                continue;
-            }
-            if (released)
-                continue;
-
-            if (ext) {
-                if (sc == 0x4B) {
-                    if (sel_start >= 0 && sel_start != sel_end) {
-                        tcursor = sel_start < sel_end ? sel_start : sel_end;
-                        sel_start = sel_end = -1;
-                    } else if (tcursor > 0)
-                        tcursor--;
-                    render();
-                    continue;
-                }
-                if (sc == 0x4D) {
-                    if (sel_start >= 0 && sel_start != sel_end) {
-                        tcursor = sel_start < sel_end ? sel_end : sel_start;
-                        sel_start = sel_end = -1;
-                    } else if (tcursor < slen(tbuf))
-                        tcursor++;
-                    render();
-                    continue;
-                }
-                if (sc == 0x48) {
+            uint32_t sc = msg.data1;
+            bool ctrl = (msg.data2 & KEY_MOD_CTRL) != 0;
+            if (sc == KEY_LEFT) {
+                if (sel_start >= 0 && sel_start != sel_end) {
+                    tcursor = sel_start < sel_end ? sel_start : sel_end;
                     sel_start = sel_end = -1;
-                    int line_start = tcursor;
-                    while (line_start > 0 && tbuf[line_start - 1] != '\n')
-                        line_start--;
-                    if (line_start > 0) {
-                        int col = tcursor - line_start;
-                        int prev_end = line_start - 1;
-                        int prev_start = prev_end;
-                        while (prev_start > 0 && tbuf[prev_start - 1] != '\n')
-                            prev_start--;
-                        int prev_len = prev_end - prev_start;
-                        tcursor = prev_start + (col < prev_len ? col : prev_len);
-                    }
-                    render();
-                    continue;
-                }
-                if (sc == 0x50) {
+                } else if (tcursor > 0)
+                    tcursor--;
+                render();
+                continue;
+            }
+            if (sc == KEY_RIGHT) {
+                if (sel_start >= 0 && sel_start != sel_end) {
+                    tcursor = sel_start < sel_end ? sel_end : sel_start;
                     sel_start = sel_end = -1;
-                    int line_start = tcursor;
-                    while (line_start > 0 && tbuf[line_start - 1] != '\n')
-                        line_start--;
+                } else if (tcursor < slen(tbuf))
+                    tcursor++;
+                render();
+                continue;
+            }
+            if (sc == KEY_UP) {
+                sel_start = sel_end = -1;
+                int line_start = tcursor;
+                while (line_start > 0 && tbuf[line_start - 1] != '\n')
+                    line_start--;
+                if (line_start > 0) {
                     int col = tcursor - line_start;
-                    int next_start = tcursor;
-                    while (tbuf[next_start] && tbuf[next_start] != '\n')
-                        next_start++;
-                    if (tbuf[next_start] == '\n') {
-                        next_start++;
-                        int next_end = next_start;
-                        while (tbuf[next_end] && tbuf[next_end] != '\n')
-                            next_end++;
-                        int next_len = next_end - next_start;
-                        tcursor = next_start + (col < next_len ? col : next_len);
-                    }
-                    render();
-                    continue;
+                    int prev_end = line_start - 1;
+                    int prev_start = prev_end;
+                    while (prev_start > 0 && tbuf[prev_start - 1] != '\n')
+                        prev_start--;
+                    int prev_len = prev_end - prev_start;
+                    tcursor = prev_start + (col < prev_len ? col : prev_len);
                 }
+                render();
                 continue;
             }
-            if (lctrl && sc == 0x1F) {
+            if (sc == KEY_DOWN) {
+                sel_start = sel_end = -1;
+                int line_start = tcursor;
+                while (line_start > 0 && tbuf[line_start - 1] != '\n')
+                    line_start--;
+                int col = tcursor - line_start;
+                int next_start = tcursor;
+                while (tbuf[next_start] && tbuf[next_start] != '\n')
+                    next_start++;
+                if (tbuf[next_start] == '\n') {
+                    next_start++;
+                    int next_end = next_start;
+                    while (tbuf[next_end] && tbuf[next_end] != '\n')
+                        next_end++;
+                    int next_len = next_end - next_start;
+                    tcursor = next_start + (col < next_len ? col : next_len);
+                }
+                render();
+                continue;
+            }
+            if (ctrl && sc == KEY_S) {
                 save_file();
                 render();
                 continue;
             }
-            if (lctrl && sc == 0x18) {
+            if (ctrl && sc == KEY_O) {
                 spawn_picker(0);
                 continue;
             }
-            if (lctrl && sc == 0x1E) {
+            if (ctrl && sc == KEY_A) {
                 sel_start = 0;
                 sel_end = slen(tbuf);
                 tcursor = sel_end;
                 render();
                 continue;
             }
-            if (lctrl && sc == 0x2E) {
+            if (ctrl && sc == KEY_C) {
                 if (sel_start >= 0 && sel_start != sel_end) {
                     int cs0 = sel_start < sel_end ? sel_start : sel_end;
                     int cs1 = sel_start < sel_end ? sel_end : sel_start;
@@ -772,7 +723,7 @@ int main(void) {
                 }
                 continue;
             }
-            if (lctrl && sc == 0x2D) {
+            if (ctrl && sc == KEY_X) {
                 if (sel_start >= 0 && sel_start != sel_end) {
                     int cs0 = sel_start < sel_end ? sel_start : sel_end;
                     int cs1 = sel_start < sel_end ? sel_end : sel_start;
@@ -783,7 +734,7 @@ int main(void) {
                 }
                 continue;
             }
-            if (lctrl && sc == 0x2F) {
+            if (ctrl && sc == KEY_V) {
                 char cbuf[4096];
                 int clen = clip_get(cbuf, sizeof(cbuf));
                 if (clen > 0) {
@@ -801,7 +752,7 @@ int main(void) {
                 }
                 continue;
             }
-            if (sc == 0x49) {
+            if (sc == KEY_PAGEUP) {
                 int fh = get_font_height();
                 int v = (fh > 0) ? (gfx_h - TOOLBAR_H - STATUS_H) / fh : 10;
                 scroll_ln -= v;
@@ -810,7 +761,7 @@ int main(void) {
                 render();
                 continue;
             }
-            if (sc == 0x51) {
+            if (sc == KEY_PAGEDOWN) {
                 int fh = get_font_height();
                 int v = (fh > 0) ? (gfx_h - TOOLBAR_H - STATUS_H) / fh : 10;
                 int tot = total_lines();
@@ -820,8 +771,7 @@ int main(void) {
                 render();
                 continue;
             }
-            bool shift_active = lshift || rshift || ((msg.data2 & 0x08) != 0);
-            char c = scancode_to_char(sc, shift_active);
+            char c = qk_key_to_char(sc, msg.data2);
             if (c) {
                 bool had_sel = (sel_start >= 0 && sel_start != sel_end);
                 if (c == '\b') {

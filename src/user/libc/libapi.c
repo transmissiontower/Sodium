@@ -1,15 +1,15 @@
 #include "libapi.h"
 #include "stdlib.h"
-static inline long syscall(long a, long b, long c, long d) {
-    long ret;
-    register long x0 asm("x0") = a;
-    register long x1 asm("x1") = b;
-    register long x2 asm("x2") = c;
-    register long x3 asm("x3") = d;
-    asm volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3) : "memory");
-    ret = x0;
-    return ret;
+#include "stdbool.h"
+static inline long syscall(long number, long arg0, long arg1, long arg2) {
+    register long x8 asm("x8") = number;
+    register long x0 asm("x0") = arg0;
+    register long x1 asm("x1") = arg1;
+    register long x2 asm("x2") = arg2;
+    asm volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory", "cc");
+    return x0;
 }
+
 void qk_sys_exit(int code) {
     syscall(0, code, 0, 0);
     while (1)
@@ -59,12 +59,6 @@ int qk_ipc_send_recv(int pid, message_t *msg, message_t *reply) {
 int qk_sbrk(uint32_t size) {
     return syscall(26, (long)size, 0, 0);
 }
-int qk_map_wallpaper(void **ptr) {
-    return syscall(33, (long)ptr, 0, 0);
-}
-int qk_map_font_atlas(void **ptr) {
-    return syscall(25, (long)ptr, 0, 0);
-}
 int qk_get_vmap(vmap_region_t *out) {
     return syscall(35, (long)out, 0, 0);
 }
@@ -86,14 +80,8 @@ int qk_sys_kill(int pid) {
 void sys_window_close(int id) {
     syscall(24, id, 0, 0);
 }
-uint8_t qk_input_compat_read(uint16_t p) {
-    return (uint8_t)syscall(20, p, 0, 0);
-}
-int qk_blk_read(uint32_t sector, uint32_t count, void *buf) {
-    return (int)syscall(80, (long)sector, (long)count, (long)buf);
-}
-int qk_blk_write(uint32_t sector, uint32_t count, const void *buf) {
-    return (int)syscall(81, (long)sector, (long)count, (long)buf);
+int qk_input_read(input_event_t *events, uint32_t capacity) {
+    return (int)syscall(20, (long)events, capacity, 0);
 }
 int qk_disk_count(void) {
     return (int)syscall(82, 0, 0, 0);
@@ -108,9 +96,6 @@ int qk_disk_read(int disk_idx, uint32_t sector, uint32_t count, void *buf) {
 int qk_disk_write(int disk_idx, uint32_t sector, uint32_t count, const void *buf) {
     blk_io_req_t req = {.sector = sector, .count = count, .buf = (void *)buf};
     return (int)syscall(85, (long)disk_idx, (long)&req, 0);
-}
-void qk_disk_select(int disk_idx) {
-    syscall(86, (long)disk_idx, 0, 0);
 }
 int qk_virt_to_phys_list(uint32_t virt, uint32_t size, uint32_t *out) {
     return syscall(56, (long)virt, (long)size, (long)out);
@@ -214,6 +199,56 @@ void qk_input_restore(void) {
     msg.data1 = msg.data2 = msg.data3 = 0;
     qk_sys_ipc_send(input_pid, &msg);
 }
+
+static const struct {
+    uint16_t first;
+    const char *base;
+    const char *shift;
+} us_key_rows[] = {
+    {KEY_1, "1234567890-=", "!@#$%^&*()_+"},
+    {KEY_Q, "qwertyuiop[]", "QWERTYUIOP{}"},
+    {KEY_A, "asdfghjkl;'`", "ASDFGHJKL:\"~"},
+    {KEY_BACKSLASH, "\\zxcvbnm,./", "|ZXCVBNM<>?"},
+    {KEY_SPACE, " ", " "},
+    {KEY_TAB, "\t", "\t"},
+    {KEY_ENTER, "\n", "\n"},
+    {KEY_BACKSPACE, "\b", "\b"},
+};
+
+char qk_key_to_char(uint32_t code, uint32_t modifiers) {
+    bool shift = (modifiers & KEY_MOD_SHIFT) != 0;
+    if (code == KEY_KPENTER)
+        return '\n';
+    if (code == KEY_KPSLASH)
+        return '/';
+    for (unsigned i = 0; i < sizeof(us_key_rows) / sizeof(us_key_rows[0]); i++) {
+        if (code < us_key_rows[i].first)
+            continue;
+        uint32_t column = code - us_key_rows[i].first;
+        if (column >= strlen(us_key_rows[i].base))
+            continue;
+        char base = us_key_rows[i].base[column];
+        bool caps = base >= 'a' && base <= 'z' && (modifiers & KEY_MOD_CAPS);
+        return (shift != caps) ? us_key_rows[i].shift[column] : base;
+    }
+    return 0;
+}
+
+uint16_t qk_char_to_key(char c, uint32_t *modifiers) {
+    *modifiers = 0;
+    for (unsigned i = 0; i < sizeof(us_key_rows) / sizeof(us_key_rows[0]); i++) {
+        for (unsigned column = 0; us_key_rows[i].base[column]; column++) {
+            if (us_key_rows[i].base[column] == c)
+                return us_key_rows[i].first + column;
+            if (us_key_rows[i].shift[column] == c) {
+                *modifiers = KEY_MOD_SHIFT;
+                return us_key_rows[i].first + column;
+            }
+        }
+    }
+    return 0;
+}
+
 int qk_input_inject(const Event *event, uint32_t modifiers) {
     if (!event || (event->type != EVENT_KEY_PRESS && event->type != EVENT_KEY_RELEASE))
         return -1;
@@ -223,7 +258,7 @@ int qk_input_inject(const Event *event, uint32_t modifiers) {
     message_t msg;
     memset(&msg, 0, sizeof(msg));
     msg.type = MSG_INPUT_INJECT;
-    msg.data1 = event->key | (event->type == EVENT_KEY_RELEASE ? 0x80U : 0);
+    msg.data1 = event->key;
     msg.data2 = modifiers;
     memcpy(msg.payload, event, sizeof(*event));
     return qk_sys_ipc_send(input_pid, &msg);
