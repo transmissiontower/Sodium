@@ -49,6 +49,17 @@ static int      win_id      = -1;
 static uint32_t *gfx        = 0;
 static int      gfx_w       = 0, gfx_h = 0;
 
+static bool remap_window_buffer(void) {
+    int width, height;
+    uint32_t *replacement = qk_win_map_buffer(comp_pid, win_id, &width, &height);
+    if (!replacement)
+        return false;
+    gfx = replacement;
+    gfx_w = width;
+    gfx_h = height;
+    return true;
+}
+
 static char query[QUERY_MAX] = {0};
 static int  qlen = 0;
 
@@ -283,7 +294,7 @@ static bool anim_tick(void) {
     rm.data3 = (uint32_t)new_h;
     qk_sys_ipc_send(comp_pid, &rm);
     while (1) { qk_ipc_recv(&rm); if (rm.type == MSG_WIN_RESIZED) break; }
-    gfx = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
+    remap_window_buffer();
     current_win_h = new_h;
     render();
     return false;
@@ -741,8 +752,7 @@ int main(void) {
 
         while (qk_ipc_recv_nb(&ev) == 0) {
             if (ev.type == MSG_WIN_RESIZED) {
-                gfx   = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
-                dirty = true;
+                dirty = remap_window_buffer() || dirty;
             } else if (ev.type == MSG_KEY_EVENT) {
                 Event *e   = (Event *)ev.payload;
                 uint32_t sc = e->key;
