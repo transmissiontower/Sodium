@@ -39,7 +39,7 @@ ASSETS_DESK := $(wildcard assets/desk/*)
 ASSETS_SYS  := $(filter-out assets/images/wallpaper.bmp,$(wildcard assets/images/*)) $(wildcard assets/apps/*)
 
 KERNEL_C = src/kernel/core/kernel.c src/kernel/core/tick.c src/drivers/video/bootsplash.c src/kernel/lib/util.c \
- src/drivers/timer.c src/kernel/mm/kmalloc.c src/drivers/video/framebuffer.c \
+ src/drivers/timer.c src/kernel/mm/kmalloc.c src/kernel/mm/shared_buffer.c src/drivers/video/framebuffer.c \
  src/drivers/video/console_font.c src/kernel/lib/kstdlib.c \
  src/kernel/lib/math.c src/kernel/core/scheduler.c src/kernel/core/syscalls.c \
  src/drivers/video/bmp.c src/arch/aarch64/gic.c src/arch/aarch64/mmu.c \

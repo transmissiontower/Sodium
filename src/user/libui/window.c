@@ -19,34 +19,41 @@ typedef struct wm_gfx_block {
     uint32_t size;
 } wm_gfx_block_t;
 static wm_gfx_block_t *wm_gfx_free_list = 0;
-static uint32_t wm_align16(uint32_t value) {
-    return (value + 15) & ~((uint32_t)15);
-}
 static uint32_t *wm_gfx_alloc(uint32_t size_bytes) {
-    if (size_bytes == 0)
-        size_bytes = 16;
-    size_bytes = wm_align16(size_bytes);
+    if (!size_bytes || size_bytes > 16u * 1024 * 1024)
+        return 0;
+    size_bytes = (size_bytes + 4095u) & ~4095u;
     wm_gfx_block_t **prev = &wm_gfx_free_list;
     wm_gfx_block_t *node = wm_gfx_free_list;
     while (node) {
-        if (node->size >= size_bytes) {
+        uint32_t *pixels = (uint32_t *)(node + 1);
+        if (node->size >= size_bytes &&
+            qk_retire_shared_buffer((uint32_t)(uintptr_t)pixels) == 0) {
             *prev = node->next;
             node->next = 0;
-            return (uint32_t *)(node + 1);
+            memset(pixels, 0, node->size);
+            return pixels;
         }
         prev = &node->next;
         node = node->next;
     }
-    wm_gfx_block_t *fresh = malloc(sizeof(wm_gfx_block_t) + size_bytes);
-    if (!fresh)
+    /* Reserve full pixel pages. Both heap headers live on an unshared preceding page. */
+    void *allocation = malloc(size_bytes + 4095u + sizeof(wm_gfx_block_t));
+    if (!allocation)
         return 0;
-    fresh->size = size_bytes;
-    fresh->next = 0;
-    return (uint32_t *)(fresh + 1);
+    uintptr_t pixels = ((uintptr_t)allocation + sizeof(wm_gfx_block_t) + 4095u) & ~(uintptr_t)4095u;
+    wm_gfx_block_t *header = (wm_gfx_block_t *)pixels - 1;
+    header->size = size_bytes;
+    header->next = 0;
+    memset((void *)pixels, 0, size_bytes);
+    return (uint32_t *)pixels;
 }
 static void wm_gfx_free(uint32_t *ptr) {
     if (!ptr)
         return;
+    /* Old aliases remain usable until the client's successful remap or exit.
+       Retired blocks stay quarantined in this list until the kernel reports no aliases. */
+    qk_retire_shared_buffer((uint32_t)(uintptr_t)ptr);
     wm_gfx_block_t *hdr = ((wm_gfx_block_t *)ptr) - 1;
     hdr->next = wm_gfx_free_list;
     wm_gfx_free_list = hdr;
@@ -91,6 +98,8 @@ Window *window_create(int owner_pid, int x, int y, int w, int h, const char *tit
         Window *win = &windows[i];
         win->id = i + 1;
         win->owner_pid = owner_pid;
+        win->gfx_map_requested = false;
+        win->gfx_map_pending = false;
         win->x = x;
         win->y = y;
         win->w = w;
@@ -195,6 +204,23 @@ static void window_ensure_in_bounds(Window *win) {
     if (win->y < 0)
         win->y = 0;
 }
+void window_retry_buffer_maps(uint32_t now) {
+    for (int i = 0; i < window_count; i++) {
+        Window *win = window_stack[i];
+        if (!win->gfx_map_pending)
+            continue;
+        if (qk_shared_buffer_installed(win->owner_pid, (uint32_t)win->id,
+                                      (uint32_t)(uintptr_t)win->gfx_buffer) == 1) {
+            win->gfx_map_pending = false;
+        } else if ((int32_t)(now - win->gfx_map_retry_at) >= 0) {
+            message_t note = {.type = MSG_WIN_RESIZED, .data1 = (uint32_t)win->w,
+                              .data2 = (uint32_t)(win->h - TITLE_BAR_HEIGHT)};
+            qk_sys_ipc_send(win->owner_pid, &note);
+            win->gfx_map_retry_at = now + 100;
+        }
+    }
+}
+
 static int window_resize_to(Window *win, int new_w, int new_h) {
     if (!win)
         return 0;
@@ -227,6 +253,8 @@ static int window_resize_to(Window *win, int new_w, int new_h) {
     win->w = new_w;
     win->h = new_h;
     if (win->owner_pid > 0) {
+        win->gfx_map_pending = win->gfx_map_requested;
+        win->gfx_map_retry_at = qk_get_uptime() + 100;
         message_t note;
         memset(&note, 0, sizeof(note));
         note.type = MSG_WIN_RESIZED;

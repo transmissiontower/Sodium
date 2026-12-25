@@ -673,12 +673,15 @@ static void process_message(message_t *msg) {
         message_t reply;
         memset(&reply, 0, sizeof(reply));
         if (win && win->gfx_buffer) {
+            win->gfx_map_requested = true;
+            win->gfx_map_pending = true;
+            win->gfx_map_retry_at = qk_get_uptime() + 100;
             int content_h = win->h - TITLE_BAR_HEIGHT;
             if (content_h < 1)
                 content_h = 1;
             uint32_t buf_size = (uint32_t)win->w * (uint32_t)content_h * 4;
             uint32_t buf_virt = (uint32_t)(uintptr_t)win->gfx_buffer;
-            if (qk_grant_foreign_map(msg->sender_pid, buf_virt, buf_size) == 0) {
+            if (qk_grant_shared_buffer(msg->sender_pid, (uint32_t)win->id, buf_virt, buf_size) == 0) {
                 reply.type = MSG_WIN_BUFFER_INFO;
                 reply.data1 = buf_size;
                 reply.data2 = (uint32_t)win->w;
@@ -719,7 +722,7 @@ static void process_message(message_t *msg) {
             g_drag.data_len = msg->data2 < 4096 ? msg->data2 : 4096;
             memcpy(g_drag.data, msg->payload, g_drag.data_len);
         }
-    } else if (msg->type == MSG_PROCESS_TERMINATED) {
+    } else if (msg->type == MSG_PROCESS_TERMINATED && msg->sender_pid == 0) {
         int target_pid = msg->data1;
         for (int i = 0; i < window_count; i++) {
             if (window_stack[i]->owner_pid == target_pid) {
@@ -850,6 +853,7 @@ int main() {
             process_message(&msg);
 
         uint32_t now = qk_get_uptime();
+        window_retry_buffer_maps(now);
         current_time_ms = now;
         if (now - last_fps_update >= 1000) {
             current_fps = fps_counter;

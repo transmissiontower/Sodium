@@ -7,6 +7,7 @@
 #include "kernel/core/process.h"
 #include "stdlib.h"
 #include "kernel/mm/memory.h"
+#include "kernel/mm/shared_buffer.h"
 #include "kernel/lib/util.h"
 #include "arch/aarch64/platform.h"
 extern uint32_t total_alloc;
@@ -19,14 +20,6 @@ static int compositor_server_pid = -1;
 static int input_server_pid = -1;
 static int ttysh_server_pid = -1;
 static uint32_t kphys_list[4096];
-typedef struct {
-    int dest_pid;
-    uint32_t src_virt;
-    uint32_t size;
-    int valid;
-} foreign_map_grant_t;
-static foreign_map_grant_t foreign_map_grants[64];
-
 static int user_input_ok(const void *ptr, uint32_t size) {
     uintptr_t addr = (uintptr_t)ptr;
     if (addr < 0x1000)
@@ -120,6 +113,7 @@ static int sys_set_server_pid_user(int type, int pid) {
     return 0;
 }
 void k_notify_server_proc_exit(int pid) {
+    k_shared_buffer_process_exit(pid);
     process_t *dead = k_proc_find_by_id(pid);
     if (dead && dead->parent_pid >= 0 && dead->parent_pid != compositor_server_pid) {
         process_t *parent = k_proc_find_by_id(dead->parent_pid);
@@ -541,7 +535,7 @@ int sys_get_stats(uint32_t *used, uint32_t *total, uint32_t *cpu) {
 }
 
 int sys_virt_to_phys_list(uint32_t virt, uint32_t size, uint32_t *out) {
-    if (size == 0 || !out)
+    if (current_process->pid != storage_server_pid || size == 0 || !out)
         return -1;
     if ((uint64_t)virt + size > KERNEL_START)
         return -1;
@@ -589,76 +583,21 @@ uint32_t sys_map_phys_list(uint32_t *phys_pages, uint32_t count) {
     current_process->shared_virt_bump += count * 4096;
     return virt_start;
 }
-static uint32_t sys_map_foreign(int src_pid, uint32_t src_virt, uint32_t size) {
-    if (size == 0 || size > 16 * 1024 * 1024)
+static uint32_t sys_map_shared_buffer(int src_pid, uint32_t src_virt, uint32_t size) {
+    if (src_pid != compositor_server_pid)
         return 0;
-    if (src_pid == current_process->pid)
-        return 0;
-    process_t *src = k_proc_find_by_id(src_pid);
-    if (!src)
-        return 0;
-    int grant_idx = -1;
-    if (!caller_is_system()) {
-        if (src_pid != compositor_server_pid)
-            return 0;
-        for (int i = 0; i < 64; i++) {
-            if (foreign_map_grants[i].valid &&
-                foreign_map_grants[i].dest_pid == current_process->pid &&
-                foreign_map_grants[i].src_virt == src_virt &&
-                foreign_map_grants[i].size == size) {
-                grant_idx = i;
-                foreign_map_grants[i].valid = 0;
-                break;
-            }
-        }
-        if (grant_idx < 0)
-            return 0;
-    }
-    if ((uint64_t)src_virt + size > KERNEL_START)
-        return 0;
-    uint32_t offset = src_virt & 0xFFFU;
-    uint32_t page_base = src_virt & ~0xFFFU;
-    uint32_t page_count = (offset + size + 4095) / 4096;
-    if (page_count > 4096)
-        return 0;
-    uint32_t virt_start = current_process->shared_virt_bump;
-    if ((uint64_t)virt_start + (uint64_t)page_count * 4096 > USER_SHARED_LIMIT)
-        return 0;
-    for (uint32_t i = 0; i < page_count; i++) {
-        uint32_t phys = mm_user_virt_to_phys_in((uint32_t)src->root_phys, page_base + i * 4096);
-        if (!phys)
-            return 0;
-        kphys_list[i] = phys & 0xFFFFF000U;
-    }
-    for (uint32_t i = 0; i < page_count; i++) {
-        mm_vmm_map_page(virt_start + i * 4096, kphys_list[i],
-                        PAGE_FLAG_WRITE | PAGE_FLAG_USER | PAGE_FLAG_SHARED);
-    }
-    current_process->shared_virt_bump += page_count * 4096;
-    return virt_start + offset;
+    return k_shared_buffer_map(current_process, k_proc_find_by_id(src_pid), src_virt, size);
 }
-static int sys_grant_foreign_map(int dest_pid, uint32_t src_virt, uint32_t size) {
-    if (current_process->pid != compositor_server_pid || size == 0 ||
-        size > 16 * 1024 * 1024 || (uint64_t)src_virt + size > KERNEL_START ||
-        !mm_user_range_ok(src_virt, size) || !k_proc_find_by_id(dest_pid))
+static int sys_grant_shared_buffer(int dest_pid, uint32_t src_virt, uint32_t size,
+                                 uint32_t buffer_id) {
+    if (current_process->pid != compositor_server_pid)
         return -1;
-    int slot = -1;
-    for (int i = 0; i < 64; i++) {
-        if (foreign_map_grants[i].valid && foreign_map_grants[i].dest_pid == dest_pid &&
-            foreign_map_grants[i].src_virt == src_virt && foreign_map_grants[i].size == size) {
-            slot = i;
-            break;
-        }
-        if (!foreign_map_grants[i].valid && slot < 0)
-            slot = i;
-    }
-    if (slot < 0)
+    return k_shared_buffer_grant(current_process, dest_pid, buffer_id, src_virt, size);
+}
+static int sys_retire_shared_buffer(uint32_t src_virt) {
+    if (current_process->pid != compositor_server_pid)
         return -1;
-    foreign_map_grants[slot].dest_pid = dest_pid;
-    foreign_map_grants[slot].src_virt = src_virt;
-    foreign_map_grants[slot].size = size;
-    foreign_map_grants[slot].valid = 1;
-    return 0;
+    return k_shared_buffer_retire(current_process, src_virt);
 }
 int sys_trigger_panic(const char *msg) {
     if (current_process->pid != 0)
@@ -1121,11 +1060,29 @@ long k_syscall_dispatch_aarch64(unsigned long number, uintptr_t arg0, uintptr_t 
     case 58:
         if (arg1 > UINT32_MAX || arg2 > UINT32_MAX)
             return 0;
-        return sys_map_foreign((int)arg0, (uint32_t)arg1, (uint32_t)arg2);
+        return sys_map_shared_buffer((int)arg0, (uint32_t)arg1, (uint32_t)arg2);
     case 59:
         if (arg1 > UINT32_MAX || arg2 > UINT32_MAX)
             return -1;
-        return sys_grant_foreign_map((int)arg0, (uint32_t)arg1, (uint32_t)arg2);
+        /* Legacy grants use the source address as their identity. */
+        return sys_grant_shared_buffer((int)arg0, (uint32_t)arg1, (uint32_t)arg2, (uint32_t)arg1);
+    case 92: {
+        const window_buffer_grant_t *request = (const window_buffer_grant_t *)arg0;
+        if (!user_input_ok(request, sizeof(*request)))
+            return -1;
+        window_buffer_grant_t grant;
+        memcpy(&grant, request, sizeof(grant));
+        return sys_grant_shared_buffer(grant.dest_pid, grant.src_virt, grant.size, grant.buffer_id);
+    }
+    case 93:
+        if (arg0 > UINT32_MAX)
+            return -1;
+        return sys_retire_shared_buffer((uint32_t)arg0);
+    case 94:
+        if (current_process->pid != compositor_server_pid || arg1 > UINT32_MAX ||
+            arg2 > UINT32_MAX)
+            return -1;
+        return k_shared_buffer_installed(current_process, (int)arg0, (uint32_t)arg1, (uint32_t)arg2);
     case 64:
         return sys_waitpid((int)arg0);
     case 65:

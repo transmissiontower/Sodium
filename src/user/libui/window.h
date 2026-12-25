@@ -36,6 +36,9 @@ typedef struct Window {
     int max_scroll_y;
     bool user_scrolled;
     uint32_t *gfx_buffer;
+    bool gfx_map_requested;
+    bool gfx_map_pending;
+    uint32_t gfx_map_retry_at;
     bool is_dragging;
     int drag_offset_x;
     int drag_offset_y;
@@ -57,6 +60,7 @@ extern int window_count;
 extern Window *dragging_window;
 void window_manager_init(void);
 void window_manager_set_screen_size(int width, int height);
+void window_retry_buffer_maps(uint32_t now);
 Window *window_at_point(int x, int y);
 void drag_start(uint32_t data_type, const void *data, uint32_t len);
 Window *window_create(int owner_pid, int x, int y, int w, int h, const char *title);

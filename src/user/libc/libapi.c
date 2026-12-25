@@ -103,12 +103,19 @@ int qk_virt_to_phys_list(uint32_t virt, uint32_t size, uint32_t *out) {
 uint32_t qk_map_phys_list(uint32_t *phys_pages, uint32_t count) {
     return (uint32_t)syscall(57, (long)phys_pages, (long)count, 0);
 }
-void *qk_map_foreign_mem(int src_pid, uint32_t src_virt, uint32_t size) {
+void *qk_map_shared_buffer(int src_pid, uint32_t src_virt, uint32_t size) {
     uint32_t mapped = (uint32_t)syscall(58, src_pid, (long)src_virt, (long)size);
     return mapped ? (void *)(uintptr_t)mapped : 0;
 }
-int qk_grant_foreign_map(int dest_pid, uint32_t src_virt, uint32_t size) {
-    return (int)syscall(59, dest_pid, (long)src_virt, (long)size);
+int qk_grant_shared_buffer(int dest_pid, uint32_t buffer_id, uint32_t src_virt, uint32_t size) {
+    window_buffer_grant_t grant = {dest_pid, buffer_id, src_virt, size};
+    return (int)syscall(92, (long)&grant, 0, 0);
+}
+int qk_retire_shared_buffer(uint32_t src_virt) {
+    return (int)syscall(93, src_virt, 0, 0);
+}
+int qk_shared_buffer_installed(int dest_pid, uint32_t buffer_id, uint32_t src_virt) {
+    return (int)syscall(94, dest_pid, buffer_id, src_virt);
 }
 void *qk_win_map_buffer(int comp_pid, int win_id, int *w_out, int *h_out) {
     message_t msg, reply;
@@ -119,15 +126,15 @@ void *qk_win_map_buffer(int comp_pid, int win_id, int *w_out, int *h_out) {
         return 0;
     if (reply.type != MSG_WIN_BUFFER_INFO || reply.data1 == 0)
         return 0;
-    if (w_out)
-        *w_out = (long)reply.data2;
-    if (h_out)
-        *h_out = (long)reply.data3;
     uint32_t src_virt = ((uint32_t *)reply.payload)[0];
     uint32_t size = reply.data1;
     uint32_t mapped = (uint32_t)syscall(58, comp_pid, (long)src_virt, (long)size);
     if (!mapped)
         return 0;
+    if (w_out)
+        *w_out = (long)reply.data2;
+    if (h_out)
+        *h_out = (long)reply.data3;
     return (void *)(uintptr_t)mapped;
 }
 void qk_win_dirty(int comp_pid) {
