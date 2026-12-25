@@ -12,14 +12,11 @@ void command_main(const char *args) {
             int p = 0;
             line[p++] = ' ';
             line[p++] = ' ';
-            line[p++] = 'C' + (char)i;
-            line[p++] = ':';
+            line[p++] = 's';
+            line[p++] = 'd';
+            line[p++] = '0' + (char)i;
             line[p++] = ' ';
-            const char *ts = info.type == 1   ? "HDD"
-                             : info.type == 2 ? "CD-ROM"
-                             : info.type == 3 ? "Floppy"
-                             : info.type == 4 ? "USB"
-                                              : "Disk";
+            const char *ts = info.read_only ? "Read-only" : "Disk";
             for (int j = 0; ts[j] && p < 60; j++)
                 line[p++] = ts[j];
             line[p++] = ' ';

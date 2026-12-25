@@ -172,9 +172,7 @@ $(BOOT_SCRIPT): boot/uboot/boot.cmd
 
 disk: $(KERNEL_BIN) $(BOOT_SCRIPT) user_bin
 	mkdir -p build
-	dd if=/dev/zero of=$(DISK) bs=1M count=64
-	python3 tools/mbr_partition.py $(DISK) $(DISK_FAT_OFFSET_SECTORS)
-	$(MKFS_FAT) -F 32 --offset=$(DISK_FAT_OFFSET_SECTORS) $(DISK)
+	python3 tools/format_disk.py "$(MKFS_FAT)" "$(DISK)" 32 64 --partition-start $(DISK_FAT_OFFSET_SECTORS)
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(KERNEL_BIN) ::SODIUM.BIN
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(BOOT_SCRIPT) ::BOOT.SCR
 	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::PRG
@@ -230,13 +228,15 @@ run-gui: $(UBOOT) disk
 		-display cocoa \
 		-accel tcg,thread=multi
 
-data-disks:
-	dd if=/dev/zero of=floppy.img bs=512 count=2880 2>/dev/null
-	dd if=/dev/zero of=cdrom.img bs=1M count=50 2>/dev/null
-	dd if=/dev/zero of=usb.img bs=1M count=8 2>/dev/null
-	$(MKFS_FAT) -F 12 floppy.img >/dev/null
-	$(MKFS_FAT) -F 16 cdrom.img >/dev/null
-	$(MKFS_FAT) -F 12 usb.img >/dev/null
+DATA_DISKS = build/data-small.img build/data-readonly.img build/data-large.img
+
+build/data-small.img: DATA_SIZE_MIB = 12
+build/data-readonly.img: DATA_SIZE_MIB = 16
+build/data-large.img: DATA_SIZE_MIB = 50
+$(DATA_DISKS): tools/format_disk.py
+	@mkdir -p build
+	python3 tools/format_disk.py "$(MKFS_FAT)" "$@.tmp" 16 $(DATA_SIZE_MIB)
+	mv "$@.tmp" "$@"
 
 # QEMU 11.1's HVF backend asserts on a data abort during the U-Boot path.
 # Boot the ELF directly for HVF runs; the kernel embeds its user modules.
@@ -256,7 +256,7 @@ run-hvf: disk
 		-serial stdio \
 		-display cocoa,zoom-to-fit=on
 
-run-hvf-multi: disk data-disks
+run-hvf-multi: disk $(DATA_DISKS)
 	qemu-system-aarch64 \
 		-M virt,gic-version=3 \
 		-cpu host \
@@ -266,11 +266,11 @@ run-hvf-multi: disk data-disks
 		-kernel $(KERNEL) \
 		-drive if=none,file=$(DISK),format=raw,id=vd0 \
 		-device virtio-blk-device,drive=vd0 \
-		-drive if=none,file=floppy.img,format=raw,id=vd1 \
+		-drive if=none,file=build/data-small.img,format=raw,id=vd1 \
 		-device virtio-blk-device,drive=vd1 \
-		-drive if=none,file=cdrom.img,format=raw,readonly=on,id=vd2 \
+		-drive if=none,file=build/data-readonly.img,format=raw,readonly=on,id=vd2 \
 		-device virtio-blk-device,drive=vd2 \
-		-drive if=none,file=usb.img,format=raw,id=vd3 \
+		-drive if=none,file=build/data-large.img,format=raw,id=vd3 \
 		-device virtio-blk-device,drive=vd3 \
 		-device virtio-gpu-device \
 		-device virtio-keyboard-device \
@@ -299,8 +299,8 @@ clean:
 	find src -name "*.o" -delete
 	rm -f $(KERNEL) $(DISK)
 	rm -f boot.log empty.tmp
-	rm -f floppy.img cdrom.img usb.img
+	rm -f $(DATA_DISKS)
 	rm -rf build_aarch64_user
 	rm -f build/*.bin build/*.elf build/logo.bmp
 
-.PHONY: all clean image disk run run-gui run-hvf run-hvf-multi run-tcg user_bin data-disks
+.PHONY: all clean image disk run run-gui run-hvf run-hvf-multi run-tcg user_bin

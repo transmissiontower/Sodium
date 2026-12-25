@@ -2,7 +2,6 @@
 *.o
 *.d
 *.elf
-*.iso
 *.tmp
 
 sodium.*
@@ -11,11 +10,6 @@ boot/uboot/u-boot.bin
 build/
 build_aarch64_user/
 
-# Disk images
-sodium.img
-floppy.img
-cdrom.img
-usb.img
 
 # Generated files
 boot.log
