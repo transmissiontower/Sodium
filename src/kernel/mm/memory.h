@@ -11,6 +11,7 @@ void memory_init(uint32_t phys_alloc_start);
 uint32_t mm_pmm_alloc_frame();
 void mm_pmm_free_frame(uint32_t phys);
 void mm_vmm_destroy_address_space(uint32_t root_phys);
+int mm_vmm_try_map_page(uint32_t virtualAddr, uint32_t physAddr, uint32_t flags);
 void mm_vmm_map_page(uint32_t virtualAddr, uint32_t physAddr, uint32_t flags);
 void kernel_panic(const char *msg);
 uint32_t mm_virt_to_phys(uint32_t virt);
@@ -29,4 +30,5 @@ int mm_page_ref_dec(uint32_t phys);
 uint8_t mm_page_ref_get(uint32_t phys);
 
 void mm_vmm_unmap_page(uint32_t virt);
+void mm_vmm_unmap_page_in(uint32_t root_phys, uint32_t virt);
 #endif

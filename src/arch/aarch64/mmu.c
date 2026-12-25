@@ -345,7 +345,7 @@ void mm_pmm_free_frame(uint32_t phys) {
         total_alloc--;
 }
 
-void mm_vmm_map_page(uint32_t virt, uint32_t phys, uint32_t flags) {
+int mm_vmm_try_map_page(uint32_t virt, uint32_t phys, uint32_t flags) {
     uint32_t l1_idx = (virt >> 30) & 0x1FF;
     uint32_t l2_idx = (virt >> 21) & 0x1FF;
     uint32_t l3_idx = (virt >> 12) & 0x1FF;
@@ -362,8 +362,7 @@ void mm_vmm_map_page(uint32_t virt, uint32_t phys, uint32_t flags) {
         uint32_t l2_phys = mm_pmm_alloc_frame();
         if (!l2_phys) {
             KLOG_VMM(LOG_ERROR, "OOM allocating L2 for virt=%x", virt);
-            kernel_panic("OOM: L2 alloc");
-            return;
+            return 0;
         }
         uint64_t *l2 = (uint64_t *)arm_ram_virt(l2_phys);
         memset(l2, 0, 4096);
@@ -394,8 +393,7 @@ void mm_vmm_map_page(uint32_t virt, uint32_t phys, uint32_t flags) {
         uint32_t l3_phys_split = mm_pmm_alloc_frame();
         if (!l3_phys_split) {
             KLOG_VMM(LOG_ERROR, "OOM splitting L2 block for virt=%x", virt);
-            kernel_panic("OOM: L3 alloc for block split");
-            return;
+            return 0;
         }
         uint64_t *l3 = (uint64_t *)arm_ram_virt(l3_phys_split);
 
@@ -426,8 +424,7 @@ void mm_vmm_map_page(uint32_t virt, uint32_t phys, uint32_t flags) {
         uint32_t l3_phys_new = mm_pmm_alloc_frame();
         if (!l3_phys_new) {
             KLOG_VMM(LOG_ERROR, "OOM allocating L3 for virt=%x", virt);
-            kernel_panic("OOM: L3 alloc");
-            return;
+            return 0;
         }
         uint64_t *l3 = (uint64_t *)arm_ram_virt(l3_phys_new);
         memset(l3, 0, 4096);
@@ -486,21 +483,18 @@ void mm_vmm_map_page(uint32_t virt, uint32_t phys, uint32_t flags) {
         hvf_sync_pagetables();
         arm_tlb_flush_single(virt);
     }
+    return 1;
 }
 
-void mm_vmm_unmap_page(uint32_t virt) {
+void mm_vmm_map_page(uint32_t virt, uint32_t phys, uint32_t flags) {
+    if (!mm_vmm_try_map_page(virt, phys, flags))
+        kernel_panic("OOM mapping page");
+}
+
+static void unmap_page(uint64_t *l1, uint32_t virt) {
     uint32_t l1_idx = (virt >> 30) & 0x1FF;
     uint32_t l2_idx = (virt >> 21) & 0x1FF;
     uint32_t l3_idx = (virt >> 12) & 0x1FF;
-
-    uint64_t *l1;
-    if (override_l1)
-        l1 = override_l1;
-    else {
-        uint32_t ttbr0 = arm_get_ttbr0();
-        l1 = (uint64_t *)arm_ram_virt(ttbr0);
-    }
-
     if ((l1[l1_idx] & 0x3) != DESC_TABLE)
         return;
 
@@ -520,6 +514,15 @@ void mm_vmm_unmap_page(uint32_t virt) {
     arm_tlb_flush_single(virt);
     if (mem_num_vpages > 0)
         mem_num_vpages--;
+}
+
+void mm_vmm_unmap_page(uint32_t virt) {
+    uint64_t *l1 = override_l1 ? override_l1 : (uint64_t *)arm_ram_virt(arm_get_ttbr0());
+    unmap_page(l1, virt);
+}
+
+void mm_vmm_unmap_page_in(uint32_t root_phys, uint32_t virt) {
+    unmap_page((uint64_t *)arm_ram_virt(root_phys), virt);
 }
 
 static void cleanup_l1(uint64_t *l1) {
