@@ -51,14 +51,8 @@ static void wm_gfx_free(uint32_t *ptr) {
     hdr->next = wm_gfx_free_list;
     wm_gfx_free_list = hdr;
 }
-static Texture *tex_close;
-static Texture *tex_max;
-static Texture *tex_min;
 void window_manager_init(void) {
     corner_mask = corner_mask_texture(WIN_RADIUS);
-    tex_close = rhombus_rounded(13, 13, 4, COLOR_WHITE);
-    tex_max = rhombus_rounded(13, 13, 4, COLOR_WHITE);
-    tex_min = rhombus_rounded(13, 13, 4, COLOR_WHITE);
     window_count = 0;
     dragging_window = 0;
     resizing_window = 0;

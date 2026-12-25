@@ -1,3 +1,4 @@
+#include "drivers/video/bitmaps.h"
 #include "output.h"
 #include "string.h"
 

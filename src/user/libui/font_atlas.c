@@ -35,7 +35,6 @@ static int g_ttf_ready = 0;
 static float g_scale = 0.0f;
 static int g_ascent_px = 0;
 static int g_line_h = 0;
-static uint8_t *g_ttf_data = 0;
 static stbtt_fontinfo g_icon_ttf;
 static int g_icon_ttf_ready = 0;
 static AtlasFont g_icon_marker;
@@ -77,7 +76,6 @@ static CGlyph *glyph_get(uint32_t cp, int size) {
 static void ttf_init(uint8_t *data) {
     if (!stbtt_InitFont(&g_ttf, data, 0))
         return;
-    g_ttf_data = data;
     g_ttf_ready = 1;
     g_scale = stbtt_ScaleForPixelHeight(&g_ttf, (float)DEFAULT_SIZE);
     int asc, desc, lg;
@@ -214,17 +212,6 @@ int icon_font_load_from_disk(const char *path) {
     return 0;
 }
 
-void font_atlas_init_for_ptr(AtlasFont *atlas, uint8_t *raw_data) {
-    if (!raw_data || !atlas || *(uint32_t *)raw_data != FONT_MAGIC_ATLAS)
-        return;
-    atlas->tex_width = *(uint32_t *)(raw_data + 4);
-    atlas->tex_height = *(uint32_t *)(raw_data + 8);
-    atlas->line_height = *(uint32_t *)(raw_data + 12);
-    atlas->ascent = *(uint32_t *)(raw_data + 16);
-    atlas->count = *(uint32_t *)(raw_data + 20);
-    atlas->glyphs = (GlyphInfo *)(raw_data + 24);
-    atlas->bitmap = (uint32_t *)(raw_data + 24 + atlas->count * sizeof(GlyphInfo));
-}
 
 int utf8_decode(const uint8_t *s, uint32_t *cp) {
     uint8_t b = s[0];
@@ -373,103 +360,12 @@ void draw_string_vector(gfx_context_t *ctx, int x, int y, const char *str, uint3
     }
 }
 
-int draw_codepoint_ex(gfx_context_t *ctx, int x, int y, uint32_t cp, uint32_t color, int size,
-                      int flags) {
-    (void)flags;
-    if (!g_ttf_ready)
-        return draw_codepoint_vector(ctx, x, y, cp, color);
-    y -= TEXT_Y_OFFSET;
-    float sc = stbtt_ScaleForPixelHeight(&g_ttf, (float)size);
-    int asc, desc, lg;
-    stbtt_GetFontVMetrics(&g_ttf, &asc, &desc, &lg);
-    int asc_px = (int)(asc * sc + 0.5f);
-    int w, h, xoff, yoff;
-    uint8_t *bm = stbtt_GetCodepointBitmap(&g_ttf, 0, sc, (int)cp, &w, &h, &xoff, &yoff);
-    if (!bm)
-        return x;
-    uint8_t r = (color >> 16) & 0xFF, g2 = (color >> 8) & 0xFF, b = color & 0xFF;
-    for (int iy = 0; iy < h; iy++)
-        for (int ix = 0; ix < w; ix++) {
-            uint8_t a = bm[iy * w + ix];
-            if (a > 0) {
-                uint32_t c2 = ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g2 << 8) | b;
-                gfx_put_pixel_aa(ctx, x + xoff + ix, y + asc_px + yoff + iy, c2, a);
-            }
-        }
-    free(bm);
-    int adv, lsb;
-    stbtt_GetCodepointHMetrics(&g_ttf, (int)cp, &adv, &lsb);
-    return x + (int)(adv * sc + 0.5f);
-}
 
-int draw_char_ex(gfx_context_t *ctx, int x, int y, char c, uint32_t color, int size, int flags) {
-    return draw_codepoint_ex(ctx, x, y, (uint32_t)(uint8_t)c, color, size, flags);
-}
 
-void draw_string_ex(gfx_context_t *ctx, int x, int y, const char *str, uint32_t color, int size,
-                    int flags) {
-    if (!str)
-        return;
-    float sc = g_ttf_ready ? stbtt_ScaleForPixelHeight(&g_ttf, (float)size) : 0;
-    int lh = size + 2;
-    if (g_ttf_ready) {
-        int asc, desc, lg;
-        stbtt_GetFontVMetrics(&g_ttf, &asc, &desc, &lg);
-        lh = (int)((asc - desc + lg) * sc + 0.5f);
-    }
-    int start_x = x;
-    const uint8_t *p = (const uint8_t *)str;
-    while (*p) {
-        if (*p == '\n') {
-            y += lh;
-            x = start_x;
-            p++;
-            continue;
-        }
-        uint32_t cp;
-        int n = utf8_decode(p, &cp);
-        x = draw_codepoint_ex(ctx, x, y, cp, color, size, flags);
-        p += n;
-    }
-}
 
-int measure_codepoint_ex(uint32_t cp, int size, int flags) {
-    (void)flags;
-    if (!g_ttf_ready)
-        return get_codepoint_width(cp);
-    float sc = stbtt_ScaleForPixelHeight(&g_ttf, (float)size);
-    int adv, lsb;
-    stbtt_GetCodepointHMetrics(&g_ttf, (int)cp, &adv, &lsb);
-    return (int)(adv * sc + 0.5f);
-}
 
-int measure_string_ex(const char *str, int size, int flags) {
-    if (!str)
-        return 0;
-    int w = 0;
-    const uint8_t *p = (const uint8_t *)str;
-    while (*p) {
-        uint32_t cp;
-        int n = utf8_decode(p, &cp);
-        w += measure_codepoint_ex(cp, size, flags);
-        p += n;
-    }
-    return w;
-}
 
-int get_line_height_ex(int size) {
-    if (!g_ttf_ready)
-        return size + 2;
-    float sc = stbtt_ScaleForPixelHeight(&g_ttf, (float)size);
-    int asc, desc, lg;
-    stbtt_GetFontVMetrics(&g_ttf, &asc, &desc, &lg);
-    return (int)((asc - desc + lg) * sc + 0.5f);
-}
 
-void draw_icon(gfx_context_t *ctx, AtlasFont *atlas, int x, int y, uint32_t icon_id,
-               uint32_t color) {
-    draw_icon_sized(ctx, atlas, x, y, icon_id, color, 32);
-}
 
 typedef struct {
     uint32_t codepoint;

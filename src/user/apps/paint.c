@@ -289,7 +289,6 @@ int main(void) {
     if (comp_pid < 0)
         return 1;
 
-    void *font_addr = 0;
     font_atlas_load_from_disk("/SYS/DAT/INTER.TTF");
 
     message_t msg;

@@ -67,11 +67,6 @@ void window_print(Window *win, const char *str);
 void window_clear(Window *win);
 void to_front(Window *win);
 void window_set_color(Window *win, uint32_t color);
-Texture *rhombus_rounded(int w, int h, int r, uint32_t color);
 uint8_t *corner_mask_texture(int r);
-void draw_rounded_rect(gfx_context_t *ctx, int x, int y, int w, int h, int r, uint32_t color,
-                       uint8_t *mask);
 int draw_char_vector(gfx_context_t *ctx, int x, int y, char c, uint32_t color);
-void gfx_put_pixel(gfx_context_t *ctx, int x, int y, uint32_t color);
-void draw_texture(gfx_context_t *ctx, Texture *t, int x, int y);
 #endif

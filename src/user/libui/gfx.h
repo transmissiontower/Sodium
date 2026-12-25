@@ -7,10 +7,6 @@ typedef struct {
     uint32_t height;
     uint32_t pitch;
 } gfx_context_t;
-typedef struct {
-    int w, h;
-    uint32_t *data;
-} Texture;
 void gfx_rect_fill(gfx_context_t *ctx, int x, int y, int w, int h, uint32_t color);
 void gfx_rect_rounded_fill(gfx_context_t *ctx, int x, int y, int w, int h, int r, uint32_t color);
 void gfx_draw_shadow(gfx_context_t *ctx, int x, int y, int w, int h, int r, uint8_t opacity);
