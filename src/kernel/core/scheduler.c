@@ -170,6 +170,7 @@ static int load_elf_image(const uint8_t *elf, uint32_t size, uint32_t root_phys,
 }
 void k_scheduler_init() {
     process_t *kernel_proc = (process_t *)mm_heap_alloc(sizeof(process_t));
+    memset(kernel_proc, 0, sizeof(*kernel_proc));
     kernel_proc->pid = 0;
     kernel_proc->parent_pid = -1;
     kernel_proc->root_phys = (uintptr_t)arm_get_ttbr0();
@@ -260,10 +261,70 @@ process_t *k_proc_find_by_id(int pid) {
     return 0;
 }
 void block_current_process(uint32_t ms) {
-    current_process->state = PROCESS_BLOCKED;
-    current_process->wake_up_time = get_uptime_ms() + ms;
-    k_scheduler_yield();
+    uint64_t deadline = get_uptime_ms() + ms;
+    while (get_uptime_ms() < deadline) {
+        current_process->wake_up_time = deadline;
+        current_process->state = PROCESS_BLOCKED;
+        k_scheduler_yield();
+    }
+    current_process->wake_up_time = 0;
 }
+
+int k_proc_waitpid(int pid) {
+    if (pid <= 0 || pid == current_process->pid)
+        return -1;
+    for (;;) {
+        process_exit_t **slot = &current_process->exited_children;
+        while (*slot) {
+            process_exit_t *record = *slot;
+            if (record->pid == pid) {
+                int code = record->code;
+                *slot = record->next;
+                mm_heap_free(record);
+                return code;
+            }
+            slot = &record->next;
+        }
+        process_t *child = k_proc_find_by_id(pid);
+        if (!child || child->parent_pid != current_process->pid)
+            return -1;
+        current_process->waitpid_target = pid;
+        current_process->state = PROCESS_WAIT_PID;
+        k_scheduler_yield();
+    }
+}
+
+static void record_process_exit(process_t *proc) {
+    process_t *parent = k_proc_find_by_id(proc->parent_pid);
+    if (proc->exit_record) {
+        if (parent && parent->pid != 0) {
+            proc->exit_record->pid = proc->pid;
+            proc->exit_record->code = proc->exit_code;
+            proc->exit_record->notified = 0;
+            proc->exit_record->next = parent->exited_children;
+            parent->exited_children = proc->exit_record;
+            if (parent->waitpid_target == proc->pid) {
+                parent->waitpid_target = -1;
+                parent->state = PROCESS_READY;
+            }
+        } else {
+            mm_heap_free(proc->exit_record);
+        }
+        proc->exit_record = 0;
+    }
+    while (proc->exited_children) {
+        process_exit_t *record = proc->exited_children;
+        proc->exited_children = record->next;
+        mm_heap_free(record);
+    }
+    process_t *p = ready_queue;
+    do {
+        if (p->parent_pid == proc->pid)
+            p->parent_pid = 0;
+        p = p->next;
+    } while (p != ready_queue);
+}
+
 process_t *k_proc_spawn(uint8_t *code, uint32_t size) {
     if (!code || size < 4)
         return 0;
@@ -284,6 +345,15 @@ process_t *k_proc_spawn(uint8_t *code, uint32_t size) {
         KLOG_SCHED(LOG_ERROR, "spawn: OOM allocating process_t");
         mm_heap_free(temp_code);
         return 0;
+    }
+    memset(proc, 0, sizeof(*proc));
+    if (current_process && current_process->pid != 0) {
+        proc->exit_record = mm_heap_alloc(sizeof(*proc->exit_record));
+        if (!proc->exit_record) {
+            mm_heap_free(proc);
+            mm_heap_free(temp_code);
+            return 0;
+        }
     }
     proc->pid = next_pid++;
     proc->parent_pid = current_process ? current_process->pid : 0;
@@ -312,6 +382,7 @@ process_t *k_proc_spawn(uint8_t *code, uint32_t size) {
     proc->saved_sp = 0;
     uint32_t new_root_phys = mm_pmm_alloc_frame();
     if (!new_root_phys) {
+        mm_heap_free(proc->exit_record);
         mm_heap_free(proc);
         mm_heap_free(temp_code);
         return 0;
@@ -385,6 +456,8 @@ process_t *k_proc_spawn(uint8_t *code, uint32_t size) {
         sp64[13] = 0;
         proc->saved_sp = (uintptr_t)sp64;
     }
+    void k_pipe_process_inherit(process_t *proc);
+    k_pipe_process_inherit(proc);
     proc->next = ready_queue->next;
     ready_queue->next = proc;
     KLOG_SCHED(LOG_INFO, "spawned pid=%d entry=%x kstack=%x-%x", proc->pid, image_info.entry,
@@ -403,6 +476,7 @@ spawn_fail:
     if (proc->kernel_stack) {
         mm_heap_free((void *)(uintptr_t)proc->kstack_alloc);
     }
+    mm_heap_free(proc->exit_record);
     mm_heap_free(proc);
     return 0;
 }
@@ -416,6 +490,7 @@ void k_proc_terminate(int pid) {
         if (curr->pid == pid) {
             KLOG_PROC(LOG_WARN, "TERMINATE pid=%d name='%s' state=%d by=%d", pid, curr->name,
                       (int)curr->state, current_process ? current_process->pid : -1);
+            record_process_exit(curr);
             void k_pipe_process_exit(process_t *proc);
             k_pipe_process_exit(curr);
             void k_notify_server_proc_exit(int pid);
@@ -427,11 +502,6 @@ void k_proc_terminate(int pid) {
                         scanner->ipc_reply_ready = 2;
                         if (scanner->state == PROCESS_IPC_WAIT)
                             scanner->state = PROCESS_READY;
-                    }
-                    if (scanner->waitpid_target == pid) {
-                        scanner->ipc_reply_slot.data1 = (uint32_t)curr->exit_code;
-                        scanner->waitpid_target = -1;
-                        scanner->state = PROCESS_READY;
                     }
                     scanner = scanner->next;
                 } while (scanner && scanner != ready_queue);

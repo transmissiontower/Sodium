@@ -17,7 +17,6 @@ extern uint32_t stack_top;
 extern process_t *ready_queue;
 extern int sys_set_server_pid(int type, int pid);
 extern void k_scheduler_update_sleeps();
-volatile Time sys_time;
 static volatile int ticks_counter = 0;
 uint32_t cpu_usage_pct = 0;
 static volatile uint32_t busy_ticks = 0;
@@ -42,17 +41,6 @@ void k_tick_handler() {
         busy_ticks = 0;
         total_ticks_count = 0;
         ticks_counter = 0;
-        sys_time.second++;
-        if (sys_time.second >= 60) {
-            sys_time.second = 0;
-            sys_time.minute++;
-            if (sys_time.minute >= 60) {
-                sys_time.minute = 0;
-                sys_time.hour++;
-                if (sys_time.hour >= 24)
-                    sys_time.hour = 0;
-            }
-        }
     }
     if (trace_first_tick)
         arm_uart_puts("HVF trace: scheduler yield\n");
@@ -96,7 +84,6 @@ void kmain(boot_info_t *boot_info) {
     ready_queue->kernel_stack = (uintptr_t)&stack_top;
     int launched = kernel_exec_internal(boot_info);
     KLOG_BOOT(LOG_INFO, "Started %d embedded processes", launched);
-    drv_rtc_read_datetime((Time *)&sys_time);
     draw_boot_splash();
     extern void arm_timer_init(void);
     arm_timer_init();

@@ -11,111 +11,97 @@ static inline long syscall(long number, long arg0, long arg1, long arg2) {
 }
 
 void qk_sys_exit(int code) {
-    syscall(0, code, 0, 0);
+    syscall(QK_SYS_EXIT, code, 0, 0);
     while (1)
         ;
 }
 uint32_t qk_get_uptime() {
-    return (uint32_t)syscall(6, 0, 0, 0);
+    return (uint32_t)syscall(QK_SYS_UPTIME, 0, 0, 0);
 }
 void qk_sleep(uint32_t ms) {
-    syscall(7, ms, 0, 0);
+    syscall(QK_SYS_SLEEP, ms, 0, 0);
 }
 void qk_yield(void) {
-    syscall(48, 0, 0, 0);
+    syscall(QK_SYS_YIELD, 0, 0, 0);
 }
 int qk_spawn(void *buffer, uint32_t size) {
-    return syscall(9, (long)buffer, (long)size, 0);
+    return syscall(QK_SYS_SPAWN, (long)buffer, (long)size, 0);
 }
 int qk_get_server_pid(qk_server_type_t type) {
-    return syscall(46, (int)type, 0, 0);
-}
-int qk_register_as_server(qk_server_type_t type) {
-    return syscall(19, (int)type, qk_getpid(), 0);
+    return syscall(QK_SYS_GET_SERVER_PID, (int)type, 0, 0);
 }
 int qk_map_framebuffer(fb_info_t *f) {
-    return syscall(11, (long)f, 0, 0);
+    return syscall(QK_SYS_MAP_FRAMEBUFFER, (long)f, 0, 0);
 }
-void qk_gpu_flush(void) {
-    syscall(74, 0, 0, 0);
-}
-void qk_gpu_flush_rect(int x, int y, int w, int h) {
-    uint32_t xy = ((uint32_t)x << 16) | ((uint32_t)y & 0xFFFF);
-    uint32_t wh = ((uint32_t)w << 16) | ((uint32_t)h & 0xFFFF);
-    syscall(74, (long)xy, (long)wh, 0);
+int qk_gpu_flush(void) {
+    return (int)syscall(QK_SYS_GPU_FLUSH, 0, 0, 0);
 }
 int qk_ipc_recv_nb(message_t *m) {
-    return syscall(12, (long)m, 0, 0);
+    return syscall(QK_SYS_IPC_RECV_NB, (long)m, 0, 0);
 }
 int qk_sys_ipc_send(int pid, message_t *m) {
-    return syscall(13, pid, (long)m, 0);
+    return syscall(QK_SYS_IPC_SEND, pid, (long)m, 0);
 }
 int qk_ipc_recv(message_t *m) {
-    return syscall(14, (long)m, 0, 0);
+    return syscall(QK_SYS_IPC_RECV, (long)m, 0, 0);
 }
 int qk_ipc_send_recv(int pid, message_t *msg, message_t *reply) {
-    return syscall(15, pid, (long)msg, (long)reply);
+    return syscall(QK_SYS_IPC_SEND_RECV, pid, (long)msg, (long)reply);
 }
 int qk_sbrk(uint32_t size) {
-    return syscall(26, (long)size, 0, 0);
-}
-int qk_get_vmap(vmap_region_t *out) {
-    return syscall(35, (long)out, 0, 0);
+    return syscall(QK_SYS_SBRK, (long)size, 0, 0);
 }
 int qk_get_time(qk_time_t *t) {
-    return syscall(36, (long)t, 0, 0);
+    return syscall(QK_SYS_GET_TIME, (long)t, 0, 0);
 }
 int qk_get_stats(uint32_t *u, uint32_t *t, uint32_t *cpu) {
-    return syscall(37, (long)u, (long)t, (long)cpu);
+    return syscall(QK_SYS_GET_STATS, (long)u, (long)t, (long)cpu);
 }
 int qk_get_procs(process_info_t *out, int max) {
-    return syscall(40, (long)out, max, 0);
+    return syscall(QK_SYS_GET_PROCS, (long)out, max, 0);
 }
 int qk_set_proc_name(int pid, const char *name) {
-    return syscall(41, pid, (long)name, 0);
+    return syscall(QK_SYS_SET_PROC_NAME, pid, (long)name, 0);
 }
 int qk_sys_kill(int pid) {
-    return syscall(24, pid, 0, 0);
-}
-void sys_window_close(int id) {
-    syscall(24, id, 0, 0);
+    return syscall(QK_SYS_KILL, pid, 0, 0);
 }
 int qk_input_read(input_event_t *events, uint32_t capacity) {
-    return (int)syscall(20, (long)events, capacity, 0);
+    return (int)syscall(QK_SYS_INPUT_READ, (long)events, capacity, 0);
 }
 int qk_disk_count(void) {
-    return (int)syscall(82, 0, 0, 0);
+    return (int)syscall(QK_SYS_DISK_COUNT, 0, 0, 0);
 }
 int qk_disk_info(int disk_idx, disk_info_t *out) {
-    return (int)syscall(83, (long)disk_idx, (long)out, 0);
+    return (int)syscall(QK_SYS_DISK_INFO, (long)disk_idx, (long)out, 0);
 }
 int qk_disk_read(int disk_idx, uint32_t sector, uint32_t count, void *buf) {
     blk_io_req_t req = {.sector = sector, .count = count, .buf = buf};
-    return (int)syscall(84, (long)disk_idx, (long)&req, 0);
+    return (int)syscall(QK_SYS_DISK_READ, (long)disk_idx, (long)&req, 0);
 }
 int qk_disk_write(int disk_idx, uint32_t sector, uint32_t count, const void *buf) {
     blk_io_req_t req = {.sector = sector, .count = count, .buf = (void *)buf};
-    return (int)syscall(85, (long)disk_idx, (long)&req, 0);
+    return (int)syscall(QK_SYS_DISK_WRITE, (long)disk_idx, (long)&req, 0);
 }
 int qk_virt_to_phys_list(uint32_t virt, uint32_t size, uint32_t *out) {
-    return syscall(56, (long)virt, (long)size, (long)out);
+    return syscall(QK_SYS_VIRT_TO_PHYS_LIST, (long)virt, (long)size, (long)out);
 }
 uint32_t qk_map_phys_list(uint32_t *phys_pages, uint32_t count) {
-    return (uint32_t)syscall(57, (long)phys_pages, (long)count, 0);
+    return (uint32_t)syscall(QK_SYS_MAP_PHYS_LIST, (long)phys_pages, (long)count, 0);
 }
 void *qk_map_shared_buffer(int src_pid, uint32_t src_virt, uint32_t size) {
-    uint32_t mapped = (uint32_t)syscall(58, src_pid, (long)src_virt, (long)size);
+    uint32_t mapped = (uint32_t)syscall(QK_SYS_MAP_SHARED_BUFFER, src_pid, (long)src_virt, (long)size);
     return mapped ? (void *)(uintptr_t)mapped : 0;
 }
 int qk_grant_shared_buffer(int dest_pid, uint32_t buffer_id, uint32_t src_virt, uint32_t size) {
-    window_buffer_grant_t grant = {dest_pid, buffer_id, src_virt, size};
-    return (int)syscall(92, (long)&grant, 0, 0);
+    shared_buffer_grant_t grant = {dest_pid, buffer_id, src_virt, size};
+    return (int)syscall(QK_SYS_GRANT_SHARED_BUFFER, (long)&grant, 0, 0);
 }
 int qk_retire_shared_buffer(uint32_t src_virt) {
-    return (int)syscall(93, src_virt, 0, 0);
+    return (int)syscall(QK_SYS_RETIRE_SHARED_BUFFER, src_virt, 0, 0);
 }
 int qk_shared_buffer_installed(int dest_pid, uint32_t buffer_id, uint32_t src_virt) {
-    return (int)syscall(94, dest_pid, buffer_id, src_virt);
+    return (int)syscall(QK_SYS_SHARED_BUFFER_INSTALLED, dest_pid, buffer_id, src_virt);
 }
 void *qk_win_map_buffer(int comp_pid, int win_id, int *w_out, int *h_out) {
     message_t msg, reply;
@@ -128,14 +114,14 @@ void *qk_win_map_buffer(int comp_pid, int win_id, int *w_out, int *h_out) {
         return 0;
     uint32_t src_virt = ((uint32_t *)reply.payload)[0];
     uint32_t size = reply.data1;
-    uint32_t mapped = (uint32_t)syscall(58, comp_pid, (long)src_virt, (long)size);
+    void *mapped = qk_map_shared_buffer(comp_pid, src_virt, size);
     if (!mapped)
         return 0;
     if (w_out)
         *w_out = (long)reply.data2;
     if (h_out)
         *h_out = (long)reply.data3;
-    return (void *)(uintptr_t)mapped;
+    return mapped;
 }
 void qk_win_dirty(int comp_pid) {
     message_t msg;
@@ -185,7 +171,7 @@ void qk_compositor_resume(int comp_pid) {
     qk_sys_ipc_send(comp_pid, &msg);
 }
 int qk_getpid(void) {
-    return syscall(55, 0, 0, 0);
+    return syscall(QK_SYS_GETPID, 0, 0, 0);
 }
 void qk_input_redirect(int target_pid) {
     int input_pid = qk_get_server_pid(QK_SERVER_INPUT);
@@ -271,43 +257,36 @@ int qk_input_inject(const Event *event, uint32_t modifiers) {
     return qk_sys_ipc_send(input_pid, &msg);
 }
 void qk_power_shutdown(void) {
-    syscall(45, 0, 0, 0);
+    syscall(QK_SYS_POWER_ACTION, 0, 0, 0);
 }
 void qk_power_reboot(void) {
-    syscall(45, 1, 0, 0);
-}
-void qk_trigger_panic(const char *msg) {
-    syscall(47, (long)msg, 0, 0);
+    syscall(QK_SYS_POWER_ACTION, 1, 0, 0);
 }
 int qk_waitpid(int pid) {
-    return syscall(64, pid, 0, 0);
+    return syscall(QK_SYS_WAITPID, pid, 0, 0);
+}
+int qk_reap_child_exit(const message_t *msg) {
+    if (msg->sender_pid != 0 || msg->type != MSG_PROCESS_TERMINATED) return 0;
+    qk_waitpid((int)msg->data1);
+    return 1;
 }
 int qk_pipe_create(const char *name) {
-    return syscall(65, (long)name, 0, 0);
-}
-int qk_pipe_open(const char *name) {
-    return syscall(66, (long)name, 0, 0);
-}
-int qk_pipe_write(int pipe_id, const uint8_t *buf, uint32_t len) {
-    return syscall(67, pipe_id, (long)buf, (long)len);
-}
-int qk_pipe_read(int pipe_id, uint8_t *buf, uint32_t len) {
-    return syscall(68, pipe_id, (long)buf, (long)len);
+    return syscall(QK_SYS_PIPE_CREATE, (long)name, 0, 0);
 }
 int qk_pipe_close(int pipe_id) {
-    return syscall(69, pipe_id, 0, 0);
+    return syscall(QK_SYS_PIPE_CLOSE, pipe_id, 0, 0);
 }
 int qk_read(int fd, void *buf, uint32_t count) {
-    return (int)syscall(87, fd, (long)buf, count);
+    return (int)syscall(QK_SYS_READ, fd, (long)buf, count);
 }
 int qk_write(int fd, const void *buf, uint32_t count) {
-    return (int)syscall(88, fd, (long)buf, count);
+    return (int)syscall(QK_SYS_WRITE, fd, (long)buf, count);
 }
 int qk_tty_input(uint8_t ch) {
-    return (int)syscall(89, ch, 0, 0);
+    return (int)syscall(QK_SYS_TTY_INPUT, ch, 0, 0);
 }
 int qk_fd_set(int pid, int fd, int object, int kind) {
-    return (int)syscall(91, pid, (fd & 0xff) | ((kind & 0xff) << 8), object);
+    return (int)syscall(QK_SYS_FD_SET, pid, (fd & 0xff) | ((kind & 0xff) << 8), object);
 }
 int read(int fd, void *buf, unsigned int count) {
     return qk_read(fd, buf, count);
@@ -316,14 +295,14 @@ int write(int fd, const void *buf, unsigned int count) {
     return qk_write(fd, buf, count);
 }
 int qk_set_alarm(uint32_t ms) {
-    return syscall(70, (long)ms, 0, 0);
+    return syscall(QK_SYS_SET_ALARM, (long)ms, 0, 0);
 }
 int qk_setenv(const char *kv) {
-    return syscall(71, (long)kv, 0, 0);
+    return syscall(QK_SYS_SETENV, (long)kv, 0, 0);
 }
 int qk_getenv(const char *key, char *out, uint32_t maxlen) {
-    return syscall(72, (long)key, (long)out, (long)maxlen);
+    return syscall(QK_SYS_GETENV, (long)key, (long)out, (long)maxlen);
 }
 int qk_signal_send(int pid, int signum) {
-    return syscall(73, pid, signum, 0);
+    return syscall(QK_SYS_SIGNAL_SEND, pid, signum, 0);
 }

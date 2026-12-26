@@ -71,6 +71,7 @@ static int clip_get(char *out, int max) {
     qk_sys_ipc_send(comp_pid, &m);
     while (1) {
         qk_ipc_recv(&r);
+        qk_reap_child_exit(&r);
         if (r.type == MSG_CLIP_DATA)
             break;
     }
@@ -436,6 +437,7 @@ static void load_file(const char *path) {
     qk_sys_ipc_send(storage_pid, &req);
     while (1) {
         qk_ipc_recv(&resp);
+        qk_reap_child_exit(&resp);
         if (resp.sender_pid == storage_pid)
             break;
     }
@@ -452,6 +454,7 @@ static void load_file(const char *path) {
             qk_sys_ipc_send(storage_pid, &req);
             while (1) {
                 qk_ipc_recv(&resp);
+                qk_reap_child_exit(&resp);
                 if (resp.sender_pid == storage_pid && resp.type == MSG_FILE_DATA)
                     break;
             }
@@ -549,6 +552,7 @@ int main(void) {
     qk_sys_ipc_send(comp_pid, &msg);
     while (1) {
         qk_ipc_recv(&msg);
+        qk_reap_child_exit(&msg);
         if (msg.type == MSG_WIN_CREATED)
             break;
         if (msg.type == MSG_FILE_OPEN && msg.payload[0] != '\0') {
@@ -561,6 +565,7 @@ int main(void) {
     {
         message_t probe;
         while (qk_ipc_recv_nb(&probe) == 0) {
+            qk_reap_child_exit(&probe);
             if (probe.type == MSG_FILE_OPEN && probe.payload[0] != '\0') {
                 strncpy(tfile, (char *)probe.payload, 63);
                 tfile[63] = 0;
@@ -580,6 +585,7 @@ int main(void) {
         qk_sys_ipc_send(storage_pid, &req);
         while (1) {
             qk_ipc_recv(&resp);
+            qk_reap_child_exit(&resp);
             if (resp.sender_pid == storage_pid)
                 break;
         }
@@ -596,6 +602,7 @@ int main(void) {
                 qk_sys_ipc_send(storage_pid, &req);
                 while (1) {
                     qk_ipc_recv(&resp);
+                    qk_reap_child_exit(&resp);
                     if (resp.sender_pid == storage_pid && resp.type == MSG_FILE_DATA)
                         break;
                 }
@@ -619,6 +626,7 @@ int main(void) {
     render();
     while (1) {
         qk_ipc_recv(&msg);
+        qk_reap_child_exit(&msg);
 
         if (msg.type == MSG_PICKER_RESULT && msg.sender_pid == picker_pid) {
             if (msg.data1 == 1 && msg.payload[0]) {

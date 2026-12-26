@@ -136,7 +136,6 @@ static void process_injected_events(int compositor) {
 }
 
 void main(void) {
-    qk_register_as_server(QK_SERVER_INPUT);
     init_mouse_state();
     for (;;) {
         int compositor = qk_get_server_pid(QK_SERVER_COMPOSITOR);

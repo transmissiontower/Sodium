@@ -122,6 +122,7 @@ static int clip_get_fm(char *out, int max) {
     qk_sys_ipc_send(comp_pid, &m);
     while (1) {
         qk_ipc_recv(&r);
+        qk_reap_child_exit(&r);
         if (r.type == MSG_CLIP_DATA)
             break;
         if (stash_count < STASH_SIZE)
@@ -403,6 +404,7 @@ static void load_dir(void) {
     while (1) {
         message_t resp;
         qk_ipc_recv(&resp);
+        qk_reap_child_exit(&resp);
         if (resp.sender_pid != storage_pid || resp.type != MSG_DIR_REPLY) {
             if (stash_count < STASH_SIZE)
                 stash_buf[stash_count++] = resp;
@@ -468,6 +470,7 @@ static int navigate_to_path(const char *path) {
         while (1) {
             message_t resp;
             qk_ipc_recv(&resp);
+            qk_reap_child_exit(&resp);
             if (resp.sender_pid != storage_pid || resp.type != MSG_DIR_REPLY) {
                 if (stash_count < STASH_SIZE)
                     stash_buf[stash_count++] = resp;
@@ -543,6 +546,7 @@ static void build_search_cache(void) {
         while (1) {
             message_t resp;
             qk_ipc_recv(&resp);
+            qk_reap_child_exit(&resp);
             if (resp.sender_pid != storage_pid || resp.type != MSG_DIR_REPLY) {
                 if (stash_count < STASH_SIZE)
                     stash_buf[stash_count++] = resp;
@@ -1159,6 +1163,7 @@ int main(void) {
     {
         message_t probe;
         while (qk_ipc_recv_nb(&probe) == 0) {
+            qk_reap_child_exit(&probe);
             if (probe.type == MSG_PICKER_OPEN) {
                 requester_pid = probe.sender_pid;
                 picker_mode = (probe.data1 == 1) ? 2 : 1;
@@ -1194,6 +1199,7 @@ int main(void) {
     qk_sys_ipc_send(comp_pid, &msg);
     while (1) {
         qk_ipc_recv(&msg);
+        qk_reap_child_exit(&msg);
         if (msg.type == MSG_WIN_CREATED)
             break;
     }
@@ -1216,6 +1222,7 @@ int main(void) {
         }
         int needs_render = 0;
         do {
+            qk_reap_child_exit(&msg);
             if (msg.type == MSG_DISK_CHANGED) {
                 int di = (int)msg.data1;
                 int mounted = (int)msg.data2;
@@ -1476,6 +1483,7 @@ int main(void) {
                         qk_sys_ipc_send(storage_pid, &mv);
                         message_t reply;
                         qk_ipc_recv(&reply);
+                        qk_reap_child_exit(&reply);
                         load_dir();
                         needs_render = 1;
                     }
@@ -1743,6 +1751,7 @@ int main(void) {
                         qk_sys_ipc_send(storage_pid, &mv);
                         message_t reply;
                         qk_ipc_recv(&reply);
+                        qk_reap_child_exit(&reply);
                     } else {
 
                         message_t req, resp;

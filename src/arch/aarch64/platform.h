@@ -180,7 +180,7 @@ void arm_timer_init(void);
 void arm_psci_system_off(void);
 void arm_psci_system_reset(void);
 void virtio_gpu_init(uint32_t fb_phys);
-void virtio_gpu_flush(void);
+int virtio_gpu_flush(void);
 void virtio_input_init(void);
 void virtio_input_poll(void);
 void virtio_input_irq(uint32_t irq);

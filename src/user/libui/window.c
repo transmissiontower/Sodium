@@ -158,7 +158,7 @@ void close_window(Window *win) {
     free(win->text_buffer);
     wm_gfx_free(win->gfx_buffer);
     if (win->owner_pid > 0) {
-        sys_window_close(win->owner_pid);
+        qk_sys_kill(win->owner_pid);
     }
     win->id = 0;
     if (dragging_window == win)

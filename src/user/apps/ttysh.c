@@ -117,18 +117,45 @@ static const char *display_path(void) {
     return current_path;
 }
 
-static int dir_lookup(uint32_t cluster, const char *target, dir_entry_info_t *out) {
-    if (!target || !*target || current_disk < 0) return -1;
+static uint32_t directory_request_id;
+
+static int request_directory(uint32_t cluster, uint32_t *request_id) {
     message_t req;
     memset(&req, 0, sizeof(req));
-    req.type = MSG_DIR_REQ; req.data1 = cluster; req.data3 = (uint32_t)current_disk;
-    qk_sys_ipc_send(storage_pid, &req);
+    req.type = MSG_DIR_REQ;
+    req.data1 = cluster;
+    req.data2 = ++directory_request_id;
+    if (!req.data2) req.data2 = ++directory_request_id;
+    req.data3 = (uint32_t)current_disk;
+    if (qk_sys_ipc_send(storage_pid, &req) != 0) return -1;
+    *request_id = req.data2;
+    return 0;
+}
+
+static int receive_directory_reply(uint32_t request_id, message_t *reply) {
+    uint32_t started = qk_get_uptime();
+    for (;;) {
+        if (qk_ipc_recv_nb(reply) == 0) {
+            qk_reap_child_exit(reply);
+            if (reply->sender_pid == storage_pid && reply->data2 == request_id) {
+                if (reply->type == MSG_DIR_REPLY) return 0;
+                if (reply->type == MSG_ERROR) return -1;
+            }
+        }
+        if ((uint32_t)(qk_get_uptime() - started) >= 5000) return -1;
+        qk_yield();
+    }
+}
+
+static int dir_lookup(uint32_t cluster, const char *target, dir_entry_info_t *out) {
+    if (!target || !*target || current_disk < 0) return -1;
+    uint32_t request_id;
+    if (request_directory(cluster, &request_id) != 0) return -1;
     int found = 0;
     dir_entry_info_t match;
     for (;;) {
         message_t resp;
-        qk_ipc_recv(&resp);
-        if (resp.sender_pid != storage_pid || resp.type != MSG_DIR_REPLY) continue;
+        if (receive_directory_reply(request_id, &resp) != 0) return -1;
         char *p = (char *)resp.payload;
         while (*p) {
             dir_entry_info_t e;
@@ -284,15 +311,12 @@ static int executable_name_matches(const char *entry, const char *command) {
 
 static int start_binary_in_dir(const char *name, const char *args,
                                const char *dir_path, uint32_t dir_cluster) {
-    message_t req;
-    memset(&req, 0, sizeof(req));
-    req.type = MSG_DIR_REQ; req.data1 = dir_cluster; req.data3 = (uint32_t)current_disk;
-    qk_sys_ipc_send(storage_pid, &req);
-    int started = -1;
+    uint32_t request_id;
+    if (request_directory(dir_cluster, &request_id) != 0) return -1;
+    char path[128] = {0};
     for (;;) {
         message_t resp;
-        qk_ipc_recv(&resp);
-        if (resp.sender_pid != storage_pid || resp.type != MSG_DIR_REPLY) continue;
+        if (receive_directory_reply(request_id, &resp) != 0) return -1;
         char *p = (char *)resp.payload;
         while (*p) {
             int is_dir = *p++ == '1';
@@ -304,8 +328,7 @@ static int start_binary_in_dir(const char *name, const char *args,
             while (*p && *p != '\n' && n < (int)sizeof(entry) - 1) entry[n++] = *p++;
             entry[n] = 0;
             if (*p == '\n') p++;
-            if (is_dir || !executable_name_matches(entry, name)) continue;
-            char path[128];
+            if (path[0] || is_dir || !executable_name_matches(entry, name)) continue;
             int plen = 0, base_len = strlen(dir_path), elen = strlen(entry);
             int prefix_len = dir_path[0] == '/' ? (int)base_len :
                              (int)strlen(current_path) + 1 + (int)base_len;
@@ -321,43 +344,44 @@ static int start_binary_in_dir(const char *name, const char *args,
             if (plen && path[plen - 1] != '/') path[plen++] = '/';
             if (elen > (int)sizeof(path) - plen - 1) elen = sizeof(path) - plen - 1;
             memcpy(path + plen, entry, elen); path[plen + elen] = 0;
-            uint32_t size = 0;
-            uint8_t *binary = read_file(path, &size);
-            if (!binary || size > 0x4000000U - 8 * 1024 * 1024 - 20) {
-                free(binary);
-                return -1;
-            }
-
-            int pid = qk_spawn(binary, size);
-            free(binary);
-            if (pid < 0) return -1;
-            if ((launch_input_pipe >= 0 &&
-                 qk_fd_set(pid, STDIN_FILENO, launch_input_pipe, QK_FD_PIPE_READ) != 0) ||
-                (launch_output_pipe >= 0 &&
-                 qk_fd_set(pid, STDOUT_FILENO, launch_output_pipe, QK_FD_PIPE_WRITE) != 0)) {
-                qk_sys_kill(pid);
-                return -1;
-            }
-            message_t launch;
-            memset(&launch, 0, sizeof(launch));
-            launch.type = MSG_CLI_START;
-            launch.data1 = current_dir_cluster;
-            launch.data2 = (uint32_t)current_disk;
-            launch.data3 = 0;
-            strncpy((char *)launch.payload, args, sizeof(launch.payload) - 1);
-            if (defer_launch_message) {
-                staged_launch_message = launch;
-            } else if (qk_sys_ipc_send(pid, &launch) != 0) {
-                qk_sys_kill(pid);
-                return -1;
-            }
-            started = pid;
             break;
         }
-        if (started >= 0 || !resp.data1) break;
+        /* Drain this reply stream before another lookup or file request. */
+        if (!resp.data1) break;
     }
-    if (started >= 0) active_command_pid = started;
-    return started;
+    if (!path[0]) return -1;
+    uint32_t size = 0;
+    uint8_t *binary = read_file(path, &size);
+    if (!binary || size > 0x4000000U - 8 * 1024 * 1024 - 20) {
+        free(binary);
+        return -1;
+    }
+
+    int pid = qk_spawn(binary, size);
+    free(binary);
+    if (pid < 0) return -1;
+    if ((launch_input_pipe >= 0 &&
+         qk_fd_set(pid, STDIN_FILENO, launch_input_pipe, QK_FD_PIPE_READ) != 0) ||
+        (launch_output_pipe >= 0 &&
+         qk_fd_set(pid, STDOUT_FILENO, launch_output_pipe, QK_FD_PIPE_WRITE) != 0)) {
+        qk_sys_kill(pid);
+        return -1;
+    }
+    message_t launch;
+    memset(&launch, 0, sizeof(launch));
+    launch.type = MSG_CLI_START;
+    launch.data1 = current_dir_cluster;
+    launch.data2 = (uint32_t)current_disk;
+    launch.data3 = 0;
+    strncpy((char *)launch.payload, args, sizeof(launch.payload) - 1);
+    if (defer_launch_message) {
+        staged_launch_message = launch;
+    } else if (qk_sys_ipc_send(pid, &launch) != 0) {
+        qk_sys_kill(pid);
+        return -1;
+    }
+    active_command_pid = pid;
+    return pid;
 }
 
 static int start_binary(const char *name, const char *args) {
@@ -573,7 +597,6 @@ static void start_home(void) {
 int main(void) {
     storage_pid = qk_get_server_pid(QK_SERVER_STORAGE);
     qk_set_proc_name(-1, "reactty");
-    qk_register_as_server(QK_SERVER_TTYSH);
     while (master_pid < 0) {
         message_t msg; qk_ipc_recv(&msg);
         if (msg.type == MSG_TERM_ATTACH) master_pid = (int)msg.data1;
@@ -597,6 +620,7 @@ int main(void) {
         }
         if (msg.sender_pid == 0 && msg.type == MSG_PROCESS_TERMINATED) {
             int dead_pid = (int)msg.data1;
+            qk_waitpid(dead_pid);
             if (pipeline_count > 0) {
                 for (int i = 0; i < pipeline_count; i++) {
                     if (dead_pid == pipeline_pids[i]) {

@@ -1,6 +1,8 @@
 #ifndef IPC_H
 #define IPC_H
 #include "stdint.h"
+/* Nonblocking send distinguishes backpressure from a dead/invalid destination. */
+#define IPC_ERR_QUEUE_FULL (-2)
 typedef struct {
     int sender_pid;
     int type;
@@ -20,7 +22,7 @@ typedef struct {
 #define MSG_REQ_DATA 302
 #define MSG_FILE_DATA 303
 #define MSG_FILE_SAVE 304
-#define MSG_DIR_REQ 305
+#define MSG_DIR_REQ 305 /* data2: caller request ID, echoed by every DIR_REPLY */
 #define MSG_DIR_REPLY 306
 #define MSG_DIR_CREATE 307
 #define MSG_FILE_SAVE_BEGIN 308

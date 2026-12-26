@@ -12,8 +12,8 @@
 #include "arch/aarch64/platform.h"
 extern uint32_t total_alloc;
 extern uint32_t total_phys_pages;
-int sys_pipe_write(int pipe_id, const uint8_t *buf, uint32_t len);
-int sys_pipe_read(int pipe_id, uint8_t *buf, uint32_t len);
+static int sys_pipe_write(int fd, const uint8_t *buf, uint32_t len);
+static int sys_pipe_read(int fd, uint8_t *buf, uint32_t len);
 int sys_fd_set(int pid, int fd, int object, int kind);
 static int storage_server_pid = -1;
 static int compositor_server_pid = -1;
@@ -92,45 +92,32 @@ static int is_system_pid(int pid) {
 static int caller_is_system(void) {
     return is_system_pid(current_process->pid);
 }
-static int sys_set_server_pid_user(int type, int pid) {
-    int *slot;
-    if (pid != current_process->pid ||
-        (current_process->parent_pid != 0 && current_process->parent_pid != 1))
-        return -1;
-    if (type == 0)
-        slot = &storage_server_pid;
-    else if (type == 1)
-        slot = &compositor_server_pid;
-    else if (type == 2)
-        slot = &input_server_pid;
-    else if (type == 3)
-        slot = &ttysh_server_pid;
-    else
-        return -1;
-    if (*slot >= 0 && *slot != pid && k_proc_find_by_id(*slot))
-        return -1;
-    *slot = pid;
-    return 0;
+static void notify_child_exits(process_t *parent) {
+    for (process_exit_t *record = parent->exited_children; record; record = record->next) {
+        if (record->notified) continue;
+        if (parent->ipc_queue.count == IPC_QUEUE_SIZE) break;
+        message_t *slot = &parent->ipc_queue.messages[parent->ipc_queue.tail];
+        memset(slot, 0, sizeof(*slot));
+        slot->type = MSG_PROCESS_TERMINATED;
+        slot->data1 = (uint32_t)record->pid;
+        slot->data2 = (uint32_t)record->code;
+        slot->sender_pid = 0;
+        parent->ipc_queue.tail = (parent->ipc_queue.tail + 1) % IPC_QUEUE_SIZE;
+        parent->ipc_queue.count++;
+        record->notified = 1;
+        if (parent->state == PROCESS_BLOCKED || parent->state == PROCESS_IPC_WAIT)
+            parent->state = PROCESS_READY;
+    }
 }
+
 void k_notify_server_proc_exit(int pid) {
     k_shared_buffer_process_exit(pid);
     process_t *dead = k_proc_find_by_id(pid);
-    if (dead && dead->parent_pid >= 0 && dead->parent_pid != compositor_server_pid) {
+    if (dead && dead->parent_pid >= 0) {
         process_t *parent = k_proc_find_by_id(dead->parent_pid);
-        if (parent && parent->ipc_queue.count < IPC_QUEUE_SIZE) {
-            message_t *slot = &parent->ipc_queue.messages[parent->ipc_queue.tail];
-            memset(slot, 0, sizeof(message_t));
-            slot->type = MSG_PROCESS_TERMINATED;
-            slot->data1 = (uint32_t)pid;
-            slot->data2 = (uint32_t)dead->exit_code;
-            slot->sender_pid = 0;
-            parent->ipc_queue.tail = (parent->ipc_queue.tail + 1) % IPC_QUEUE_SIZE;
-            parent->ipc_queue.count++;
-            if (parent->state == PROCESS_BLOCKED || parent->state == PROCESS_IPC_WAIT)
-                parent->state = PROCESS_READY;
-        }
+        if (parent) notify_child_exits(parent);
     }
-    if (compositor_server_pid < 0) return;
+    if (compositor_server_pid < 0 || (dead && dead->parent_pid == compositor_server_pid)) return;
     process_t *comp = k_proc_find_by_id(compositor_server_pid);
     if (comp && comp->ipc_queue.count < IPC_QUEUE_SIZE) {
         message_t *slot = &comp->ipc_queue.messages[comp->ipc_queue.tail];
@@ -233,7 +220,7 @@ int sys_ipc_send(int dest_pid, message_t *user_msg) {
     if (dest->ipc_queue.count >= IPC_QUEUE_SIZE) {
         KLOG_IPC(LOG_WARN, "send: pid=%d→%d FULL (type=%d q=%d)", current_process->pid, dest_pid,
                  user_msg->type, dest->ipc_queue.count);
-        return -1;
+        return IPC_ERR_QUEUE_FULL;
     }
     KLOG_IPC(LOG_TRACE, "send: pid=%d→%d type=%d q=%d", current_process->pid, dest_pid,
              user_msg->type, dest->ipc_queue.count);
@@ -304,10 +291,12 @@ int sys_ipc_recv(message_t *user_msg) {
         current_process->state = PROCESS_IPC_WAIT;
         k_scheduler_yield();
     }
+    if (!user_output_ok(user_msg, sizeof(message_t))) return -1;
     message_t *slot = ipc_dequeue(current_process);
     KLOG_IPC(LOG_TRACE, "recv: pid=%d←%d type=%d q=%d", current_process->pid, slot->sender_pid,
              slot->type, current_process->ipc_queue.count);
     memcpy(user_msg, slot, sizeof(message_t));
+    notify_child_exits(current_process);
     return 0;
 }
 int sys_ipc_recv_nb(message_t *user_msg) {
@@ -315,10 +304,9 @@ int sys_ipc_recv_nb(message_t *user_msg) {
         return -1;
     if (current_process->ipc_queue.count == 0)
         return -1;
-    message_t *slot = &current_process->ipc_queue.messages[current_process->ipc_queue.head];
+    message_t *slot = ipc_dequeue(current_process);
     memcpy(user_msg, slot, sizeof(message_t));
-    current_process->ipc_queue.head = (current_process->ipc_queue.head + 1) % IPC_QUEUE_SIZE;
-    current_process->ipc_queue.count--;
+    notify_child_exits(current_process);
     return 0;
 }
 
@@ -327,25 +315,39 @@ static uint8_t tty_line[TTY_LINE_CAP];
 static uint32_t tty_line_len, tty_line_pos;
 static int tty_line_ready;
 static int tty_eof_pending;
-static int tty_reader_pid = -1;
+extern process_t *ready_queue;
+
+static void tty_wake_readers(void) {
+    process_t *p = ready_queue;
+    if (!p) return;
+    do {
+        if (p->tty_waiting && p->state == PROCESS_BLOCKED)
+            p->state = PROCESS_READY;
+        p = p->next;
+    } while (p != ready_queue);
+}
 
 int sys_tty_read(int fd, void *ubuf, uint32_t count) {
     if (fd < 0 || fd > 2 || current_process->fd_kind[fd] == 0 || (!ubuf && count)) return -1;
     if (!count) return 0;
     if (!user_output_ok(ubuf, count)) return -1;
     if (current_process->fd_kind[fd] == FD_KIND_PIPE_READ)
-        return sys_pipe_read(current_process->fd_object[fd], (uint8_t *)ubuf, count);
+        return sys_pipe_read(fd, (uint8_t *)ubuf, count);
     if (fd != 0 || current_process->fd_kind[fd] != FD_KIND_TTY) return -1;
+    while (!tty_line_ready) {
+        current_process->tty_waiting = 1;
+        current_process->state = PROCESS_BLOCKED;
+        current_process->wake_up_time = 0;
+        k_scheduler_yield();
+        if (current_process->fd_kind[fd] != FD_KIND_TTY) break;
+    }
+    current_process->tty_waiting = 0;
+    if (current_process->fd_kind[fd] != FD_KIND_TTY || !user_output_ok(ubuf, count))
+        return -1;
     if (tty_eof_pending && tty_line_pos == tty_line_len) {
         tty_eof_pending = 0;
         tty_line_ready = 0;
         return 0;
-    }
-    while (!tty_line_ready) {
-        tty_reader_pid = current_process->pid;
-        current_process->state = PROCESS_BLOCKED;
-        current_process->wake_up_time = 0;
-        k_scheduler_yield();
     }
     uint32_t n = tty_line_len - tty_line_pos;
     if (n > count) n = count;
@@ -353,7 +355,7 @@ int sys_tty_read(int fd, void *ubuf, uint32_t count) {
     tty_line_pos += n;
     if (tty_line_pos == tty_line_len) {
         tty_line_len = tty_line_pos = 0;
-        tty_line_ready = 0;
+        tty_line_ready = tty_eof_pending;
     }
     return (int)n;
 }
@@ -363,7 +365,7 @@ int sys_tty_write(int fd, const void *ubuf, uint32_t count) {
     if (!count) return 0;
     if (!user_input_ok(ubuf, count)) return -1;
     if (current_process->fd_kind[fd] == FD_KIND_PIPE_WRITE)
-        return sys_pipe_write(current_process->fd_object[fd], (const uint8_t *)ubuf, count);
+        return sys_pipe_write(fd, (const uint8_t *)ubuf, count);
     if ((fd != 1 && fd != 2) || current_process->fd_kind[fd] != FD_KIND_TTY) return -1;
     int ttysh = ttysh_server_pid;
     process_t *dest = k_proc_find_by_id(ttysh);
@@ -389,26 +391,24 @@ int sys_tty_write(int fd, const void *ubuf, uint32_t count) {
 int sys_tty_input(int ch) {
     if (current_process->pid != ttysh_server_pid || ch < 0 || ch > 255) return -1;
     if (ch == 3) { tty_line_len = tty_line_pos = 0; tty_line_ready = tty_eof_pending = 0; return 0; }
+    if (tty_line_ready) return -1;
     if (ch == '\b' || ch == 127) {
         if (tty_line_len && tty_line[tty_line_len - 1] != '\n') tty_line_len--;
         return 0;
     }
-    if (tty_line_ready || tty_line_len >= TTY_LINE_CAP) return -1;
     if (ch == 4) {
         tty_eof_pending = 1;
         tty_line_ready = 1;
-        process_t *reader = k_proc_find_by_id(tty_reader_pid);
-        if (reader && reader->state == PROCESS_BLOCKED) reader->state = PROCESS_READY;
-        tty_reader_pid = -1;
+        tty_wake_readers();
         return 0;
     }
+    /* Reserve the last byte for newline so a full line remains submit-able. */
+    if (tty_line_len >= TTY_LINE_CAP - (ch == '\n' ? 0u : 1u)) return -1;
     tty_line[tty_line_len++] = (uint8_t)ch;
     if (ch == '\n') {
         tty_eof_pending = 0;
         tty_line_ready = 1;
-        process_t *reader = k_proc_find_by_id(tty_reader_pid);
-        if (reader && reader->state == PROCESS_BLOCKED) reader->state = PROCESS_READY;
-        tty_reader_pid = -1;
+        tty_wake_readers();
     }
     return 0;
 }
@@ -440,29 +440,6 @@ fail:
             mm_pmm_free_frame(ph);
     }
     return -1;
-}
-static void vmap_set(vmap_region_t *r, uint32_t start, uint32_t end, uint32_t flags,
-                     const char *name) {
-    r->start = start;
-    r->end = end;
-    r->flags = flags;
-    uint32_t i = 0;
-    for (; i < sizeof(r->name) - 1 && name[i]; i++)
-        r->name[i] = name[i];
-    for (; i < sizeof(r->name); i++)
-        r->name[i] = 0;
-}
-int sys_get_vmap(vmap_region_t *out_regions) {
-    if (!user_output_ok(out_regions, 4 * sizeof(vmap_region_t)))
-        return -1;
-    process_t *p = current_process;
-    int i = 0;
-    vmap_set(&out_regions[i++], p->image_base, p->heap_end, 0x07, "Code/Data/Heap");
-    vmap_set(&out_regions[i++], USER_STACK_BASE, USER_STACK_BASE + USER_STACK_SIZE, 0x07, "User Stack");
-    vmap_set(&out_regions[i++], USER_FB_VIRT_START, USER_FB_VIRT_START + fb_size_bytes, 0x07,
-             "Framebuffer");
-    vmap_set(&out_regions[i++], KERNEL_START, UINT32_MAX, 0x03, "Kernel Space");
-    return i;
 }
 int sys_get_procs(process_info_t *out, int max) {
     extern process_t *ready_queue;
@@ -502,15 +479,12 @@ int sys_set_proc_name(int pid, const char *name) {
     return 0;
 }
 int sys_get_time(Time *user_time) {
-    extern volatile Time sys_time;
     if (!user_output_ok(user_time, sizeof(Time)))
         return -1;
-    user_time->second = sys_time.second;
-    user_time->minute = sys_time.minute;
-    user_time->hour = sys_time.hour;
-    user_time->day = sys_time.day;
-    user_time->month = sys_time.month;
-    user_time->year = sys_time.year;
+    Time now;
+    memset(&now, 0, sizeof(now));
+    drv_rtc_read_datetime(&now);
+    memcpy(user_time, &now, sizeof(now));
     return 0;
 }
 int sys_power_action(int action) {
@@ -599,29 +573,8 @@ static int sys_retire_shared_buffer(uint32_t src_virt) {
         return -1;
     return k_shared_buffer_retire(current_process, src_virt);
 }
-int sys_trigger_panic(const char *msg) {
-    if (current_process->pid != 0)
-        return -1;
-    const char *default_msg = "User requested panic";
-    const char *panic_msg = default_msg;
-    static char buffer[64];
-    if (msg && user_str_copy(buffer, msg, sizeof(buffer), 1) >= 0)
-        panic_msg = buffer;
-    kernel_panic(panic_msg);
-    return -1;
-}
 int sys_waitpid(int pid) {
-    process_t *target = k_proc_find_by_id(pid);
-    if (!target)
-        return -1;
-    current_process->waitpid_target = pid;
-    current_process->state = PROCESS_WAIT_PID;
-    k_scheduler_yield();
-    while (current_process->waitpid_target != -1) {
-        current_process->state = PROCESS_WAIT_PID;
-        k_scheduler_yield();
-    }
-    return (int)current_process->ipc_reply_slot.data1;
+    return k_proc_waitpid(pid);
 }
 #define MAX_PIPES 16
 #define PIPE_BUF_SIZE 4096
@@ -629,11 +582,11 @@ typedef struct {
     int id;
     int created;
     int readers, writers, owner_closed;
+    int owner_pid;
     char name[16];
     uint8_t buf[PIPE_BUF_SIZE];
     uint32_t head, tail, count;
-    int blocked_reader;
-    int blocked_writer;
+    uint32_t generation;
 } kpipe_t;
 static kpipe_t k_pipes[MAX_PIPES];
 static int k_pipes_inited = 0;
@@ -646,12 +599,6 @@ static void pipes_init(void) {
     }
     k_pipes_inited = 1;
 }
-static int pipe_name_eq(const char *a, const char *b) {
-    int i = 0;
-    while (i < 15 && a[i] && b[i] && a[i] == b[i])
-        i++;
-    return (a[i] == 0 && b[i] == 0);
-}
 int sys_pipe_create(const char *uname) {
     char name[16];
     if (user_str_copy(name, uname, sizeof(name), 1) < 0)
@@ -663,155 +610,157 @@ int sys_pipe_create(const char *uname) {
             k_pipes[i].created = 1;
             k_pipes[i].readers = k_pipes[i].writers = 0;
             k_pipes[i].owner_closed = 0;
+            k_pipes[i].owner_pid = current_process->pid;
             strncpy(k_pipes[i].name, name, 15);
             k_pipes[i].name[15] = 0;
             k_pipes[i].head = 0;
             k_pipes[i].tail = 0;
             k_pipes[i].count = 0;
-            k_pipes[i].blocked_reader = -1;
-            k_pipes[i].blocked_writer = -1;
+            k_pipes[i].generation++;
             return i + 1;
         }
     }
     return -1;
 }
-int sys_pipe_open(const char *uname) {
-    char name[16];
-    if (user_str_copy(name, uname, sizeof(name), 1) < 0)
-        return -1;
-    pipes_init();
-    for (int i = 0; i < MAX_PIPES; i++) {
-        if (k_pipes[i].id != 0 && pipe_name_eq(k_pipes[i].name, name))
-            return i + 1;
-    }
-    return -1;
+/* Every waiter owns its registration; multiple readers/writers cannot overwrite it. */
+static void pipe_wake(int id) {
+    process_t *proc = ready_queue;
+    if (!proc) return;
+    do {
+        if (proc->pipe_wait_id == id && proc->state == PROCESS_BLOCKED)
+            proc->state = PROCESS_READY;
+        proc = proc->next;
+    } while (proc != ready_queue);
 }
-int sys_pipe_write(int pipe_id, const uint8_t *buf, uint32_t len) {
-    if (pipe_id < 1 || pipe_id > MAX_PIPES)
-        return -1;
-    kpipe_t *p = &k_pipes[pipe_id - 1];
-    if (!p->created) return -1;
-    if (!len) return 0;
-    if (p->id == 0 || !buf || p->readers == 0)
-        return -1;
-    if (!user_input_ok(buf, len))
-        return -1;
+
+static void pipe_wait(int id) {
+    current_process->pipe_wait_id = id;
+    current_process->wake_up_time = 0;
+    current_process->state = PROCESS_BLOCKED;
+    k_scheduler_yield();
+    current_process->pipe_wait_id = 0;
+}
+
+static int pipe_binding_ok(int fd, int id, int kind, uint32_t generation) {
+    return current_process->fd_kind[fd] == kind && current_process->fd_object[fd] == id &&
+           k_pipes[id - 1].id == id && k_pipes[id - 1].generation == generation;
+}
+
+static int sys_pipe_write(int fd, const uint8_t *buf, uint32_t len) {
+    int id = current_process->fd_object[fd];
+    if (id < 1 || id > MAX_PIPES || !user_input_ok(buf, len)) return -1;
+    kpipe_t *p = &k_pipes[id - 1];
+    uint32_t generation = p->generation;
     for (uint32_t w = 0; w < len; w++) {
-        if (p->id == 0 || p->readers == 0) return w ? (int)w : -1;
-        while (p->count >= PIPE_BUF_SIZE) {
-            if (p->id == 0 || p->readers == 0) return w ? (int)w : -1;
-            p->blocked_writer = current_process->pid;
-            current_process->state = PROCESS_BLOCKED;
-            current_process->wake_up_time = 0;
-            k_scheduler_yield();
+        for (;;) {
+            if (!pipe_binding_ok(fd, id, FD_KIND_PIPE_WRITE, generation) || !p->readers)
+                return w ? (int)w : -1;
+            if (p->count < PIPE_BUF_SIZE) break;
+            pipe_wait(id);
+            if (!user_input_ok(buf + w, len - w)) return w ? (int)w : -1;
         }
         p->buf[p->tail] = buf[w];
         p->tail = (p->tail + 1) % PIPE_BUF_SIZE;
         p->count++;
-        if (p->blocked_reader != -1) {
-            process_t *r = k_proc_find_by_id(p->blocked_reader);
-            if (r && r->state == PROCESS_BLOCKED)
-                r->state = PROCESS_READY;
-            p->blocked_reader = -1;
-        }
+        if (p->count == 1) pipe_wake(id);
     }
     return (int)len;
 }
-int sys_pipe_read(int pipe_id, uint8_t *buf, uint32_t len) {
-    if (pipe_id < 1 || pipe_id > MAX_PIPES)
-        return -1;
-    kpipe_t *p = &k_pipes[pipe_id - 1];
-    if (!p->created) return -1;
-    if (!len) return 0;
-    if (!buf)
-        return -1;
-    if (!user_output_ok(buf, len))
-        return -1;
-    while (p->count == 0 && p->id != 0 && p->writers != 0) {
-            p->blocked_reader = current_process->pid;
-            current_process->state = PROCESS_BLOCKED;
-            current_process->wake_up_time = 0;
-            k_scheduler_yield();
+
+static int sys_pipe_read(int fd, uint8_t *buf, uint32_t len) {
+    int id = current_process->fd_object[fd];
+    if (id < 1 || id > MAX_PIPES || !user_output_ok(buf, len)) return -1;
+    kpipe_t *p = &k_pipes[id - 1];
+    uint32_t generation = p->generation;
+    for (;;) {
+        if (!pipe_binding_ok(fd, id, FD_KIND_PIPE_READ, generation)) return -1;
+        if (p->count) break;
+        if (!p->writers) return 0;
+        pipe_wait(id);
     }
-    if (p->count == 0 && (p->id == 0 || p->writers == 0)) return 0;
+    if (!user_output_ok(buf, len)) return -1;
     uint32_t n = len < p->count ? len : p->count;
     for (uint32_t r = 0; r < n; r++) {
         buf[r] = p->buf[p->head];
         p->head = (p->head + 1) % PIPE_BUF_SIZE;
         p->count--;
-        if (p->blocked_writer != -1) {
-            process_t *w = k_proc_find_by_id(p->blocked_writer);
-            if (w && w->state == PROCESS_BLOCKED)
-                w->state = PROCESS_READY;
-            p->blocked_writer = -1;
-        }
     }
+    pipe_wake(id);
     return (int)n;
 }
-int sys_pipe_close(int pipe_id) {
-    if (pipe_id < 1 || pipe_id > MAX_PIPES)
-        return -1;
-    kpipe_t *p = &k_pipes[pipe_id - 1];
-    if (p->id == 0)
-        return -1;
+
+int sys_pipe_close(int id) {
+    if (id < 1 || id > MAX_PIPES || !k_pipes[id - 1].id) return -1;
+    kpipe_t *p = &k_pipes[id - 1];
+    if (p->owner_pid != current_process->pid || p->owner_closed) return -1;
     p->owner_closed = 1;
-    if (p->readers == 0 && p->writers == 0) p->id = 0;
-    if (p->blocked_reader != -1) {
-        process_t *r = k_proc_find_by_id(p->blocked_reader);
-        if (r && r->state == PROCESS_BLOCKED)
-            r->state = PROCESS_READY;
-    }
-    if (p->blocked_writer != -1) {
-        process_t *w = k_proc_find_by_id(p->blocked_writer);
-        if (w && w->state == PROCESS_BLOCKED)
-            w->state = PROCESS_READY;
-    }
+    if (!p->readers && !p->writers) p->id = 0;
+    pipe_wake(id);
     return 0;
 }
-void k_pipe_process_exit(process_t *proc) {
-    if (!proc) return;
+
+static void pipe_detach(process_t *proc, int fd) {
+    int kind = proc->fd_kind[fd], id = proc->fd_object[fd];
+    proc->fd_kind[fd] = 0;
+    proc->fd_object[fd] = 0;
+    if ((kind != FD_KIND_PIPE_READ && kind != FD_KIND_PIPE_WRITE) ||
+        id < 1 || id > MAX_PIPES) return;
+    kpipe_t *p = &k_pipes[id - 1];
+    if (kind == FD_KIND_PIPE_READ) p->readers--;
+    else p->writers--;
+    if (p->owner_closed && !p->readers && !p->writers) p->id = 0;
+    pipe_wake(id);
+}
+
+void k_pipe_process_inherit(process_t *proc) {
     for (int fd = 0; fd < 3; fd++) {
         int kind = proc->fd_kind[fd], id = proc->fd_object[fd];
-        if (id < 1 || id > MAX_PIPES) continue;
-        kpipe_t *p = &k_pipes[id - 1];
-        if (kind == FD_KIND_PIPE_READ && p->readers > 0) {
-            p->readers--;
-            if (p->readers == 0 && p->blocked_writer != -1) {
-                process_t *w = k_proc_find_by_id(p->blocked_writer);
-                if (w && w->state == PROCESS_BLOCKED) w->state = PROCESS_READY;
-                p->blocked_writer = -1;
-            }
-        }
-        if (kind == FD_KIND_PIPE_WRITE && p->writers > 0) {
-            p->writers--;
-            if (p->writers == 0 && p->blocked_reader != -1) {
-                process_t *r = k_proc_find_by_id(p->blocked_reader);
-                if (r && r->state == PROCESS_BLOCKED) r->state = PROCESS_READY;
-                p->blocked_reader = -1;
-            }
-        }
-        if (p->owner_closed && p->readers == 0 && p->writers == 0) p->id = 0;
-        proc->fd_kind[fd] = 0;
-        proc->fd_object[fd] = 0;
+        if (kind == FD_KIND_PIPE_READ) k_pipes[id - 1].readers++;
+        else if (kind == FD_KIND_PIPE_WRITE) k_pipes[id - 1].writers++;
     }
 }
+
+void k_pipe_process_exit(process_t *proc) {
+    for (int fd = 0; fd < 3; fd++) pipe_detach(proc, fd);
+    for (int i = 0; i < MAX_PIPES; i++) {
+        kpipe_t *p = &k_pipes[i];
+        if (p->id && p->owner_pid == proc->pid) {
+            p->owner_closed = 1;
+            if (!p->readers && !p->writers) p->id = 0;
+            pipe_wake(i + 1);
+        }
+    }
+}
+
+static int pipe_can_bind(int id, int kind) {
+    kpipe_t *p = &k_pipes[id - 1];
+    if (p->owner_pid == current_process->pid && !p->owner_closed) return 1;
+    /* An inherited endpoint grants only its existing direction, not the whole pipe. */
+    for (int fd = 0; fd < 3; fd++)
+        if (current_process->fd_kind[fd] == kind && current_process->fd_object[fd] == id)
+            return 1;
+    return 0;
+}
+
 int sys_fd_set(int pid, int fd, int object, int kind) {
     if (fd < 0 || fd > 2) return -1;
     process_t *target = k_proc_find_by_id(pid);
     if (!target || target->parent_pid != current_process->pid) return -1;
     if (kind == FD_KIND_TTY) {
-        if ((fd == 0 && object != 0) || (fd != 0 && object != 0)) return -1;
+        if (object != 0) return -1;
     } else if (kind == FD_KIND_PIPE_READ || kind == FD_KIND_PIPE_WRITE) {
-        if (object < 1 || object > MAX_PIPES || k_pipes[object - 1].id == 0) return -1;
+        if (object < 1 || object > MAX_PIPES || !k_pipes[object - 1].id ||
+            !pipe_can_bind(object, kind)) return -1;
     } else return -1;
-    if (target->fd_kind[fd] == FD_KIND_PIPE_READ)
-        k_pipes[target->fd_object[fd] - 1].readers--;
-    else if (target->fd_kind[fd] == FD_KIND_PIPE_WRITE)
-        k_pipes[target->fd_object[fd] - 1].writers--;
-    target->fd_kind[fd] = (uint8_t)kind;
-    target->fd_object[fd] = object;
+    if (target->fd_kind[fd] == kind && target->fd_object[fd] == object) return 0;
+    /* Retain first: changing direction within the same pipe must not free it. */
     if (kind == FD_KIND_PIPE_READ) k_pipes[object - 1].readers++;
     else if (kind == FD_KIND_PIPE_WRITE) k_pipes[object - 1].writers++;
+    pipe_detach(target, fd);
+    target->fd_kind[fd] = (uint8_t)kind;
+    target->fd_object[fd] = object;
+    if (fd == 0 && target->tty_waiting && target->state == PROCESS_BLOCKED)
+        target->state = PROCESS_READY;
     return 0;
 }
 #define MAX_ALARMS 32
@@ -854,11 +803,13 @@ void sys_alarm_tick(uint64_t now_ms) {
     for (int i = 0; i < MAX_ALARMS; i++) {
         if (k_alarms[i].pid > 0 && now_ms >= k_alarms[i].fire_at) {
             process_t *target = k_proc_find_by_id(k_alarms[i].pid);
-            k_alarms[i].pid = 0;
-            if (!target)
+            if (!target) {
+                k_alarms[i].pid = 0;
                 continue;
+            }
             if (target->ipc_queue.count >= IPC_QUEUE_SIZE)
                 continue;
+            k_alarms[i].pid = 0;
             message_t *slot = &target->ipc_queue.messages[target->ipc_queue.tail];
             memset(slot, 0, sizeof(message_t));
             slot->type = MSG_ALARM;
@@ -957,27 +908,10 @@ int sys_getenv(const char *ukey, char *out, uint32_t maxlen) {
     return -1;
 }
 int sys_signal_send(int pid, int signum) {
-    KLOG_PROC(LOG_DEBUG, "SIGNAL pid=%d→%d sig=%d", current_process->pid, pid, signum);
-    if (signum == 9) {
-        return sys_kill(pid);
-    }
-    process_t *target = k_proc_find_by_id(pid);
-    if (!target)
+    /* No userspace handler ABI exists yet. Never claim an ignored signal worked. */
+    if (signum != 9)
         return -1;
-    if (!caller_is_system() && target->parent_pid != current_process->pid)
-        return -1;
-    if (target->ipc_queue.count >= IPC_QUEUE_SIZE)
-        return -1;
-    message_t *slot = &target->ipc_queue.messages[target->ipc_queue.tail];
-    memset(slot, 0, sizeof(message_t));
-    slot->type = MSG_SIGNAL;
-    slot->sender_pid = current_process->pid;
-    slot->data1 = (uint32_t)signum;
-    target->ipc_queue.tail = (target->ipc_queue.tail + 1) % IPC_QUEUE_SIZE;
-    target->ipc_queue.count++;
-    if (target->state == PROCESS_BLOCKED || target->state == PROCESS_IPC_WAIT)
-        target->state = PROCESS_READY;
-    return 0;
+    return sys_kill(pid);
 }
 static int blk_allowed(void) {
     int pid = current_process->pid;
@@ -986,31 +920,29 @@ static int blk_allowed(void) {
 long k_syscall_dispatch_aarch64(unsigned long number, uintptr_t arg0, uintptr_t arg1,
                                 uintptr_t arg2) {
     switch (number) {
-    case 0:
+    case QK_SYS_EXIT:
         return sys_exit(arg0);
-    case 6:
+    case QK_SYS_UPTIME:
         return sys_uptime();
-    case 7:
+    case QK_SYS_SLEEP:
         if (arg0 > UINT32_MAX)
             return -1;
         return sys_sleep(arg0);
-    case 9:
+    case QK_SYS_SPAWN:
         if (arg1 > UINT32_MAX)
             return -1;
         return sys_spawn((void *)arg0, arg1);
-    case 11:
+    case QK_SYS_MAP_FRAMEBUFFER:
         return sys_map_fb((fb_info_t *)arg0);
-    case 12:
+    case QK_SYS_IPC_RECV_NB:
         return sys_ipc_recv_nb((message_t *)arg0);
-    case 13:
+    case QK_SYS_IPC_SEND:
         return sys_ipc_send(arg0, (message_t *)arg1);
-    case 14:
+    case QK_SYS_IPC_RECV:
         return sys_ipc_recv((message_t *)arg0);
-    case 15:
+    case QK_SYS_IPC_SEND_RECV:
         return sys_ipc_send_recv(arg0, (message_t *)arg1, (message_t *)arg2);
-    case 19:
-        return sys_set_server_pid_user((int)arg0, (int)arg1);
-    case 20: {
+    case QK_SYS_INPUT_READ: {
         uintptr_t address = arg0;
         uintptr_t capacity = arg1;
         if (current_process->pid != input_server_pid || !capacity || capacity > INPUT_READ_MAX ||
@@ -1022,114 +954,94 @@ long k_syscall_dispatch_aarch64(unsigned long number, uintptr_t arg0, uintptr_t 
         memcpy((void *)(uintptr_t)address, events, count * sizeof(input_event_t));
         return count;
     }
-    case 24:
+    case QK_SYS_KILL:
         return sys_kill(arg0);
-    case 26:
+    case QK_SYS_SBRK:
         if (arg0 > UINT32_MAX)
             return -1;
         return sys_sbrk(arg0);
-    case 35:
-        return sys_get_vmap((vmap_region_t *)arg0);
-    case 36:
+    case QK_SYS_GET_TIME:
         return sys_get_time((Time *)arg0);
-    case 37:
+    case QK_SYS_GET_STATS:
         return sys_get_stats((uint32_t *)arg0, (uint32_t *)arg1, (uint32_t *)arg2);
-    case 40:
+    case QK_SYS_GET_PROCS:
         return sys_get_procs((process_info_t *)arg0, arg1);
-    case 41:
+    case QK_SYS_SET_PROC_NAME:
         return sys_set_proc_name(arg0, (const char *)arg1);
-    case 45:
+    case QK_SYS_POWER_ACTION:
         return sys_power_action(arg0);
-    case 46:
+    case QK_SYS_GET_SERVER_PID:
         return sys_get_server_pid(arg0);
-    case 47:
-        return sys_trigger_panic((const char *)arg0);
-    case 48:
+    case QK_SYS_YIELD:
         k_scheduler_yield();
         return 0;
-    case 55:
+    case QK_SYS_GETPID:
         return current_process->pid;
-    case 56:
+    case QK_SYS_VIRT_TO_PHYS_LIST:
         if (arg0 > UINT32_MAX || arg1 > UINT32_MAX)
             return -1;
         return sys_virt_to_phys_list(arg0, arg1, (uint32_t *)arg2);
-    case 57:
+    case QK_SYS_MAP_PHYS_LIST:
         if (arg1 > UINT32_MAX)
             return 0;
         return sys_map_phys_list((uint32_t *)arg0, arg1);
-    case 58:
+    case QK_SYS_MAP_SHARED_BUFFER:
         if (arg1 > UINT32_MAX || arg2 > UINT32_MAX)
             return 0;
         return sys_map_shared_buffer((int)arg0, (uint32_t)arg1, (uint32_t)arg2);
-    case 59:
-        if (arg1 > UINT32_MAX || arg2 > UINT32_MAX)
-            return -1;
-        /* Legacy grants use the source address as their identity. */
-        return sys_grant_shared_buffer((int)arg0, (uint32_t)arg1, (uint32_t)arg2, (uint32_t)arg1);
-    case 92: {
-        const window_buffer_grant_t *request = (const window_buffer_grant_t *)arg0;
+    case QK_SYS_GRANT_SHARED_BUFFER: {
+        const shared_buffer_grant_t *request = (const shared_buffer_grant_t *)arg0;
         if (!user_input_ok(request, sizeof(*request)))
             return -1;
-        window_buffer_grant_t grant;
+        shared_buffer_grant_t grant;
         memcpy(&grant, request, sizeof(grant));
         return sys_grant_shared_buffer(grant.dest_pid, grant.src_virt, grant.size, grant.buffer_id);
     }
-    case 93:
+    case QK_SYS_RETIRE_SHARED_BUFFER:
         if (arg0 > UINT32_MAX)
             return -1;
         return sys_retire_shared_buffer((uint32_t)arg0);
-    case 94:
+    case QK_SYS_SHARED_BUFFER_INSTALLED:
         if (current_process->pid != compositor_server_pid || arg1 > UINT32_MAX ||
             arg2 > UINT32_MAX)
             return -1;
         return k_shared_buffer_installed(current_process, (int)arg0, (uint32_t)arg1, (uint32_t)arg2);
-    case 64:
+    case QK_SYS_WAITPID:
         return sys_waitpid((int)arg0);
-    case 65:
+    case QK_SYS_PIPE_CREATE:
         return sys_pipe_create((const char *)arg0);
-    case 66:
-        return sys_pipe_open((const char *)arg0);
-    case 67:
-        if (arg2 > UINT32_MAX)
-            return -1;
-        return sys_pipe_write((int)arg0, (const uint8_t *)arg1, arg2);
-    case 68:
-        if (arg2 > UINT32_MAX)
-            return -1;
-        return sys_pipe_read((int)arg0, (uint8_t *)arg1, arg2);
-    case 69:
+    case QK_SYS_PIPE_CLOSE:
         return sys_pipe_close((int)arg0);
-    case 70:
+    case QK_SYS_SET_ALARM:
         if (arg0 > UINT32_MAX)
             return -1;
         return sys_set_alarm(arg0);
-    case 71:
+    case QK_SYS_SETENV:
         return sys_setenv((const char *)arg0);
-    case 72:
+    case QK_SYS_GETENV:
         if (arg2 > UINT32_MAX)
             return -1;
         return sys_getenv((const char *)arg0, (char *)arg1, arg2);
-    case 73:
+    case QK_SYS_SIGNAL_SEND:
         return sys_signal_send((int)arg0, (int)arg1);
-    case 74:
-        virtio_gpu_flush();
-        return 0;
-    case 87:
+    case QK_SYS_GPU_FLUSH:
+        return virtio_gpu_flush();
+    case QK_SYS_READ:
         if (arg2 > UINT32_MAX)
             return -1;
         return sys_tty_read((int)arg0, (void *)arg1, arg2);
-    case 88:
+    case QK_SYS_WRITE:
         if (arg2 > UINT32_MAX)
             return -1;
         return sys_tty_write((int)arg0, (const void *)arg1, arg2);
-    case 89:
+    case QK_SYS_TTY_INPUT:
         return sys_tty_input((int)arg0);
-    case 91:
+    case QK_SYS_FD_SET:
         return sys_fd_set((int)arg0, (int)(arg1 & 0xff), (int)arg2, (int)((arg1 >> 8) & 0xff));
-    case 82: {
+    case QK_SYS_DISK_COUNT: {
         return virtio_blk_get_disk_count();
     }
-    case 83: {
+    case QK_SYS_DISK_INFO: {
         int disk_idx = (int)arg0;
         disk_info_t *info = (disk_info_t *)arg1;
         if (!info || !user_output_ok(info, sizeof(disk_info_t))) {
@@ -1141,7 +1053,7 @@ long k_syscall_dispatch_aarch64(unsigned long number, uintptr_t arg0, uintptr_t 
             memcpy(info, &tmp, sizeof(disk_info_t));
         return r;
     }
-    case 84: {
+    case QK_SYS_DISK_READ: {
         int disk_idx = (int)arg0;
         blk_io_req_t *req = (blk_io_req_t *)arg1;
         if (!blk_allowed() || !req || !user_input_ok(req, sizeof(blk_io_req_t))) {
@@ -1170,7 +1082,7 @@ long k_syscall_dispatch_aarch64(unsigned long number, uintptr_t arg0, uintptr_t 
         }
         return ok ? 0 : -1;
     }
-    case 85: {
+    case QK_SYS_DISK_WRITE: {
         int disk_idx = (int)arg0;
         blk_io_req_t *req = (blk_io_req_t *)arg1;
         if (!blk_allowed() || !req || !user_input_ok(req, sizeof(blk_io_req_t))) {
@@ -1197,14 +1109,6 @@ long k_syscall_dispatch_aarch64(unsigned long number, uintptr_t arg0, uintptr_t 
                 done += chunk;
         }
         return ok ? 0 : -1;
-    }
-    case 90: {
-        extern void arm_uart_puts(const char *);
-        const char *msg = (const char *)arg0;
-        char kbuf[256];
-        if (msg && user_str_copy(kbuf, msg, sizeof(kbuf), 1) >= 0)
-            arm_uart_puts(kbuf);
-        return 0;
     }
     default:
         return -1;

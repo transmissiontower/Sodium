@@ -98,7 +98,7 @@ static int find_directory(uint32_t parent, const char *name, uint32_t *cluster) 
     if (qk_sys_ipc_send(storage_pid, &req) != 0)
         return -1;
     do {
-        if (qk_ipc_recv(&resp) != 0 || resp.sender_pid != storage_pid ||
+        if (qk_ipc_recv(&resp) != 0 || qk_reap_child_exit(&resp) || resp.sender_pid != storage_pid ||
             resp.type != MSG_DIR_REPLY)
             continue;
         char *p = (char *)resp.payload;
@@ -135,7 +135,7 @@ static void load_installed_apps(void) {
     if (qk_sys_ipc_send(storage_pid, &req) != 0)
         return;
     do {
-        if (qk_ipc_recv(&resp) != 0 || resp.sender_pid != storage_pid ||
+        if (qk_ipc_recv(&resp) != 0 || qk_reap_child_exit(&resp) || resp.sender_pid != storage_pid ||
             resp.type != MSG_DIR_REPLY)
             continue;
         char *p = (char *)resp.payload;
@@ -293,7 +293,7 @@ static bool anim_tick(void) {
     rm.data2 = WIN_W;
     rm.data3 = (uint32_t)new_h;
     qk_sys_ipc_send(comp_pid, &rm);
-    while (1) { qk_ipc_recv(&rm); if (rm.type == MSG_WIN_RESIZED) break; }
+    while (1) { qk_ipc_recv(&rm); qk_reap_child_exit(&rm); if (rm.type == MSG_WIN_RESIZED) break; }
     remap_window_buffer();
     current_win_h = new_h;
     render();
@@ -363,6 +363,7 @@ static void file_filter(void) {
 
         while (1) {
             qk_ipc_recv(&resp);
+            qk_reap_child_exit(&resp);
             if (resp.type != MSG_DIR_REPLY) continue;
             char *ptr = (char *)resp.payload;
             while (*ptr) {
@@ -731,6 +732,7 @@ int main(void) {
     qk_sys_ipc_send(comp_pid, &msg);
     while (1) {
         qk_ipc_recv(&msg);
+        qk_reap_child_exit(&msg);
         if (msg.type == MSG_WIN_CREATED) break;
     }
     win_id = (int)msg.data1;
@@ -751,6 +753,7 @@ int main(void) {
         bool dirty = false;
 
         while (qk_ipc_recv_nb(&ev) == 0) {
+            qk_reap_child_exit(&ev);
             if (ev.type == MSG_WIN_RESIZED) {
                 dirty = remap_window_buffer() || dirty;
             } else if (ev.type == MSG_KEY_EVENT) {

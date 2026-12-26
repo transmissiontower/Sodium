@@ -4,6 +4,16 @@
 #include "stdlib.h"
 #include "string.h"
 #include "user/libc/libapi.h"
+static int send_directory_reply(int pid, message_t *reply) {
+    uint32_t started = qk_get_uptime();
+    for (;;) {
+        int status = qk_sys_ipc_send(pid, reply);
+        if (status != IPC_ERR_QUEUE_FULL) return status;
+        if ((uint32_t)(qk_get_uptime() - started) >= 5000) return -1;
+        qk_yield();
+    }
+}
+
 typedef struct {
     uint16_t bytes_per_sector;
     uint8_t sectors_per_cluster;
@@ -1320,7 +1330,6 @@ static void notify_disk_changed(int disk_idx, int mounted) {
 }
 void main() {
     qk_set_proc_name(-1, "storage");
-    qk_register_as_server(QK_SERVER_STORAGE);
     uint8_t boot_buf[512];
     fat_volume_t volume;
     if (read_current_boot_sector(current_disk_idx, boot_buf, &volume) != 0) {
@@ -1495,21 +1504,21 @@ void main() {
         } else if (msg.type == MSG_DIR_REQ) {
             int req_disk = (int)msg.data3;
             if (switch_to_mounted_disk(req_disk) != 0) {
-                message_t r = {.type = MSG_DIR_REPLY, .data1 = 0};
-                qk_sys_ipc_send(msg.sender_pid, &r);
+                message_t r = {.type = MSG_DIR_REPLY, .data1 = 0, .data2 = msg.data2};
+                send_directory_reply(msg.sender_pid, &r);
             } else {
                 uint32_t cluster = msg.data1;
                 int fat16_root = (!is_fat32 && cluster == 0);
                 if (is_fat32 && cluster == 0)
                     cluster = root_cluster;
-                message_t r = {.type = MSG_DIR_REPLY};
+                message_t r = {.type = MSG_DIR_REPLY, .data2 = msg.data2};
                 int lp = 0;
                 char lb[128];
                 bzero(lb, 128);
                 char lfn_buf[64];
                 int lfn_valid = 0;
                 memset(lfn_buf, 0, 64);
-                int done = 0;
+                int done = 0, send_failed = 0;
                 /* Follow the FAT chain across all clusters of the directory */
                 uint32_t cur_cluster = cluster;
                 while (!done) {
@@ -1587,7 +1596,10 @@ void main() {
                         if (lp + ilen + 2 > 127) {
                             memcpy(r.payload, lb, 128);
                             r.data1 = 1;
-                            qk_sys_ipc_send(msg.sender_pid, &r);
+                            if (send_directory_reply(msg.sender_pid, &r) != 0) {
+                                send_failed = 1;
+                                break;
+                            }
                             lp = 0;
                             bzero(lb, 128);
                         }
@@ -1595,7 +1607,7 @@ void main() {
                         lp += ilen;
                         lb[lp++] = '\n';
                     }
-                    /* Advance to next cluster in chain (skip for FAT16 fixed root) */
+                    if (send_failed) break;
                     if (!done && !fat16_root) {
                         uint32_t next = fat_get_entry(cur_cluster);
                         uint32_t eof = is_fat32 ? 0x0FFFFFF8u : 0xFFF8u;
@@ -1609,7 +1621,7 @@ void main() {
                 }
                 memcpy(r.payload, lb, 128);
                 r.data1 = 0;
-                qk_sys_ipc_send(msg.sender_pid, &r);
+                if (!send_failed) send_directory_reply(msg.sender_pid, &r);
             }
         } else if (msg.type == MSG_FILE_MOVE) {
             int disk = (int)msg.data1;
