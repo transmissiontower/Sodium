@@ -16,9 +16,12 @@ static int sys_pipe_write(int fd, const uint8_t *buf, uint32_t len);
 static int sys_pipe_read(int fd, uint8_t *buf, uint32_t len);
 int sys_fd_set(int pid, int fd, int object, int kind);
 static int storage_server_pid = -1;
-static int compositor_server_pid = -1;
+static int display_server_pid = -1;
 static int input_server_pid = -1;
 static int ttysh_server_pid = -1;
+static int terminal_pid = -1;
+static int tty_foreground_group;
+static void tty_set_foreground(int group);
 static uint32_t kphys_list[4096];
 static int user_input_ok(const void *ptr, uint32_t size) {
     uintptr_t addr = (uintptr_t)ptr;
@@ -63,26 +66,35 @@ int sys_set_server_pid(int type, int pid) {
     if (type == 0)
         storage_server_pid = pid;
     else if (type == 1)
-        compositor_server_pid = pid;
+        display_server_pid = pid;
     else if (type == 2)
         input_server_pid = pid;
-    else if (type == 3)
+    else if (type == 3) {
         ttysh_server_pid = pid;
+        process_t *shell = k_proc_find_by_id(pid);
+        if (shell) {
+            for (int fd = 0; fd < 3; ++fd)
+                shell->fd_object[fd] = pid;
+        }
+    } else if (type == 4)
+        terminal_pid = pid;
     return 0;
 }
 int sys_get_server_pid(int type) {
     if (type == 0)
         return storage_server_pid;
     if (type == 1)
-        return compositor_server_pid;
+        return display_server_pid;
     if (type == 2)
         return input_server_pid;
     if (type == 3)
         return ttysh_server_pid;
+    if (type == 4)
+        return terminal_pid;
     return -1;
 }
 static int is_server_pid(int pid) {
-    return pid >= 0 && (pid == storage_server_pid || pid == compositor_server_pid ||
+    return pid >= 0 && (pid == storage_server_pid || pid == display_server_pid ||
                         pid == input_server_pid || pid == ttysh_server_pid);
 }
 
@@ -112,13 +124,15 @@ static void notify_child_exits(process_t *parent) {
 
 void k_notify_server_proc_exit(int pid) {
     k_shared_buffer_process_exit(pid);
+    if (pid == tty_foreground_group || pid == ttysh_server_pid)
+        tty_set_foreground(0);
     process_t *dead = k_proc_find_by_id(pid);
     if (dead && dead->parent_pid >= 0) {
         process_t *parent = k_proc_find_by_id(dead->parent_pid);
         if (parent) notify_child_exits(parent);
     }
-    if (compositor_server_pid < 0 || (dead && dead->parent_pid == compositor_server_pid)) return;
-    process_t *comp = k_proc_find_by_id(compositor_server_pid);
+    if (display_server_pid < 0 || (dead && dead->parent_pid == display_server_pid)) return;
+    process_t *comp = k_proc_find_by_id(display_server_pid);
     if (comp && comp->ipc_queue.count < IPC_QUEUE_SIZE) {
         message_t *slot = &comp->ipc_queue.messages[comp->ipc_queue.tail];
         memset(slot, 0, sizeof(message_t));
@@ -159,14 +173,19 @@ int sys_sleep(uint32_t ms) {
     block_current_process(ms);
     return 0;
 }
-int sys_spawn(void *buffer, uint32_t size) {
-    if (!buffer || size == 0)
+int sys_spawn(void *buffer, uint32_t size, uint32_t flags) {
+    if (!buffer || size == 0 || (flags &&
+        (flags != QK_SPAWN_FOREGROUND_TTY || current_process->pid != ttysh_server_pid)))
         return -1;
     if (!user_input_ok(buffer, size))
         return -1;
     process_t *proc = k_proc_spawn((uint8_t *)buffer, size);
     if (!proc)
         return -1;
+    if (flags == QK_SPAWN_FOREGROUND_TTY) {
+        proc->tty_group = proc->pid;
+        tty_set_foreground(proc->tty_group);
+    }
     return proc->pid;
 }
 static int sys_display_info(fb_info_t *user_info) {
@@ -181,7 +200,7 @@ static int sys_display_info(fb_info_t *user_info) {
 }
 
 int sys_map_fb(fb_info_t *user_info) {
-    if (current_process->pid != compositor_server_pid ||
+    if (current_process->pid != display_server_pid ||
         !user_output_ok(user_info, sizeof(fb_info_t)))
         return -1;
     uint32_t phys_base = fb_phy_addr & ~0xFFF;
@@ -217,10 +236,10 @@ int sys_map_fb(fb_info_t *user_info) {
     user_info->buffer = (void *)(uintptr_t)(USER_FB_VIRT_START + offset);
     return 0;
 }
-static void ipc_enqueue(process_t *dest, message_t *msg) {
+static void ipc_enqueue(process_t *dest, message_t *msg, int sender_pid) {
     message_t *slot = &dest->ipc_queue.messages[dest->ipc_queue.tail];
     memcpy(slot, msg, sizeof(message_t));
-    slot->sender_pid = current_process->pid;
+    slot->sender_pid = sender_pid;
     dest->ipc_queue.tail = (dest->ipc_queue.tail + 1) % IPC_QUEUE_SIZE;
     dest->ipc_queue.count++;
 }
@@ -257,7 +276,7 @@ int sys_ipc_send(int dest_pid, message_t *user_msg) {
     }
     KLOG_IPC(LOG_TRACE, "send: pid=%d→%d type=%d q=%d", current_process->pid, dest_pid,
              user_msg->type, dest->ipc_queue.count);
-    ipc_enqueue(dest, user_msg);
+    ipc_enqueue(dest, user_msg, current_process->pid);
     if (dest->ipc_wait_from == -1 &&
         (dest->state == PROCESS_IPC_WAIT || dest->state == PROCESS_BLOCKED))
         dest->state = PROCESS_READY;
@@ -291,7 +310,7 @@ int sys_ipc_send_recv(int dest_pid, message_t *send_msg, message_t *recv_msg,
     }
     KLOG_IPC(LOG_TRACE, "sendrecv: pid=%d→%d type=%d (wait reply)", current_process->pid, dest_pid,
              send_msg->type);
-    ipc_enqueue(dest, send_msg);
+    ipc_enqueue(dest, send_msg, current_process->pid);
     current_process->ipc_wait_from = dest_pid;
     current_process->ipc_reply_type = expected_type;
     current_process->ipc_reply_ready = 0;
@@ -364,22 +383,43 @@ static void tty_wake_readers(void) {
     } while (p != ready_queue);
 }
 
+static void tty_clear_input(void) {
+    tty_line_len = tty_line_pos = 0;
+    tty_line_ready = tty_eof_pending = 0;
+}
+
+static void tty_set_foreground(int group) {
+    tty_foreground_group = group;
+    tty_clear_input();
+    tty_wake_readers();
+}
+
+static int tty_has_endpoint(int fd) {
+    return ttysh_server_pid > 0 && current_process->fd_kind[fd] == FD_KIND_TTY &&
+           current_process->fd_object[fd] == ttysh_server_pid;
+}
+
+static int tty_can_read(void) {
+    return tty_has_endpoint(0) && tty_foreground_group > 0 &&
+           current_process->tty_group == tty_foreground_group;
+}
+
 int sys_tty_read(int fd, void *ubuf, uint32_t count) {
     if (fd < 0 || fd > 2 || current_process->fd_kind[fd] == 0 || (!ubuf && count)) return -1;
     if (!count) return 0;
     if (!user_output_ok(ubuf, count)) return -1;
     if (current_process->fd_kind[fd] == FD_KIND_PIPE_READ)
         return sys_pipe_read(fd, (uint8_t *)ubuf, count);
-    if (fd != 0 || current_process->fd_kind[fd] != FD_KIND_TTY) return -1;
+    if (fd != 0 || !tty_can_read()) return -1;
     while (!tty_line_ready) {
         current_process->tty_waiting = 1;
         current_process->state = PROCESS_BLOCKED;
         current_process->wake_up_time = 0;
         k_scheduler_yield();
-        if (current_process->fd_kind[fd] != FD_KIND_TTY) break;
+        if (!tty_can_read()) break;
     }
     current_process->tty_waiting = 0;
-    if (current_process->fd_kind[fd] != FD_KIND_TTY || !user_output_ok(ubuf, count))
+    if (!tty_can_read() || !user_output_ok(ubuf, count))
         return -1;
     if (tty_eof_pending && tty_line_pos == tty_line_len) {
         tty_eof_pending = 0;
@@ -403,7 +443,7 @@ int sys_tty_write(int fd, const void *ubuf, uint32_t count) {
     if (!user_input_ok(ubuf, count)) return -1;
     if (current_process->fd_kind[fd] == FD_KIND_PIPE_WRITE)
         return sys_pipe_write(fd, (const uint8_t *)ubuf, count);
-    if ((fd != 1 && fd != 2) || current_process->fd_kind[fd] != FD_KIND_TTY) return -1;
+    if ((fd != 1 && fd != 2) || !tty_has_endpoint(fd)) return -1;
     int ttysh = ttysh_server_pid;
     process_t *dest = k_proc_find_by_id(ttysh);
     if (!dest) return -1;
@@ -417,7 +457,7 @@ int sys_tty_write(int fd, const void *ubuf, uint32_t count) {
         msg.type = MSG_TTY_OUTPUT;
         msg.data1 = n;
         memcpy(msg.payload, (const uint8_t *)ubuf + done, n);
-        ipc_enqueue(dest, &msg);
+        ipc_enqueue(dest, &msg, 0);
         if (dest->state == PROCESS_IPC_WAIT || dest->state == PROCESS_BLOCKED)
             dest->state = PROCESS_READY;
         done += n;
@@ -427,7 +467,8 @@ int sys_tty_write(int fd, const void *ubuf, uint32_t count) {
 
 int sys_tty_input(int ch) {
     if (current_process->pid != ttysh_server_pid || ch < 0 || ch > 255) return -1;
-    if (ch == 3) { tty_line_len = tty_line_pos = 0; tty_line_ready = tty_eof_pending = 0; return 0; }
+    if (ch == 3) { tty_clear_input(); return 0; }
+    if (tty_foreground_group <= 0) return -1;
     if (tty_line_ready) return -1;
     if (ch == '\b' || ch == 127) {
         if (tty_line_len && tty_line[tty_line_len - 1] != '\n') tty_line_len--;
@@ -598,18 +639,18 @@ uint32_t sys_map_phys_list(uint32_t *phys_pages, uint32_t count) {
     return virt_start;
 }
 static uint32_t sys_map_shared_buffer(int src_pid, uint32_t src_virt, uint32_t size) {
-    if (src_pid != compositor_server_pid)
+    if (src_pid != display_server_pid)
         return 0;
     return k_shared_buffer_map(current_process, k_proc_find_by_id(src_pid), src_virt, size);
 }
 static int sys_grant_shared_buffer(int dest_pid, uint32_t src_virt, uint32_t size,
                                  uint32_t buffer_id) {
-    if (current_process->pid != compositor_server_pid)
+    if (current_process->pid != display_server_pid)
         return -1;
     return k_shared_buffer_grant(current_process, dest_pid, buffer_id, src_virt, size);
 }
 static int sys_retire_shared_buffer(uint32_t src_virt) {
-    if (current_process->pid != compositor_server_pid)
+    if (current_process->pid != display_server_pid)
         return -1;
     return k_shared_buffer_retire(current_process, src_virt);
 }
@@ -787,7 +828,8 @@ int sys_fd_set(int pid, int fd, int object, int kind) {
     process_t *target = k_proc_find_by_id(pid);
     if (!target || target->parent_pid != current_process->pid) return -1;
     if (kind == FD_KIND_TTY) {
-        if (object != 0) return -1;
+        if (object != 0 || !tty_has_endpoint(fd)) return -1;
+        object = ttysh_server_pid;
     } else if (kind == FD_KIND_PIPE_READ || kind == FD_KIND_PIPE_WRITE) {
         if (object < 1 || object > MAX_PIPES || !k_pipes[object - 1].id ||
             !pipe_can_bind(object, kind)) return -1;
@@ -969,9 +1011,9 @@ long k_syscall_dispatch_aarch64(unsigned long number, uintptr_t arg0, uintptr_t 
             return -1;
         return sys_sleep(arg0);
     case QK_SYS_SPAWN:
-        if (arg1 > UINT32_MAX)
+        if (arg1 > UINT32_MAX || arg2 > UINT32_MAX)
             return -1;
-        return sys_spawn((void *)arg0, arg1);
+        return sys_spawn((void *)arg0, arg1, arg2);
     case QK_SYS_MAP_FRAMEBUFFER:
         return sys_map_fb((fb_info_t *)arg0);
     case QK_SYS_DISPLAY_INFO:
@@ -1051,7 +1093,7 @@ long k_syscall_dispatch_aarch64(unsigned long number, uintptr_t arg0, uintptr_t 
             return -1;
         return sys_retire_shared_buffer((uint32_t)arg0);
     case QK_SYS_SHARED_BUFFER_INSTALLED:
-        if (current_process->pid != compositor_server_pid || arg1 > UINT32_MAX ||
+        if (current_process->pid != display_server_pid || arg1 > UINT32_MAX ||
             arg2 > UINT32_MAX)
             return -1;
         return k_shared_buffer_installed(current_process, (int)arg0, (uint32_t)arg1, (uint32_t)arg2);
@@ -1074,7 +1116,7 @@ long k_syscall_dispatch_aarch64(unsigned long number, uintptr_t arg0, uintptr_t 
     case QK_SYS_SIGNAL_SEND:
         return sys_signal_send((int)arg0, (int)arg1);
     case QK_SYS_GPU_FLUSH:
-        return current_process->pid == compositor_server_pid ? virtio_gpu_flush() : -1;
+        return current_process->pid == display_server_pid ? virtio_gpu_flush() : -1;
     case QK_SYS_READ:
         if (arg2 > UINT32_MAX)
             return -1;

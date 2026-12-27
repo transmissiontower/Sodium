@@ -27,6 +27,9 @@ void qk_yield(void) {
 int qk_spawn(void *buffer, uint32_t size) {
     return syscall(QK_SYS_SPAWN, (long)buffer, (long)size, 0);
 }
+int qk_spawn_foreground(void *buffer, uint32_t size) {
+    return syscall(QK_SYS_SPAWN, (long)buffer, (long)size, QK_SPAWN_FOREGROUND_TTY);
+}
 int qk_get_server_pid(qk_server_type_t type) {
     return syscall(QK_SYS_GET_SERVER_PID, (int)type, 0, 0);
 }
@@ -42,7 +45,7 @@ int qk_win_create(int compositor, uint32_t width, uint32_t height, const char *t
     message_t request = {.type = MSG_WIN_CREATE, .data1 = width, .data2 = height};
     message_t reply = {.type = MSG_WIN_CREATED};
     strncpy((char *)request.payload, title, sizeof(request.payload) - 1);
-    if (syscall(QK_SYS_IPC_SEND_RECV_TYPE, compositor, (long)&request, (long)&reply) != 0 ||
+    if (qk_ipc_send_recv_type(compositor, &request, &reply) != 0 ||
         reply.type != MSG_WIN_CREATED || reply.data1 == 0)
         return -1;
     return (int)reply.data1;
@@ -61,6 +64,9 @@ int qk_ipc_recv(message_t *m) {
 }
 int qk_ipc_send_recv(int pid, message_t *msg, message_t *reply) {
     return syscall(QK_SYS_IPC_SEND_RECV, pid, (long)msg, (long)reply);
+}
+int qk_ipc_send_recv_type(int pid, message_t *msg, message_t *reply) {
+    return syscall(QK_SYS_IPC_SEND_RECV_TYPE, pid, (long)msg, (long)reply);
 }
 int qk_sbrk(uint32_t size) {
     return syscall(QK_SYS_SBRK, (long)size, 0, 0);
@@ -123,7 +129,7 @@ void *qk_win_map_buffer(int comp_pid, int win_id, int *w_out, int *h_out) {
     msg.type = MSG_WIN_MAP_BUFFER;
     msg.data1 = (uint32_t)win_id;
     reply.type = MSG_WIN_BUFFER_INFO;
-    if (syscall(QK_SYS_IPC_SEND_RECV_TYPE, comp_pid, (long)&msg, (long)&reply) != 0)
+    if (qk_ipc_send_recv_type(comp_pid, &msg, &reply) != 0)
         return 0;
     if (reply.type != MSG_WIN_BUFFER_INFO || reply.data1 == 0)
         return 0;

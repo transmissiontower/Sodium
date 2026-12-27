@@ -55,6 +55,8 @@ typedef enum {
     QK_SYS_IPC_SEND_RECV_TYPE = 96,
 } qk_syscall_t;
 
+#define QK_SPAWN_FOREGROUND_TTY 1u
+
 /* Grants identify page-exclusive shared storage independently of its address. */
 typedef struct {
     int dest_pid;

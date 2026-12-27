@@ -357,7 +357,7 @@ static int start_binary_in_dir(const char *name, const char *args,
         return -1;
     }
 
-    int pid = qk_spawn(binary, size);
+    int pid = launch_input_pipe < 0 ? qk_spawn_foreground(binary, size) : qk_spawn(binary, size);
     free(binary);
     if (pid < 0) return -1;
     if ((launch_input_pipe >= 0 &&
@@ -597,9 +597,11 @@ static void start_home(void) {
 int main(void) {
     storage_pid = qk_get_server_pid(QK_SERVER_STORAGE);
     qk_set_proc_name(-1, "reactty");
+    int terminal_pid = qk_get_server_pid(QK_SERVER_TERMINAL);
     while (master_pid < 0) {
         message_t msg; qk_ipc_recv(&msg);
-        if (msg.type == MSG_TERM_ATTACH) master_pid = (int)msg.data1;
+        if (msg.type == MSG_TERM_ATTACH && terminal_pid > 0 && msg.sender_pid == terminal_pid)
+            master_pid = msg.sender_pid;
     }
     start_home();
     qk_setenv("PATH=/BIN"); qk_setenv("SHELL=reactty");
@@ -613,7 +615,8 @@ int main(void) {
             qk_sys_ipc_send(master_pid, &msg);
             continue;
         }
-        if (msg.type == MSG_TTY_OUTPUT) {
+        if (msg.type == MSG_TTY_OUTPUT && msg.sender_pid == 0 &&
+            msg.data1 > 0 && msg.data1 <= sizeof(msg.payload)) {
             msg.type = MSG_WIN_PRINT;
             qk_sys_ipc_send(master_pid, &msg);
             continue;
@@ -642,7 +645,8 @@ int main(void) {
             }
             continue;
         }
-        if (msg.type != MSG_KEY_EVENT || ((Event *)msg.payload)->type != EVENT_KEY_PRESS)
+        if (msg.sender_pid != master_pid || msg.type != MSG_KEY_EVENT ||
+            ((Event *)msg.payload)->type != EVENT_KEY_PRESS)
             continue;
         uint32_t code = msg.data1;
         bool ctrl = (msg.data2 & KEY_MOD_CTRL) != 0;

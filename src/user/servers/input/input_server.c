@@ -33,25 +33,25 @@ static uint32_t keyboard_modifiers(void) {
     return modifiers;
 }
 
-static void send_key(int compositor, uint16_t code, EventType type, uint32_t modifiers) {
+static void send_key(int display_pid, uint16_t code, EventType type, uint32_t modifiers) {
     message_t msg = {.type = MSG_KEY_EVENT, .data1 = code, .data2 = modifiers};
     Event *event = (Event *)msg.payload;
     *event = (Event){.type = type, .key = code};
-    qk_sys_ipc_send(compositor, &msg);
+    qk_sys_ipc_send(display_pid, &msg);
 }
 
-static void send_mouse(int compositor, EventType type, uint8_t button, int32_t scroll) {
+static void send_mouse(int display_pid, EventType type, uint8_t button, int32_t scroll) {
     message_t msg = {.type = MSG_MOUSE_EVENT, .data1 = type, .data2 = mouse_x, .data3 = mouse_y};
     Event *event = (Event *)msg.payload;
     *event = (Event){.type = type, .x = mouse_x, .y = mouse_y, .button = button, .scroll = scroll};
-    qk_sys_ipc_send(compositor, &msg);
+    qk_sys_ipc_send(display_pid, &msg);
 }
 
-static void flush_motion(int compositor) {
+static void flush_motion(int display_pid) {
     if (move_pending) {
         uint8_t buttons = (held_keys[BTN_LEFT] ? 1 : 0) | (held_keys[BTN_RIGHT] ? 2 : 0) |
                           (held_keys[BTN_MIDDLE] ? 4 : 0);
-        send_mouse(compositor, EVENT_MOUSE_MOVE, buttons, 0);
+        send_mouse(display_pid, EVENT_MOUSE_MOVE, buttons, 0);
         move_pending = false;
     }
 }
@@ -64,40 +64,40 @@ static int bounded_position(int64_t value, int size) {
     return (int)value;
 }
 
-static void handle_key(int compositor, uint16_t code, int32_t value) {
+static void handle_key(int display_pid, uint16_t code, int32_t value) {
     if (code == 0 || code > KEY_MAX || value < 0 || value > 2)
         return;
     if (code >= BTN_LEFT && code <= BTN_MIDDLE) {
         if (value == 2)
             return;
         static const uint8_t buttons[] = {MOUSE_BTN_LEFT, MOUSE_BTN_RIGHT, MOUSE_BTN_MIDDLE};
-        flush_motion(compositor);
+        flush_motion(display_pid);
         held_keys[code] = value != 0;
-        send_mouse(compositor, value ? EVENT_MOUSE_DOWN : EVENT_MOUSE_UP, buttons[code - BTN_LEFT], 0);
+        send_mouse(display_pid, value ? EVENT_MOUSE_DOWN : EVENT_MOUSE_UP, buttons[code - BTN_LEFT], 0);
     } else {
         held_keys[code] = value != 0;
         if (code == KEY_CAPSLOCK && value == 1)
             caps_lock = !caps_lock;
-        send_key(compositor, code, value ? EVENT_KEY_PRESS : EVENT_KEY_RELEASE, keyboard_modifiers());
+        send_key(display_pid, code, value ? EVENT_KEY_PRESS : EVENT_KEY_RELEASE, keyboard_modifiers());
     }
 }
 
-static void handle_input(int compositor, const input_event_t *input) {
+static void handle_input(int display_pid, const input_event_t *input) {
     int old_x = mouse_x;
     int old_y = mouse_y;
     switch (input->type) {
     case EV_SYN:
         if (input->code == SYN_REPORT)
-            flush_motion(compositor);
+            flush_motion(display_pid);
         if (input->code == SYN_DROPPED) {
             for (unsigned code = 1; code <= KEY_MAX; code++) {
                 if (held_keys[code])
-                    handle_key(compositor, code, 0);
+                    handle_key(display_pid, code, 0);
             }
         }
         break;
     case EV_KEY:
-        handle_key(compositor, input->code, input->value);
+        handle_key(display_pid, input->code, input->value);
         break;
     case EV_REL:
         if (input->code == REL_X)
@@ -105,8 +105,8 @@ static void handle_input(int compositor, const input_event_t *input) {
         else if (input->code == REL_Y)
             mouse_y = bounded_position(mouse_y + (int64_t)input->value * MOUSE_SPEED_MULTIPLIER, screen_h);
         else if (input->code == REL_WHEEL) {
-            flush_motion(compositor);
-            send_mouse(compositor, EVENT_MOUSE_SCROLL, 0, input->value);
+            flush_motion(display_pid);
+            send_mouse(display_pid, EVENT_MOUSE_SCROLL, 0, input->value);
         }
         break;
     case EV_ABS:
@@ -120,7 +120,7 @@ static void handle_input(int compositor, const input_event_t *input) {
         move_pending = true;
 }
 
-static void process_injected_events(int compositor) {
+static void process_injected_events(int display_pid) {
     message_t msg;
     while (qk_ipc_recv_nb(&msg) == 0) {
         if (msg.type != MSG_INPUT_INJECT)
@@ -130,7 +130,7 @@ static void process_injected_events(int compositor) {
             event->key > 0 && event->key <= KEY_MAX) {
             msg.data1 = event->key;
             msg.data3 = (uint32_t)msg.sender_pid;
-            qk_sys_ipc_send(compositor, &msg);
+            qk_sys_ipc_send(display_pid, &msg);
         }
     }
 }
@@ -138,16 +138,16 @@ static void process_injected_events(int compositor) {
 void main(void) {
     init_mouse_state();
     for (;;) {
-        int compositor = qk_get_server_pid(QK_SERVER_COMPOSITOR);
-        if (compositor < 0) {
+        int display_pid = qk_get_server_pid(QK_SERVER_DISPLAY);
+        if (display_pid < 0) {
             qk_sleep(10);
             continue;
         }
-        process_injected_events(compositor);
+        process_injected_events(display_pid);
         input_event_t events[INPUT_READ_MAX];
         int count = qk_input_read(events, INPUT_READ_MAX);
         for (int i = 0; i < count; i++)
-            handle_input(compositor, &events[i]);
+            handle_input(display_pid, &events[i]);
         if (count < INPUT_READ_MAX)
             qk_sleep(10);
         else

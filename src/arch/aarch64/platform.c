@@ -12,7 +12,7 @@ extern uint32_t _kernel_end;
 extern uint8_t _mod_storage_server_start[], _mod_storage_server_end[];
 extern uint8_t _mod_input_server_start[], _mod_input_server_end[];
 extern uint8_t _mod_time_server_start[], _mod_time_server_end[];
-extern uint8_t _mod_comp_start[], _mod_comp_end[];
+extern uint8_t _mod_display_start[], _mod_display_end[];
 extern uint8_t _mod_terminal_start[], _mod_terminal_end[];
 extern uint8_t _mod_ttysh_start[], _mod_ttysh_end[];
 extern uint8_t _mod_init_start[], _mod_init_end[];
@@ -30,9 +30,9 @@ static const boot_module_t boot_modules[] = {
     {"storage_server", _mod_storage_server_start, _mod_storage_server_end, 0},
     {"input_server", _mod_input_server_start, _mod_input_server_end, 2},
     {"time_server", _mod_time_server_start, _mod_time_server_end, -1},
-    {"comp", _mod_comp_start, _mod_comp_end, 1},
+    {"display_server", _mod_display_start, _mod_display_end, 1},
     {"ttysh", _mod_ttysh_start, _mod_ttysh_end, 3},
-    {"terminal", _mod_terminal_start, _mod_terminal_end, -1},
+    {"terminal", _mod_terminal_start, _mod_terminal_end, 4},
     {"init", _mod_init_start, _mod_init_end, -1},
 };
 

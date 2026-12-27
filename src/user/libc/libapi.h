@@ -19,9 +19,11 @@ typedef struct {
 } qk_time_t;
 typedef enum {
     QK_SERVER_STORAGE = 0,
-    QK_SERVER_COMPOSITOR = 1,
+    QK_SERVER_DISPLAY = 1,
+    QK_SERVER_COMPOSITOR = QK_SERVER_DISPLAY,
     QK_SERVER_INPUT = 2,
-    QK_SERVER_TTYSH = 3
+    QK_SERVER_TTYSH = 3,
+    QK_SERVER_TERMINAL = 4
 } qk_server_type_t;
 
 void qk_sys_exit(int code);
@@ -29,6 +31,7 @@ void qk_sleep(uint32_t ms);
 void qk_yield(void);
 uint32_t qk_get_uptime();
 int qk_spawn(void *buffer, uint32_t size);
+int qk_spawn_foreground(void *buffer, uint32_t size);
 int qk_get_server_pid(qk_server_type_t type);
 int qk_map_framebuffer(fb_info_t *info);
 int qk_display_info(fb_info_t *info);
@@ -38,6 +41,7 @@ int qk_sys_ipc_send(int dest_pid, message_t *msg);
 int qk_ipc_recv(message_t *msg);
 int qk_ipc_recv_nb(message_t *msg);
 int qk_ipc_send_recv(int dest_pid, message_t *msg, message_t *reply);
+int qk_ipc_send_recv_type(int dest_pid, message_t *msg, message_t *reply);
 int qk_sbrk(uint32_t size);
 int qk_sys_kill(int pid);
 int qk_get_procs(process_info_t *out, int max);

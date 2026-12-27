@@ -18,11 +18,11 @@ _mod_time_server_start:
 .incbin "build_aarch64_user/time_server.elf"
 _mod_time_server_end:
 
-.global _mod_comp_start
-.global _mod_comp_end
-_mod_comp_start:
-.incbin "build_aarch64_user/compositor.elf"
-_mod_comp_end:
+.global _mod_display_start
+.global _mod_display_end
+_mod_display_start:
+.incbin "build_aarch64_user/display_server.elf"
+_mod_display_end:
 
 .global _mod_terminal_start
 .global _mod_terminal_end

@@ -36,6 +36,7 @@ typedef struct process {
     int waitpid_target;
     process_exit_t *exit_record, *exited_children;
     int tty_waiting;
+    int tty_group;
     int pipe_wait_id;
     uint8_t fd_kind[3];
     int fd_object[3];

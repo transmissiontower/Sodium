@@ -209,18 +209,11 @@ static void clip_set(const char *text, int len) {
     qk_sys_ipc_send(comp_pid, &m);
 }
 static int clip_get(char *out, int max) {
-    message_t m, r;
-    memset(&m, 0, sizeof(m));
-    m.type = MSG_CLIP_GET;
-    qk_sys_ipc_send(comp_pid, &m);
-    while (1) {
-        qk_ipc_recv(&r);
-        if (r.type == MSG_CLIP_DATA)
-            break;
-    }
-    int len = (int)r.data1;
-    if (len > max - 1)
-        len = max - 1;
+    message_t m = {.type = MSG_CLIP_GET};
+    message_t r = {.type = MSG_CLIP_DATA};
+    if (qk_ipc_send_recv_type(comp_pid, &m, &r) != 0 || r.type != MSG_CLIP_DATA)
+        return 0;
+    int len = r.data1 < (uint32_t)max ? (int)r.data1 : max - 1;
     if (len > 0)
         memcpy(out, r.payload, len);
     out[len] = 0;
@@ -403,7 +396,6 @@ static int attach_ttysh_service(void) {
     message_t attach;
     memset(&attach, 0, sizeof(attach));
     attach.type = MSG_TERM_ATTACH;
-    attach.data1 = (uint32_t)qk_getpid();
     return qk_sys_ipc_send(shell_pid, &attach) == 0 ? shell_pid : -1;
 }
 
@@ -421,7 +413,7 @@ static void term_paste_to_ttysh(int tpid, const char *text, int len) {
 }
 
 int main(void) {
-    comp_pid = qk_get_server_pid(QK_SERVER_COMPOSITOR);
+    comp_pid = qk_get_server_pid(QK_SERVER_DISPLAY);
     if (comp_pid < 0)
         return 1;
 
@@ -461,7 +453,8 @@ int main(void) {
             if (len) {
                 for (uint32_t i = 0; i < len; i++) term_put((char)msg.payload[i]);
             } else {
-                term_put_str((const char *)msg.payload);
+                for (uint32_t i = 0; i < sizeof(msg.payload) && msg.payload[i]; ++i)
+                    term_put((char)msg.payload[i]);
             }
             scroll_up = 0;
             sel_line0 = -1;
@@ -477,7 +470,7 @@ int main(void) {
             continue;
         }
 
-        if (msg.type == MSG_WIN_RESIZED) {
+        if (msg.sender_pid == comp_pid && msg.type == MSG_WIN_RESIZED) {
             uint32_t *ng = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
             if (ng)
                 gfx = ng;
@@ -485,7 +478,7 @@ int main(void) {
             continue;
         }
 
-        if (msg.type == MSG_MOUSE_EVENT) {
+        if (msg.sender_pid == comp_pid && msg.type == MSG_MOUSE_EVENT) {
             Event *ev = (Event *)msg.payload;
             int mx = ev->x, my = ev->y - TITLE_BAR_HEIGHT;
             if (ev->type == EVENT_MOUSE_SCROLL) {
@@ -516,7 +509,7 @@ int main(void) {
             continue;
         }
 
-        if (msg.type != MSG_KEY_EVENT)
+        if (msg.sender_pid != comp_pid || msg.type != MSG_KEY_EVENT)
             continue;
 
         if (((Event *)msg.payload)->type != EVENT_KEY_PRESS)

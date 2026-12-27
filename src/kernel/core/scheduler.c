@@ -367,6 +367,7 @@ process_t *k_proc_spawn(uint8_t *code, uint32_t size) {
     proc->ipc_reply_ready = 0;
     proc->exit_code = 0;
     proc->waitpid_target = -1;
+    proc->tty_group = current_process ? current_process->tty_group : 0;
     for (int i = 0; i < 3; i++) {
         proc->fd_kind[i] = current_process ? current_process->fd_kind[i] : FD_KIND_TTY;
         proc->fd_object[i] = current_process ? current_process->fd_object[i] : 0;
