@@ -2,6 +2,44 @@
 #include "user/libc/libapi.h"
 #include "stdlib.h"
 #include "kernel/lib/math.h"
+
+/* Reuse power-of-two blocks: libc free is a no-op, but stb frees scratch buffers. */
+typedef struct font_block {
+    struct font_block *next;
+    uint32_t bucket;
+} __attribute__((aligned(16))) font_block_t;
+
+#define FONT_ALLOC_BUCKETS 28
+static font_block_t *font_free_blocks[FONT_ALLOC_BUCKETS];
+
+static void *font_alloc(uint32_t size) {
+    uint32_t capacity = 16;
+    uint32_t bucket = 0;
+    while (capacity < size && bucket + 1 < FONT_ALLOC_BUCKETS) {
+        capacity *= 2;
+        ++bucket;
+    }
+    if (capacity < size || capacity > UINT32_MAX - sizeof(font_block_t))
+        return 0;
+    font_block_t *block = font_free_blocks[bucket];
+    if (block)
+        font_free_blocks[bucket] = block->next;
+    else
+        block = malloc(sizeof(*block) + capacity);
+    if (!block)
+        return 0;
+    block->bucket = bucket;
+    return block + 1;
+}
+
+static void font_free(void *ptr) {
+    if (!ptr)
+        return;
+    font_block_t *block = (font_block_t *)ptr - 1;
+    block->next = font_free_blocks[block->bucket];
+    font_free_blocks[block->bucket] = block;
+}
+
 static double stb_ceil(double x) {
     int i = (int)x;
     return (double)i + (x > (double)i ? 1.0 : 0.0);
@@ -18,8 +56,8 @@ static double stb_acos(double x) {
 #define STBTT_acos(x) stb_acos((double)(x))
 #define STBTT_fabs(x) fabs((double)(x))
 #define STBTT_assert(x) ((void)0)
-#define STBTT_malloc(x, u) malloc(x)
-#define STBTT_free(x, u) free(x)
+#define STBTT_malloc(x, u) font_alloc(x)
+#define STBTT_free(x, u) font_free(x)
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "third_party/stb/stb_truetype.h"
 
@@ -43,27 +81,28 @@ static AtlasFont g_icon_marker;
 typedef struct {
     uint8_t *bm;
     int w, h, xoff, yoff, adv;
+    int size;
 } CGlyph;
 static CGlyph g_cache[CACHE_SZ];
-static int g_cache_sz_used = DEFAULT_SIZE;
 
 static CGlyph *glyph_get(uint32_t cp, int size) {
     float sc = stbtt_ScaleForPixelHeight(&g_ttf, (float)size);
     if (cp < CACHE_SZ) {
         CGlyph *cg = &g_cache[cp];
-        if (!cg->bm || g_cache_sz_used != size) {
-            if (cg->bm)
-                free(cg->bm);
+        if (cg->size != size) {
+            font_free(cg->bm);
             cg->bm = stbtt_GetCodepointBitmap(&g_ttf, 0, sc, (int)cp, &cg->w, &cg->h, &cg->xoff,
                                               &cg->yoff);
             int adv, lsb;
             stbtt_GetCodepointHMetrics(&g_ttf, (int)cp, &adv, &lsb);
             cg->adv = (int)(adv * sc + 0.5f);
+            cg->size = size;
         }
         return cg;
     }
 
     static CGlyph tmp;
+    font_free(tmp.bm);
     float sc2 = stbtt_ScaleForPixelHeight(&g_ttf, (float)size);
     tmp.bm =
         stbtt_GetCodepointBitmap(&g_ttf, 0, sc2, (int)cp, &tmp.w, &tmp.h, &tmp.xoff, &tmp.yoff);
@@ -95,7 +134,10 @@ static void ttf_init(uint8_t *data) {
     user_font->count = 0;
     user_font->glyphs = 0;
     user_font->bitmap = 0;
-    g_cache_sz_used = DEFAULT_SIZE;
+    for (int i = 0; i < CACHE_SZ; ++i) {
+        font_free(g_cache[i].bm);
+        g_cache[i] = (CGlyph){0};
+    }
 }
 
 void font_atlas_init(uint8_t *raw_data) {
@@ -299,7 +341,9 @@ int draw_codepoint_vector(gfx_context_t *ctx, int x, int y, uint32_t cp, uint32_
     y -= TEXT_Y_OFFSET;
     if (g_ttf_ready) {
         CGlyph *cg = glyph_get(cp, DEFAULT_SIZE);
-        if (!cg || !cg->bm)
+        if (!cg)
+            return x;
+        if (!cg->bm)
             return x + cg->adv;
         uint8_t r = (color >> 16) & 0xFF;
         uint8_t g2 = (color >> 8) & 0xFF;
@@ -396,11 +440,11 @@ void draw_icon_sized(gfx_context_t *ctx, AtlasFont *atlas, int x, int y, uint32_
         uint8_t *bitmap = stbtt_GetCodepointBitmap(&g_icon_ttf, 0, scale, (int)icon_id, &width,
                                                    &height, &xoff, &yoff);
         if (!bitmap || width <= 0 || height <= 0) {
-            free(bitmap);
+            font_free(bitmap);
             return;
         }
         entry = &g_icon_cache[g_icon_cache_next++ % ICON_GLYPH_CACHE_SIZE];
-        free(entry->bitmap);
+        font_free(entry->bitmap);
         entry->codepoint = icon_id;
         entry->size = size;
         entry->width = width;

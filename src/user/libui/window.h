@@ -66,7 +66,7 @@ void drag_start(uint32_t data_type, const void *data, uint32_t len);
 Window *window_create(int owner_pid, int x, int y, int w, int h, const char *title);
 void close_window(Window *win);
 void draw_windows(gfx_context_t *ctx);
-void window_event_handle(Event e);
+int window_event_handle(Event e);
 void window_print(Window *win, const char *str);
 void window_clear(Window *win);
 void to_front(Window *win);

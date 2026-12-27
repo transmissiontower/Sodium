@@ -311,7 +311,7 @@ static void fill_rect(int x, int y, int w, int h, uint32_t c) {
 }
 
 static int draw_colored_line(int x, int y, const char *str, const uint8_t *cols, int len) {
-    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
     for (int i = 0; i < len && str[i]; i++) {
         uint32_t color = ansi_pal[cols[i] & 0xF];
         x = draw_codepoint_vector(&ctx, x, y, (uint8_t)str[i], color);
@@ -361,7 +361,7 @@ static void term_render(void) {
         int c0, c1;
         sel_cols_for_line(i, len, &c0, &c1);
         if (c0 >= 0) {
-            gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+            gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
             int x = PAD_X;
             for (int ci = 0; ci < len && lbuf[idx][ci]; ci++) {
                 int cw = get_char_width(lbuf[idx][ci]);
@@ -432,19 +432,10 @@ int main(void) {
         cell_h = 18;
 
     message_t msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.type = MSG_WIN_CREATE;
-    msg.data1 = 800;
-    msg.data2 = 520;
-    strncpy((char *)msg.payload, "Terminal", 63);
-    qk_sys_ipc_send(comp_pid, &msg);
-    while (1) {
-        qk_ipc_recv(&msg);
-        if (msg.type == MSG_WIN_CREATED)
-            break;
-    }
-    win_id = (int)msg.data1;
+    win_id = qk_win_create(comp_pid, 800, 520, "Terminal");
+    if (win_id < 0) return 1;
     gfx = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
+    if (!gfx) return 1;
 
     qk_set_proc_name(-1, "terminal");
 

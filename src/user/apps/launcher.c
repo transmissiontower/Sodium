@@ -244,62 +244,6 @@ static bool try_calc(void) {
     else        int_to_str((int)r, calc_result, 10);
     return true;
 }
-static int      current_win_h  = SEARCH_H;
-static int      anim_from_h    = SEARCH_H;
-static int      anim_to_h      = SEARCH_H;
-static uint32_t anim_start_ms  = 0;
-static bool     animating      = false;
-#define ANIM_MS 120u
-
-static int desired_win_h(void) {
-    int n = file_mode ? nfile_results : calc_mode ? 1 : nresults;
-    if (qlen == 0 || n == 0) return SEARCH_H;
-    int h = SEARCH_H + 12 + n * ITEM_H;
-    if (h > WIN_H) h = WIN_H;
-    return h;
-}
-
-static void maybe_resize(void) {
-    int want = desired_win_h();
-    if (want == anim_to_h) return;
-    anim_from_h   = current_win_h;
-    anim_to_h     = want;
-    anim_start_ms = qk_get_uptime();
-    animating     = true;
-}
-
-static void render(void);
-
-static bool anim_tick(void) {
-    if (!animating) return false;
-    uint32_t elapsed = qk_get_uptime() - anim_start_ms;
-    if (elapsed > ANIM_MS) elapsed = ANIM_MS;
-
-
-    uint32_t t    = elapsed * 256u / ANIM_MS;
-    uint32_t ease = t * (512u - t) / 256u;
-    int new_h = anim_from_h + (int)((anim_to_h - anim_from_h) * (int)ease / 256);
-
-    if (elapsed >= ANIM_MS) {
-        new_h     = anim_to_h;
-        animating = false;
-    }
-
-    if (new_h == current_win_h) return false;
-
-    message_t rm; memset(&rm, 0, sizeof(rm));
-    rm.type  = MSG_WIN_RESIZE;
-    rm.data1 = (uint32_t)win_id;
-    rm.data2 = WIN_W;
-    rm.data3 = (uint32_t)new_h;
-    qk_sys_ipc_send(comp_pid, &rm);
-    while (1) { qk_ipc_recv(&rm); qk_reap_child_exit(&rm); if (rm.type == MSG_WIN_RESIZED) break; }
-    remap_window_buffer();
-    current_win_h = new_h;
-    render();
-    return false;
-}
-
 static bool icontains(const char *hay, const char *needle) {
     if (!needle[0]) return true;
     for (int i = 0; hay[i]; i++) {
@@ -424,18 +368,18 @@ static void fill(int x, int y, int w, int h, uint32_t c) {
 }
 
 static void fill_rd(int x, int y, int w, int h, int r, uint32_t c) {
-    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
     gfx_rect_rounded_fill(&ctx, x, y, w, h, r, c);
 }
 
 static void dstr(int x, int y, const char *s, uint32_t c) {
-    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
     draw_string_vector(&ctx, x, y + 15, s, c);
 }
 
 static void dicon(int x, int y, uint32_t id, uint32_t c) {
     if (!gui_icons) return;
-    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
     draw_icon_sized(&ctx, gui_icons, x, y, id, c, ICON_SZ);
 }
 
@@ -454,7 +398,7 @@ static void render(void) {
     int ic_cy = SEARCH_H / 2;
     fill_rd(ic_cx - ic_r, ic_cy - ic_r, ic_r * 2, ic_r * 2, ic_r, 0xFF383838u);
     {
-        gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+        gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
         draw_icon_sized(&ctx, gui_icons, ic_cx - 7, ic_cy - 7,
                         ICON_SEARCH, 0xFFD7D7D7u, 14);
     }
@@ -722,26 +666,13 @@ int main(void) {
     icon_font_load_from_disk("/SYS/DAT/LUCIDE.TTF");
 
 
-    message_t msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.type  = MSG_WIN_CREATE;
-    msg.data1 = WIN_W;
-    msg.data2 = SEARCH_H;
-    msg.data3 = WIN_FLAG_NO_DECOR;
-    strncpy((char *)msg.payload, "Launcher", 63);
-    qk_sys_ipc_send(comp_pid, &msg);
-    while (1) {
-        qk_ipc_recv(&msg);
-        qk_reap_child_exit(&msg);
-        if (msg.type == MSG_WIN_CREATED) break;
-    }
-    win_id = (int)msg.data1;
+    win_id = qk_win_create(comp_pid, WIN_W, WIN_H + TITLE_BAR_HEIGHT, "Launcher");
+    if (win_id < 0) return 1;
 
     gfx = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
     if (!gfx) return 1;
 
     filter();
-    maybe_resize();
     render();
 
     bool     last_cursor = false;
@@ -765,7 +696,7 @@ int main(void) {
                         if (qlen > 0) {
                             qlen = 0; query[0] = 0;
                             file_mode = false; calc_mode = false;
-                            filter(); maybe_resize(); dirty = true;
+                            filter(); dirty = true;
                         } else {
                             qk_sys_exit(0);
                         }
@@ -785,7 +716,6 @@ int main(void) {
                             bool new_fm = (qlen > 0 && query[0] == '!');
                             if (new_fm != file_mode) { file_mode = new_fm; sel = 0; scroll = 0; }
                             if (file_mode) file_filter(); else filter();
-                            maybe_resize();
                             dirty = true;
                         }
                     } else {
@@ -796,7 +726,6 @@ int main(void) {
                             bool new_fm = (query[0] == '!');
                             if (new_fm != file_mode) { file_mode = new_fm; sel = 0; scroll = 0; }
                             if (file_mode) file_filter(); else filter();
-                            maybe_resize();
                             dirty = true;
                         }
                     }
@@ -829,12 +758,6 @@ int main(void) {
         bool     frame_due = (now - last_frame) >= FRAME_MS;
 
 
-        if (animating && frame_due) {
-            anim_tick();
-            last_frame = now;
-        }
-
-
         bool cursor_on = (now % 1000u) < 500u;
         if (cursor_on != last_cursor) {
             last_cursor = cursor_on;
@@ -844,7 +767,7 @@ int main(void) {
         if (dirty && frame_due) {
             render();
             last_frame = now;
-        } else if (!dirty && !animating) {
+        } else if (!dirty) {
             qk_yield();
         }
     }

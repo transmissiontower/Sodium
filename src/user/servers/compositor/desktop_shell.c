@@ -10,9 +10,11 @@
 void desktop_shell_dim(gfx_context_t *ctx, uint32_t color, uint8_t alpha) {
     if (!alpha)
         return;
-    uint32_t pixels = ctx->width * ctx->height;
-    for (uint32_t i = 0; i < pixels; ++i)
-        ctx->buffer[i] = gfx_blend_colors(color, ctx->buffer[i], alpha);
+    for (uint32_t y = 0; y < ctx->height; ++y) {
+        uint32_t *row = (uint32_t *)((uint8_t *)ctx->buffer + y * ctx->pitch);
+        for (uint32_t x = 0; x < ctx->width; ++x)
+            row[x] = gfx_blend_colors(color, row[x], alpha);
+    }
 }
 
 static void draw_pill(gfx_context_t *ctx, int x, int y, int w, int h) {

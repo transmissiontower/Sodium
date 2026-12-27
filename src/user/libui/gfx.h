@@ -5,7 +5,7 @@ typedef struct {
     uint32_t *buffer;
     uint32_t width;
     uint32_t height;
-    uint32_t pitch;
+    uint32_t pitch; /* Bytes between rows. */
 } gfx_context_t;
 void gfx_rect_fill(gfx_context_t *ctx, int x, int y, int w, int h, uint32_t color);
 void gfx_rect_rounded_fill(gfx_context_t *ctx, int x, int y, int w, int h, int r, uint32_t color);

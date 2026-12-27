@@ -75,12 +75,12 @@ static void fill_rect(int x, int y, int w, int h, uint32_t c) {
 }
 
 static void fill_rd(int x, int y, int w, int h, int r, uint32_t c) {
-    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
     gfx_rect_rounded_fill(&ctx, x, y, w, h, r, c);
 }
 
 static void dstr(int x, int y, const char *s, uint32_t c) {
-    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
     draw_string_vector(&ctx, x, y + 15, s, c);
 }
 
@@ -292,20 +292,10 @@ int main(void) {
     font_atlas_load_from_disk("/SYS/DAT/INTER.TTF");
 
     message_t msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.type = MSG_WIN_CREATE;
-    msg.data1 = WIN_W;
-    msg.data2 = WIN_H;
-    strncpy((char *)msg.payload, "Paint", 63);
-    qk_sys_ipc_send(comp_pid, &msg);
-
-    while (1) {
-        qk_ipc_recv(&msg);
-        if (msg.type == MSG_WIN_CREATED)
-            break;
-    }
-    win_id = (int)msg.data1;
+    win_id = qk_win_create(comp_pid, WIN_W, WIN_H, "Paint");
+    if (win_id < 0) return 1;
     gfx = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
+    if (!gfx) return 1;
 
     clear_canvas();
     render_toolbar();

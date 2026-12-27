@@ -69,8 +69,10 @@ void kmain(boot_info_t *boot_info) {
     uint32_t phys_alloc_start = (kernel_end_phys + 0xFFF) & ~0xFFF;
     {
         uint32_t fb_phys = boot_info->framebuffer_addr;
-        uint32_t fb_bytes = boot_info->framebuffer_width * boot_info->framebuffer_height *
-                            (boot_info->framebuffer_bpp / 8);
+        uint32_t pitch = boot_info->framebuffer_pitch;
+        if (!pitch)
+            pitch = boot_info->framebuffer_width * (boot_info->framebuffer_bpp / 8);
+        uint32_t fb_bytes = pitch * boot_info->framebuffer_height;
         uint32_t fb_end = (fb_phys + fb_bytes + 0xFFF) & ~0xFFF;
         if (fb_end > phys_alloc_start)
             phys_alloc_start = fb_end;

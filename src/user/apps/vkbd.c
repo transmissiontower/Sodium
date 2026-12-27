@@ -159,17 +159,8 @@ int main(void) {
     int pw = vkbd_panel_w();
     int ph = vkbd_panel_h();
     message_t msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.type = MSG_WIN_CREATE;
-    msg.data1 = (uint32_t)pw;
-    msg.data2 = (uint32_t)(ph + 34);
-    strncpy((char *)msg.payload, "Virtual Keyboard", sizeof(msg.payload) - 1);
-    qk_sys_ipc_send(comp_pid, &msg);
-    for (;;) {
-        if (qk_ipc_recv(&msg) == 0 && msg.type == MSG_WIN_CREATED)
-            break;
-    }
-    win_id = (int)msg.data1;
+    win_id = qk_win_create(comp_pid, pw, ph + 34, "Virtual Keyboard");
+    if (win_id < 0) return 1;
     int width = 0, height = 0;
     vkbd_buf = qk_win_map_buffer(comp_pid, win_id, &width, &height);
     if (!vkbd_buf || width <= 0 || height <= 0)

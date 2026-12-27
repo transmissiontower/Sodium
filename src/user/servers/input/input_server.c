@@ -12,7 +12,7 @@ static bool caps_lock;
 
 static void init_mouse_state(void) {
     fb_info_t fb;
-    if (qk_map_framebuffer(&fb) == 0) {
+    if (qk_display_info(&fb) == 0) {
         if (fb.width > 0)
             screen_w = (int)fb.width;
         if (fb.height > 0)

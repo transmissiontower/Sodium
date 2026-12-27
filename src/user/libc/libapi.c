@@ -33,6 +33,20 @@ int qk_get_server_pid(qk_server_type_t type) {
 int qk_map_framebuffer(fb_info_t *f) {
     return syscall(QK_SYS_MAP_FRAMEBUFFER, (long)f, 0, 0);
 }
+int qk_display_info(fb_info_t *f) {
+    return syscall(QK_SYS_DISPLAY_INFO, (long)f, 0, 0);
+}
+int qk_win_create(int compositor, uint32_t width, uint32_t height, const char *title) {
+    if (!title)
+        return -1;
+    message_t request = {.type = MSG_WIN_CREATE, .data1 = width, .data2 = height};
+    message_t reply = {.type = MSG_WIN_CREATED};
+    strncpy((char *)request.payload, title, sizeof(request.payload) - 1);
+    if (syscall(QK_SYS_IPC_SEND_RECV_TYPE, compositor, (long)&request, (long)&reply) != 0 ||
+        reply.type != MSG_WIN_CREATED || reply.data1 == 0)
+        return -1;
+    return (int)reply.data1;
+}
 int qk_gpu_flush(void) {
     return (int)syscall(QK_SYS_GPU_FLUSH, 0, 0, 0);
 }
@@ -108,7 +122,8 @@ void *qk_win_map_buffer(int comp_pid, int win_id, int *w_out, int *h_out) {
     memset(&msg, 0, sizeof(msg));
     msg.type = MSG_WIN_MAP_BUFFER;
     msg.data1 = (uint32_t)win_id;
-    if (qk_ipc_send_recv(comp_pid, &msg, &reply) != 0)
+    reply.type = MSG_WIN_BUFFER_INFO;
+    if (syscall(QK_SYS_IPC_SEND_RECV_TYPE, comp_pid, (long)&msg, (long)&reply) != 0)
         return 0;
     if (reply.type != MSG_WIN_BUFFER_INFO || reply.data1 == 0)
         return 0;
@@ -130,7 +145,7 @@ void qk_win_dirty(int comp_pid) {
     qk_sys_ipc_send(comp_pid, &msg);
 }
 void qk_print_at(int x, int y, uint32_t color, const char *str) {
-    message_t msg;
+    message_t msg = {0};
     msg.type = 59;
     msg.data1 = x;
     msg.data2 = y;

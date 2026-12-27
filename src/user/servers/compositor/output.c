@@ -62,7 +62,7 @@ void compositor_output_frame(gfx_context_t *frame, fb_info_t *fb, int mx, int my
     int new_cursor_valid = rect_has_area(new_cursor_rect);
     uint8_t *src = (uint8_t *)frame->buffer;
     uint8_t *dst = (uint8_t *)fb->buffer;
-    int src_stride = screen_w * 4;
+    int src_stride = (int)frame->pitch;
     int dst_stride = (int)fb->pitch;
     int row_bytes = screen_w * 4;
     if (!prev_cursor_valid && !new_cursor_valid) {

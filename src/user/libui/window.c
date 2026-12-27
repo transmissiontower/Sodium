@@ -7,10 +7,12 @@
 #include "user/libc/libapi.h"
 #define RESIZE_HANDLE_SIZE 22
 Window windows[MAX_WINDOWS];
+static char window_text_buffers[MAX_WINDOWS][4096];
 Window *window_stack[MAX_WINDOWS];
 int window_count = 0;
 Window *dragging_window = 0;
 static Window *resizing_window = 0;
+static int decoration_pointer_grab;
 static int wm_screen_w = 1920;
 static int wm_screen_h = 1080;
 static uint8_t *corner_mask;
@@ -89,9 +91,25 @@ void to_front(Window *win) {
     window_stack[window_count - 1] = win;
 }
 Window *window_create(int owner_pid, int x, int y, int w, int h, const char *title) {
-    if (w < WINDOW_MIN_WIDTH || h < WINDOW_MIN_HEIGHT || w > wm_screen_w ||
-        h > wm_screen_h || !title)
+    if (w <= 0 || h <= 0 || !title || wm_screen_w < WINDOW_MIN_WIDTH ||
+        wm_screen_h < WINDOW_MIN_HEIGHT)
         return 0;
+    if (w < WINDOW_MIN_WIDTH)
+        w = WINDOW_MIN_WIDTH;
+    if (h < WINDOW_MIN_HEIGHT)
+        h = WINDOW_MIN_HEIGHT;
+    if (w > wm_screen_w)
+        w = wm_screen_w;
+    if (h > wm_screen_h)
+        h = wm_screen_h;
+    if (x > wm_screen_w - w)
+        x = wm_screen_w - w;
+    if (y > wm_screen_h - h)
+        y = wm_screen_h - h;
+    if (x < 0)
+        x = 0;
+    if (y < 0)
+        y = 0;
     for (int i = 0; i < MAX_WINDOWS; i++) {
         if (windows[i].id)
             continue;
@@ -115,11 +133,7 @@ Window *window_create(int owner_pid, int x, int y, int w, int h, const char *tit
         strncpy(win->title, title, 63);
         win->title[63] = 0;
         win->max_len = 4096;
-        win->text_buffer = malloc(win->max_len);
-        if (!win->text_buffer) {
-            win->id = 0;
-            return 0;
-        }
+        win->text_buffer = window_text_buffers[i];
         win->text_cursor = 0;
         win->text_buffer[0] = 0;
         int content_h = h - TITLE_BAR_HEIGHT;
@@ -128,7 +142,6 @@ Window *window_create(int owner_pid, int x, int y, int w, int h, const char *tit
         uint32_t bytes = (uint32_t)w * (uint32_t)content_h * 4;
         win->gfx_buffer = wm_gfx_alloc(bytes);
         if (!win->gfx_buffer) {
-            free(win->text_buffer);
             win->text_buffer = 0;
             win->id = 0;
             return 0;
@@ -155,7 +168,6 @@ void close_window(Window *win) {
             break;
         }
     }
-    free(win->text_buffer);
     wm_gfx_free(win->gfx_buffer);
     if (win->owner_pid > 0) {
         qk_sys_kill(win->owner_pid);
@@ -228,6 +240,12 @@ static int window_resize_to(Window *win, int new_w, int new_h) {
         new_w = WINDOW_MIN_WIDTH;
     if (new_h < WINDOW_MIN_HEIGHT)
         new_h = WINDOW_MIN_HEIGHT;
+    if (new_w > wm_screen_w)
+        new_w = wm_screen_w;
+    if (new_h > wm_screen_h)
+        new_h = wm_screen_h;
+    if (new_w < WINDOW_MIN_WIDTH || new_h < WINDOW_MIN_HEIGHT)
+        return 0;
     if (new_w == win->w && new_h == win->h)
         return 1;
     int new_content_h = new_h - TITLE_BAR_HEIGHT;
@@ -252,6 +270,7 @@ static int window_resize_to(Window *win, int new_w, int new_h) {
     win->gfx_buffer = new_buffer;
     win->w = new_w;
     win->h = new_h;
+    window_ensure_in_bounds(win);
     if (win->owner_pid > 0) {
         win->gfx_map_pending = win->gfx_map_requested;
         win->gfx_map_retry_at = qk_get_uptime() + 100;
@@ -405,10 +424,10 @@ static void draw_window_content(gfx_context_t *ctx, Window *win) {
         if (main_body_h + radius_rows > avail_rows)
             radius_rows = avail_rows - main_body_h;
         uint32_t *src = win->gfx_buffer;
-        uint32_t *dst = &ctx->buffer[start_y * ctx->width + win->x];
+        uint32_t *dst = (uint32_t *)((uint8_t *)ctx->buffer + (uint32_t)start_y * ctx->pitch) + win->x;
         for (int i = 0; i < main_body_h; i++) {
             memcpy(dst, src, (uint32_t)draw_w * 4);
-            dst += ctx->width;
+            dst = (uint32_t *)((uint8_t *)dst + ctx->pitch);
             src += w;
         }
         for (int i = 0; i < radius_rows; i++) {
@@ -428,7 +447,7 @@ static void draw_window_content(gfx_context_t *ctx, Window *win) {
                     dst[j] = src[j];
                 }
             }
-            dst += ctx->width;
+            dst = (uint32_t *)((uint8_t *)dst + ctx->pitch);
             src += w;
         }
     }
@@ -536,18 +555,28 @@ void draw_windows(gfx_context_t *ctx) {
         draw_window_head(ctx, win, active);
     }
 }
-void window_event_handle(Event e) {
+int window_event_handle(Event e) {
     if (e.type == EVENT_MOUSE_MOVE) {
+        if (decoration_pointer_grab && !(e.button & MOUSE_BTN_LEFT)) {
+            decoration_pointer_grab = 0;
+            dragging_window = 0;
+            if (resizing_window) {
+                resizing_window->is_resizing = false;
+                resizing_window = 0;
+            }
+        }
         if (resizing_window && resizing_window->is_resizing) {
             window_handle_resize_motion(e.x, e.y);
-            return;
+            return 1;
         }
         if (dragging_window) {
             dragging_window->x = e.x - dragging_window->drag_offset_x;
             dragging_window->y = e.y - dragging_window->drag_offset_y;
             window_ensure_in_bounds(dragging_window);
-            return;
+            return 1;
         }
+        if (decoration_pointer_grab)
+            return 1;
     }
     if (e.type == EVENT_MOUSE_DOWN && e.button == MOUSE_BTN_LEFT) {
         for (int i = window_count - 1; i >= 0; i--) {
@@ -565,16 +594,19 @@ void window_event_handle(Event e) {
             int min_x1 = min_x0 + 16;
             if (e.y >= button_top && e.y <= button_bottom) {
                 if (e.x >= close_x0 && e.x <= close_x1) {
+                    decoration_pointer_grab = 1;
                     close_window(win);
-                    return;
+                    return 1;
                 }
                 if (e.x >= max_x0 && e.x <= max_x1) {
+                    decoration_pointer_grab = 1;
                     window_toggle_maximize(win);
-                    return;
+                    return 1;
                 }
                 if (e.x >= min_x0 && e.x <= min_x1) {
+                    decoration_pointer_grab = 1;
                     window_toggle_collapse(win);
-                    return;
+                    return 1;
                 }
             }
             int visible_h = window_visible_height(win);
@@ -583,7 +615,8 @@ void window_event_handle(Event e) {
                 int resize_y0 = win->y + visible_h - RESIZE_HANDLE_SIZE;
                 if (e.x >= resize_x0 && e.y >= resize_y0) {
                     window_start_resize(win, e.x, e.y);
-                    return;
+                    decoration_pointer_grab = 1;
+                    return 1;
                 }
             }
             if (e.y <= win->y + TITLE_BAR_HEIGHT) {
@@ -606,7 +639,8 @@ void window_event_handle(Event e) {
                     drag_py = TITLE_BAR_HEIGHT / 2;
                 win->drag_offset_y = drag_py;
                 dragging_window = win;
-                return;
+                decoration_pointer_grab = 1;
+                return 1;
             }
             if (win->max_scroll_y > 0) {
                 int track_x = win->x + win->w - 12;
@@ -616,19 +650,24 @@ void window_event_handle(Event e) {
                     int relative_y = e.y - track_y;
                     if (relative_y >= 0 && relative_y <= track_h) {
                         win->scroll_y = (relative_y * win->max_scroll_y) / track_h;
-                        return;
+                        decoration_pointer_grab = 1;
+                        return 1;
                     }
                 }
             }
-            return;
+            return 0;
         }
     }
     if (e.type == EVENT_MOUSE_UP && e.button == MOUSE_BTN_LEFT) {
+        int consumed = decoration_pointer_grab;
+        decoration_pointer_grab = 0;
         dragging_window = 0;
         if (resizing_window) {
             resizing_window->is_resizing = false;
             resizing_window = 0;
         }
+        if (consumed)
+            return 1;
     }
     if (e.type == EVENT_MOUSE_SCROLL) {
         for (int i = window_count - 1; i >= 0; i--) {
@@ -647,6 +686,7 @@ void window_event_handle(Event e) {
             break;
         }
     }
+    return 0;
 }
 void window_print(Window *win, const char *str) {
     while (*str) {

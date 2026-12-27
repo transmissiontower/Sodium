@@ -32,8 +32,8 @@ uint32_t gfx_blend_colors(uint32_t fg, uint32_t bg, uint8_t alpha) {
 void gfx_put_pixel_aa(gfx_context_t *ctx, int x, int y, uint32_t color, uint8_t alpha) {
     if (x < 0 || x >= (int)ctx->width || y < 0 || y >= (int)ctx->height)
         return;
-    uint32_t bg = ctx->buffer[y * ctx->width + x];
-    ctx->buffer[y * ctx->width + x] = gfx_blend_colors(color, bg, alpha);
+    uint32_t *row = (uint32_t *)((uint8_t *)ctx->buffer + (uint32_t)y * ctx->pitch);
+    row[x] = gfx_blend_colors(color, row[x], alpha);
 }
 void gfx_rect_fill(gfx_context_t *ctx, int x, int y, int w, int h, uint32_t color) {
     for (int i = 0; i < h; i++) {
@@ -44,7 +44,8 @@ void gfx_rect_fill(gfx_context_t *ctx, int x, int y, int w, int h, uint32_t colo
             int px = x + j;
             if (px < 0 || px >= (int)ctx->width)
                 continue;
-            ctx->buffer[py * ctx->width + px] = color;
+            uint32_t *row = (uint32_t *)((uint8_t *)ctx->buffer + (uint32_t)py * ctx->pitch);
+            row[px] = color;
         }
     }
 }
@@ -109,12 +110,16 @@ void gfx_draw_sprite(gfx_context_t *ctx, int x, int y, int w, int h, const uint8
                 continue;
             uint8_t idx = data[i * w + j];
             if (idx != 0)
-                ctx->buffer[py * ctx->width + px] = palette[idx];
+                ((uint32_t *)((uint8_t *)ctx->buffer + (uint32_t)py * ctx->pitch))[px] = palette[idx];
         }
     }
 }
 uint8_t *corner_mask_texture(int r) {
+    if (r <= 0 || r > 32767)
+        return 0;
     uint8_t *mask = malloc(r * r);
+    if (!mask)
+        return 0;
     int r_fp = r << 8;
     for (int j = 0; j < r; j++) {
         for (int i = 0; i < r; i++) {

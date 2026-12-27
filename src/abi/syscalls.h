@@ -49,6 +49,10 @@ typedef enum {
     QK_SYS_GRANT_SHARED_BUFFER = 92,
     QK_SYS_RETIRE_SHARED_BUFFER = 93,
     QK_SYS_SHARED_BUFFER_INSTALLED = 94,
+    /* Display geometry without granting access to the scanout buffer. */
+    QK_SYS_DISPLAY_INFO = 95,
+    /* Like SEND_RECV, but reply->type specifies the expected response type. */
+    QK_SYS_IPC_SEND_RECV_TYPE = 96,
 } qk_syscall_t;
 
 /* Grants identify page-exclusive shared storage independently of its address. */

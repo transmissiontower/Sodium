@@ -286,6 +286,8 @@ static void blur_buffer_inplace(uint32_t *buffer, int w, int h, int intensity) {
     if (intensity <= 0)
         return;
     ensure_blur_buffer(w, h);
+    if (!blur_buffer)
+        return;
     int passes = clamp_int(intensity / 6 + 1, 1, 4);
     for (int i = 0; i < passes; i++) {
         blur_horizontal(buffer, blur_buffer, w, h);
@@ -484,8 +486,10 @@ static void process_message(message_t *msg) {
             my = e->y;
             consumed = handle_mouse_for_ui(e);
         }
-        if (!consumed)
+        if (consumed && e->type == EVENT_MOUSE_UP)
             window_event_handle(*e);
+        else if (!consumed)
+            consumed = window_event_handle(*e);
         if (g_drag.active && e->type == EVENT_MOUSE_MOVE) {
 
             Window *src_win = 0;
@@ -594,13 +598,13 @@ static void process_message(message_t *msg) {
             }
         }
     } else if (msg->type == MSG_WIN_CREATE) {
+        msg->payload[sizeof(msg->payload) - 1] = 0;
         Window *new_win =
             window_create(msg->sender_pid, 100, 100, msg->data1, msg->data2, (char *)msg->payload);
-        if (new_win) {
-            message_t reply = {.type = MSG_WIN_CREATED, .data1 = new_win->id};
-            qk_sys_ipc_send(msg->sender_pid, &reply);
-        }
+        message_t reply = {.type = MSG_WIN_CREATED, .data1 = new_win ? new_win->id : 0};
+        qk_sys_ipc_send(msg->sender_pid, &reply);
     } else if (msg->type == MSG_WIN_PRINT) {
+        msg->payload[sizeof(msg->payload) - 1] = 0;
         for (int i = 0; i < window_count; i++)
             if (window_stack[i]->owner_pid == msg->sender_pid)
                 window_print(window_stack[i], (char *)msg->payload);
@@ -608,22 +612,30 @@ static void process_message(message_t *msg) {
         for (int i = 0; i < window_count; i++) {
             if (window_stack[i]->owner_pid == msg->sender_pid) {
                 Window *win = window_stack[i];
-                int ry = msg->data1;
-                int rx = msg->data2;
-                int rw = msg->data3;
-                int rh = *(int *)&msg->payload[0];
-                uint32_t clr = *(uint32_t *)&msg->payload[4];
-                for (int iy = 0; iy < rh; iy++) {
-                    for (int ix = 0; ix < rw; ix++) {
-                        int tx = rx + ix;
-                        int ty = ry + iy;
-                        if (tx >= 0 && tx < win->w && ty >= 0 && ty < (win->h - TITLE_BAR_HEIGHT))
-                            win->gfx_buffer[ty * win->w + tx] = clr;
-                    }
+                int32_t rh;
+                uint32_t clr;
+                memcpy(&rh, &msg->payload[0], sizeof(rh));
+                memcpy(&clr, &msg->payload[4], sizeof(clr));
+                int64_t x0 = (int32_t)msg->data2, y0 = (int32_t)msg->data1;
+                int64_t x1 = x0 + (int32_t)msg->data3, y1 = y0 + rh;
+                if (x0 < 0) x0 = 0;
+                if (y0 < 0) y0 = 0;
+                if (x1 > win->w) x1 = win->w;
+                if (y1 > win->h - TITLE_BAR_HEIGHT) y1 = win->h - TITLE_BAR_HEIGHT;
+                if (win->gfx_buffer && x1 > x0 && y1 > y0) {
+                    gfx_context_t win_ctx = {win->gfx_buffer, (uint32_t)win->w,
+                                             (uint32_t)(win->h - TITLE_BAR_HEIGHT),
+                                             (uint32_t)win->w * 4};
+                    gfx_rect_fill(&win_ctx, (int)x0, (int)y0, (int)(x1 - x0),
+                                  (int)(y1 - y0), clr);
                 }
             }
         }
     } else if (msg->type == MSG_WIN_PRINT_AT) {
+        msg->payload[sizeof(msg->payload) - 1] = 0;
+        if ((int32_t)msg->data1 < -1048576 || (int32_t)msg->data1 > 1048576 ||
+            (int32_t)msg->data2 < -1048576 || (int32_t)msg->data2 > 1048576)
+            return;
         for (int i = 0; i < window_count; i++) {
             if (window_stack[i]->owner_pid == msg->sender_pid) {
                 Window *win = window_stack[i];
@@ -654,8 +666,8 @@ static void process_message(message_t *msg) {
                 if (count > 128)
                     count = 128;
                 for (int p = 0; p < count; p++) {
-                    int x = px + p;
-                    if (x >= 0 && x < win->w && py >= 0 && py < content_h)
+                    int64_t x = (int64_t)px + p;
+                    if (win->gfx_buffer && x >= 0 && x < win->w && py >= 0 && py < content_h)
                         win->gfx_buffer[py * win->w + x] = pixels[p];
                 }
                 break;
@@ -714,6 +726,12 @@ static void process_message(message_t *msg) {
             memcpy(reply.payload, g_clipboard, g_clip_len);
         qk_sys_ipc_send(msg->sender_pid, &reply);
     } else if (msg->type == MSG_DRAG_START) {
+        if (msg->data1 == 1) {
+            uint32_t len = msg->data2 < sizeof(msg->payload) ? msg->data2 : sizeof(msg->payload);
+            uint32_t i = 8;
+            while (i < len && msg->payload[i]) ++i;
+            if (i >= len || i - 8 > 63) return;
+        }
         if (!g_drag.active) {
             g_drag.active = 1;
             g_drag.source_pid = msg->sender_pid;
@@ -724,6 +742,8 @@ static void process_message(message_t *msg) {
         }
     } else if (msg->type == MSG_PROCESS_TERMINATED && msg->sender_pid == 0) {
         int target_pid = msg->data1;
+        if (g_drag.active && g_drag.source_pid == target_pid)
+            g_drag.active = 0;
         for (int i = 0; i < window_count; i++) {
             if (window_stack[i]->owner_pid == target_pid) {
                 close_window(window_stack[i]);
@@ -785,15 +805,17 @@ void render() {
         int h = (int)ctx.height;
         if (!blur_snapshot_valid) {
             ensure_blur_snapshot(w, h);
-            memcpy32(blur_snapshot, ctx.buffer, w * h * 4);
-            if (sleep_mode_active) {
-                blur_buffer_inplace(blur_snapshot, w, h, 14);
-                gfx_context_t tmp_ctx = {blur_snapshot, (uint32_t)w, (uint32_t)h, (uint32_t)w * 4};
-                desktop_shell_dim(&tmp_ctx, UI_SURFACE_COLOR, 180);
+            if (blur_snapshot) {
+                memcpy32(blur_snapshot, ctx.buffer, w * h * 4);
+                if (sleep_mode_active) {
+                    blur_buffer_inplace(blur_snapshot, w, h, 14);
+                    gfx_context_t tmp_ctx = {blur_snapshot, (uint32_t)w, (uint32_t)h, (uint32_t)w * 4};
+                    desktop_shell_dim(&tmp_ctx, UI_SURFACE_COLOR, 180);
+                }
+                blur_snapshot_valid = 1;
             }
-            blur_snapshot_valid = 1;
         }
-        if (sleep_mode_active)
+        if (sleep_mode_active && blur_snapshot_valid)
             memcpy32(ctx.buffer, blur_snapshot, w * h * 4);
     }
     render_power_overlay();

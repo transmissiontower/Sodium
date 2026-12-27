@@ -28,6 +28,7 @@ typedef struct process {
     char name[16];
     message_queue_t ipc_queue;
     int ipc_wait_from;
+    int ipc_reply_type;
     int ipc_reply_ready;
     message_t ipc_reply_slot;
     uint32_t shared_virt_bump;

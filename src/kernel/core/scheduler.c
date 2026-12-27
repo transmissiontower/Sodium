@@ -181,6 +181,7 @@ void k_scheduler_init() {
     kernel_proc->ipc_queue.count = 0;
     kernel_proc->wake_up_time = 0;
     kernel_proc->ipc_wait_from = -1;
+    kernel_proc->ipc_reply_type = 0;
     kernel_proc->ipc_reply_ready = 0;
     kernel_proc->exit_code = 0;
     kernel_proc->waitpid_target = -1;
@@ -362,6 +363,7 @@ process_t *k_proc_spawn(uint8_t *code, uint32_t size) {
     proc->ipc_queue.count = 0;
     proc->wake_up_time = 0;
     proc->ipc_wait_from = -1;
+    proc->ipc_reply_type = 0;
     proc->ipc_reply_ready = 0;
     proc->exit_code = 0;
     proc->waitpid_target = -1;

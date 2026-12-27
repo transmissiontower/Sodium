@@ -169,21 +169,52 @@ int sys_spawn(void *buffer, uint32_t size) {
         return -1;
     return proc->pid;
 }
-int sys_map_fb(fb_info_t *user_info) {
+static int sys_display_info(fb_info_t *user_info) {
     if (!user_output_ok(user_info, sizeof(fb_info_t)))
         return -1;
-    uint32_t virt_start = USER_FB_VIRT_START;
-    uint32_t phys_base = fb_phy_addr & ~0xFFF;
-    uint32_t offset = fb_phy_addr & 0xFFF;
-    uint32_t size = (fb_size_bytes + offset + 0xFFF) & ~0xFFF;
-    for (uint32_t i = 0; i < size; i += 4096)
-        mm_vmm_map_page(virt_start + i, phys_base + i,
-                        PAGE_FLAG_WRITE | PAGE_FLAG_USER | PAGE_FLAG_SHARED);
     user_info->width = fb_width;
     user_info->height = fb_height;
     user_info->pitch = fb_pitch;
     user_info->bpp = fb_bpp;
-    user_info->buffer = (void *)(uintptr_t)(virt_start + offset);
+    user_info->buffer = 0;
+    return 0;
+}
+
+int sys_map_fb(fb_info_t *user_info) {
+    if (current_process->pid != compositor_server_pid ||
+        !user_output_ok(user_info, sizeof(fb_info_t)))
+        return -1;
+    uint32_t phys_base = fb_phy_addr & ~0xFFF;
+    uint32_t offset = fb_phy_addr & 0xFFF;
+    uint64_t size = ((uint64_t)fb_size_bytes + offset + 0xFFF) & ~(uint64_t)0xFFF;
+    if (!fb_size_bytes || size > USER_SHARED_BASE - USER_FB_VIRT_START)
+        return -1;
+
+    uint32_t mapped = 0;
+    for (uint32_t i = 0; i < size; i += 4096) {
+        uint32_t existing = mm_user_virt_to_phys(USER_FB_VIRT_START + i);
+        if (existing && (existing & ~0xFFFu) != phys_base + i)
+            return -1;
+        if (existing)
+            ++mapped;
+    }
+    if (mapped && mapped != size / 4096)
+        return -1;
+    if (!mapped) {
+        uint32_t i = 0;
+        for (; i < size; i += 4096) {
+            if (!mm_vmm_try_map_page(USER_FB_VIRT_START + i, phys_base + i,
+                                     PAGE_FLAG_WRITE | PAGE_FLAG_USER | PAGE_FLAG_SHARED)) {
+                while (i) {
+                    i -= 4096;
+                    mm_vmm_unmap_page(USER_FB_VIRT_START + i);
+                }
+                return -1;
+            }
+        }
+    }
+    sys_display_info(user_info);
+    user_info->buffer = (void *)(uintptr_t)(USER_FB_VIRT_START + offset);
     return 0;
 }
 static void ipc_enqueue(process_t *dest, message_t *msg) {
@@ -207,7 +238,9 @@ int sys_ipc_send(int dest_pid, message_t *user_msg) {
         KLOG_IPC(LOG_WARN, "send: pid=%d→%d NOENT", current_process->pid, dest_pid);
         return -1;
     }
-    if (dest->ipc_wait_from == current_process->pid) {
+    if (dest->ipc_wait_from == current_process->pid &&
+        (!dest->ipc_reply_type || user_msg->type == dest->ipc_reply_type ||
+         user_msg->type == MSG_ERROR)) {
         KLOG_IPC(LOG_TRACE, "reply: pid=%d→%d type=%d", current_process->pid, dest_pid,
                  user_msg->type);
         memcpy(&dest->ipc_reply_slot, user_msg, sizeof(message_t));
@@ -230,7 +263,8 @@ int sys_ipc_send(int dest_pid, message_t *user_msg) {
         dest->state = PROCESS_READY;
     return 0;
 }
-int sys_ipc_send_recv(int dest_pid, message_t *send_msg, message_t *recv_msg) {
+int sys_ipc_send_recv(int dest_pid, message_t *send_msg, message_t *recv_msg,
+                      int expected_type) {
     if (!user_input_ok(send_msg, sizeof(message_t)))
         return -1;
     if (!user_output_ok(recv_msg, sizeof(message_t)))
@@ -259,6 +293,7 @@ int sys_ipc_send_recv(int dest_pid, message_t *send_msg, message_t *recv_msg) {
              send_msg->type);
     ipc_enqueue(dest, send_msg);
     current_process->ipc_wait_from = dest_pid;
+    current_process->ipc_reply_type = expected_type;
     current_process->ipc_reply_ready = 0;
     current_process->state = PROCESS_IPC_WAIT;
     if (dest->state == PROCESS_IPC_WAIT || dest->state == PROCESS_READY) {
@@ -275,10 +310,12 @@ int sys_ipc_send_recv(int dest_pid, message_t *send_msg, message_t *recv_msg) {
     }
     if (current_process->ipc_reply_ready == 2) {
         current_process->ipc_wait_from = -1;
+        current_process->ipc_reply_type = 0;
         current_process->ipc_reply_ready = 0;
         return -1;
     }
     current_process->ipc_wait_from = -1;
+    current_process->ipc_reply_type = 0;
     KLOG_IPC(LOG_TRACE, "sendrecv: pid=%d←%d reply type=%d", current_process->pid, dest_pid,
              current_process->ipc_reply_slot.type);
     memcpy(recv_msg, &current_process->ipc_reply_slot, sizeof(message_t));
@@ -428,7 +465,10 @@ int sys_sbrk(uint32_t size) {
         if (!phys)
             goto fail;
         memset((void *)arm_ram_virt(phys), 0, 4096);
-        mm_vmm_map_page(addr, phys, PAGE_FLAG_WRITE | PAGE_FLAG_USER);
+        if (!mm_vmm_try_map_page(addr, phys, PAGE_FLAG_WRITE | PAGE_FLAG_USER)) {
+            mm_pmm_free_frame(phys);
+            goto fail;
+        }
     }
     current_process->heap_end = new_heap_end;
     return (int)old_heap_end;
@@ -934,6 +974,8 @@ long k_syscall_dispatch_aarch64(unsigned long number, uintptr_t arg0, uintptr_t 
         return sys_spawn((void *)arg0, arg1);
     case QK_SYS_MAP_FRAMEBUFFER:
         return sys_map_fb((fb_info_t *)arg0);
+    case QK_SYS_DISPLAY_INFO:
+        return sys_display_info((fb_info_t *)arg0);
     case QK_SYS_IPC_RECV_NB:
         return sys_ipc_recv_nb((message_t *)arg0);
     case QK_SYS_IPC_SEND:
@@ -941,7 +983,14 @@ long k_syscall_dispatch_aarch64(unsigned long number, uintptr_t arg0, uintptr_t 
     case QK_SYS_IPC_RECV:
         return sys_ipc_recv((message_t *)arg0);
     case QK_SYS_IPC_SEND_RECV:
-        return sys_ipc_send_recv(arg0, (message_t *)arg1, (message_t *)arg2);
+        return sys_ipc_send_recv(arg0, (message_t *)arg1, (message_t *)arg2, 0);
+    case QK_SYS_IPC_SEND_RECV_TYPE: {
+        message_t *reply = (message_t *)arg2;
+        if (!user_input_ok(reply, sizeof(*reply)) || !user_output_ok(reply, sizeof(*reply)) ||
+            reply->type <= 0)
+            return -1;
+        return sys_ipc_send_recv(arg0, (message_t *)arg1, reply, reply->type);
+    }
     case QK_SYS_INPUT_READ: {
         uintptr_t address = arg0;
         uintptr_t capacity = arg1;
@@ -1025,7 +1074,7 @@ long k_syscall_dispatch_aarch64(unsigned long number, uintptr_t arg0, uintptr_t 
     case QK_SYS_SIGNAL_SEND:
         return sys_signal_send((int)arg0, (int)arg1);
     case QK_SYS_GPU_FLUSH:
-        return virtio_gpu_flush();
+        return current_process->pid == compositor_server_pid ? virtio_gpu_flush() : -1;
     case QK_SYS_READ:
         if (arg2 > UINT32_MAX)
             return -1;

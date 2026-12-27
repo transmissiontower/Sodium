@@ -1,6 +1,7 @@
 #include "abi/ipc.h"
 #include "stdlib.h"
 #include "user/libc/libapi.h"
+#include "user/libui/window.h"
 #define WIN_W 400
 #define WIN_H 300
 #define _STDDEF_H
@@ -253,7 +254,7 @@ int main(void) {
         }
     }
     int win_w = (img_w > 0 && img_w <= 4096) ? img_w : WIN_W;
-    int win_h = (img_h > 0 && img_h <= 4096) ? img_h : WIN_H;
+    int win_h = (img_h > 0 && img_h <= 4096) ? img_h + TITLE_BAR_HEIGHT : WIN_H;
     const char *title = "Image Viewer";
     if (file_path[0]) {
         title = file_path;
@@ -261,19 +262,8 @@ int main(void) {
             if (*p == '/' || *p == '\\')
                 title = p + 1;
     }
-    message_t msg, resp;
-    memset(&msg, 0, sizeof(msg));
-    msg.type = MSG_WIN_CREATE;
-    msg.data1 = (uint32_t)win_w;
-    msg.data2 = (uint32_t)win_h;
-    strncpy((char *)msg.payload, title, sizeof(msg.payload) - 1);
-    qk_sys_ipc_send(comp_pid, &msg);
-    while (1) {
-        qk_ipc_recv(&resp);
-        if (resp.type == MSG_WIN_CREATED)
-            break;
-    }
-    int win_id = (int)resp.data1;
+    int win_id = qk_win_create(comp_pid, win_w, win_h, title);
+    if (win_id < 0) return 1;
     int gfx_w = 0, gfx_h = 0;
     uint32_t *gfx = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
     uint32_t decode_ms = 0;

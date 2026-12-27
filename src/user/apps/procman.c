@@ -126,16 +126,8 @@ int main() {
         return 1;
     qk_set_proc_name(-1, "procman");
     message_t msg;
-    msg.type = MSG_WIN_CREATE;
-    msg.data1 = WIN_W;
-    msg.data2 = WIN_H;
-    strncpy((char *)msg.payload, "Task Manager", 64);
-    qk_sys_ipc_send(comp_pid, &msg);
-    while (1) {
-        qk_ipc_recv(&msg);
-        if (msg.type == MSG_WIN_CREATED)
-            break;
-    }
+    if (qk_win_create(comp_pid, WIN_W, WIN_H, "Task Manager") < 0)
+        return 1;
     while (1) {
         while (qk_ipc_recv_nb(&msg) == 0) {
             if (msg.type == MSG_MOUSE_EVENT && msg.data1 == EVENT_MOUSE_DOWN) {

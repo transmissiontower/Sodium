@@ -292,7 +292,7 @@ static void fill_round(int x, int y, int w, int h, uint32_t c) {
     fill(x + w - 2, y + h - 2, 1, 1, c);
 }
 static void dstr(int x, int y, const char *s, uint32_t c) {
-    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
     draw_string_vector(&ctx, x, y + 15, s, c);
 }
 static int str_w(const char *s) {
@@ -662,7 +662,7 @@ static void render(void) {
         int tw = str_w("Files");
         dstr((SIDEBAR_W - tw) / 2, (HEADER_H - fh) / 2, "Files", C_TEXT);
         if (gui_icons) {
-            gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+            gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
             draw_icon_sized(&ctx2, gui_icons, 8, (HEADER_H - 16) / 2, ICON_SEARCH,
                             search_active ? C_ACCENT : C_DIM, 16);
         }
@@ -670,7 +670,7 @@ static void render(void) {
     fill(SIDEBAR_W - 1, 0, 1, HEADER_H, C_SEP);
     {
         int icon_y = (HEADER_H - 16) / 2;
-        gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+        gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
         if (gui_icons) {
             draw_icon_sized(&ctx2, gui_icons, CONTENT_X + 8, icon_y, ICON_ARROW_LEFT,
                             dir_depth > 0 ? C_TEXT : C_DIM, 16);
@@ -751,7 +751,7 @@ static void render(void) {
             uint32_t col = i == active_sb ? C_TEXT : ejected ? 0xFF444444u : C_DIM;
             int row_y = sy + (SB_ITEM_H - fh) / 2;
             if (sb[i].icon_id && gui_icons) {
-                gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+                gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
                 int icon_y = sy + (SB_ITEM_H - SB_ICON_SZ) / 2;
                 draw_icon_sized(&ctx2, gui_icons, 12, icon_y, sb[i].icon_id, col, SB_ICON_SZ);
             }
@@ -808,7 +808,7 @@ static void render(void) {
 #define GICON_SZ 40
                 int ix = cx + (item_w - GICON_SZ) / 2;
                 int iy = cy + 20;
-                gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+                gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
                 int is_img = str_ends_ext(e->name, "BMP") || str_ends_ext(e->name, "PNG") ||
                              str_ends_ext(e->name, "JPG");
                 uint32_t icon_id = e->is_dir ? ICON_FOLDER
@@ -893,7 +893,7 @@ static void render(void) {
             int field_w = cancel_x - field_x - 10;
             fill_round(field_x, bar_y + 6, field_w, 24, CB_SIDEBAR);
             if (picker_filename[0]) {
-                gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+                gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
                 int tx = field_x + 8;
                 int ps0 = -1, ps1 = -1;
                 if (pfn_sel_start >= 0 && pfn_sel_start != pfn_sel_end) {
@@ -932,7 +932,7 @@ static void render(void) {
         if (gy + gh > gfx_h) gy = gfx_h - gh;
         fill_alpha(gx, gy, gw, gh, 0xCC2E2E2Eu);
         if (gui_icons) {
-            gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+            gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
             int is_img = str_ends_ext(de->name, "BMP") || str_ends_ext(de->name, "PNG") ||
                          str_ends_ext(de->name, "JPG");
             uint32_t icon_id = de->is_dir ? ICON_FOLDER
@@ -1191,20 +1191,10 @@ int main(void) {
                             : picker_mode == 2 ? "Save File"
                                                : "Files";
     message_t msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.type = MSG_WIN_CREATE;
-    msg.data1 = WIN_W;
-    msg.data2 = WIN_H;
-    strncpy((char *)msg.payload, win_title, 63);
-    qk_sys_ipc_send(comp_pid, &msg);
-    while (1) {
-        qk_ipc_recv(&msg);
-        qk_reap_child_exit(&msg);
-        if (msg.type == MSG_WIN_CREATED)
-            break;
-    }
-    win_id = (int)msg.data1;
+    win_id = qk_win_create(comp_pid, WIN_W, WIN_H, win_title);
+    if (win_id < 0) return 1;
     gfx = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
+    if (!gfx) return 1;
     qk_set_proc_name(-1, "filemgr");
     dir_depth = 0;
     dir_stack[0] = 0;
@@ -1305,7 +1295,8 @@ int main(void) {
                                     const char *fn = entries[mouse_held_idx].name;
                                     int fnl = strlen(fn);
                                     if (fnl > 63) fnl = 63;
-                                    memcpy(dpayload + 8, fn, fnl + 1);
+                                    memcpy(dpayload + 8, fn, fnl);
+                                    dpayload[8 + fnl] = 0;
                                     drag_start(1, dpayload, 8 + fnl + 1);
                                     comp_drag_started = 1;
                                 }
@@ -1726,7 +1717,7 @@ int main(void) {
                 cross_drop_active = 0;
                 comp_drag_started = 0;
                 needs_render = 1;
-            } else if (msg.type == MSG_DROP && msg.data1 == 1) {
+            } else if (msg.type == MSG_DROP && msg.sender_pid == comp_pid && msg.data1 == 1) {
                 cross_drop_active = 0;
 
                 uint32_t src_disk, src_cluster2;
@@ -1744,7 +1735,8 @@ int main(void) {
                         mv.data2 = src_cluster2;
                         int fnl = strlen(drop_fn);
                         if (fnl > 63) fnl = 63;
-                        memcpy(mv.payload, drop_fn, fnl + 1);
+                        memcpy(mv.payload, drop_fn, fnl);
+                        mv.payload[fnl] = 0;
                         int dpl = strlen(cur_path);
                         if (fnl + 1 + dpl + 1 <= 4096)
                             memcpy(mv.payload + fnl + 1, cur_path, dpl + 1);
@@ -1761,7 +1753,8 @@ int main(void) {
                         req.data3 = src_disk;
                         int fnl2 = strlen(drop_fn);
                         if (fnl2 > 63) fnl2 = 63;
-                        memcpy(req.payload, drop_fn, fnl2 + 1);
+                        memcpy(req.payload, drop_fn, fnl2);
+                        req.payload[fnl2] = 0;
                         qk_ipc_send_recv(storage_pid, &req, &resp);
                         if (resp.type == MSG_FILE_SIZE && resp.data1 > 0) {
                             uint32_t fsz = resp.data1;
@@ -1781,17 +1774,16 @@ int main(void) {
                                     memcpy(fbuf + off, resp.payload, got);
                                     off += got;
                                 }
-                                if (off == fsz) {
-
+                                if (off == fsz &&
                                     storage_send_file(storage_pid, cur_cluster, drop_fn,
-                                                      fbuf, fsz, fm_disk_idx);
-
+                                                      fbuf, fsz, fm_disk_idx) == 0) {
                                     message_t del;
                                     memset(&del, 0, sizeof(del));
                                     del.type = MSG_FILE_DELETE;
                                     del.data1 = src_disk;
                                     del.data2 = src_cluster2;
-                                    memcpy(del.payload, drop_fn, fnl2 + 1);
+                                    memcpy(del.payload, drop_fn, fnl2);
+                                    del.payload[fnl2] = 0;
                                     qk_ipc_send_recv(storage_pid, &del, &resp);
                                 }
                                 free(fbuf);

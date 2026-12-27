@@ -31,6 +31,8 @@ uint32_t qk_get_uptime();
 int qk_spawn(void *buffer, uint32_t size);
 int qk_get_server_pid(qk_server_type_t type);
 int qk_map_framebuffer(fb_info_t *info);
+int qk_display_info(fb_info_t *info);
+int qk_win_create(int compositor, uint32_t width, uint32_t height, const char *title);
 int qk_gpu_flush(void);
 int qk_sys_ipc_send(int dest_pid, message_t *msg);
 int qk_ipc_recv(message_t *msg);
