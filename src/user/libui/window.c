@@ -392,14 +392,13 @@ static void draw_window_body(gfx_context_t *ctx, Window *win) {
     int w = win->w;
     int h = win->is_collapsed ? WINDOW_COLLAPSED_HEIGHT : win->h;
     uint32_t color = win->bg_color;
-    int r = WIN_RADIUS;
-    gfx_rect_fill(ctx, x, y + r, w, h - 2 * r, color);
-    gfx_rect_fill(ctx, x + r, y, w - 2 * r, r, color);
-    gfx_rect_fill(ctx, x + r, y + h - r, w - 2 * r, r, color);
-    draw_corner_mask(ctx, x, y, r, color, corner_mask, 0);
-    draw_corner_mask(ctx, x + w - r, y, r, color, corner_mask, 1);
-    draw_corner_mask(ctx, x, y + h - r, r, color, corner_mask, 2);
-    draw_corner_mask(ctx, x + w - r, y + h - r, r, color, corner_mask, 3);
+    int r = corner_mask ? WIN_RADIUS : 0;
+    gfx_rect_fill(ctx, x, y + TITLE_BAR_HEIGHT, w, h - TITLE_BAR_HEIGHT - r, color);
+    if (win->is_collapsed || !win->gfx_buffer) {
+        gfx_rect_fill(ctx, x + r, y + h - r, w - 2 * r, r, color);
+        draw_corner_mask(ctx, x, y + h - r, r, color, corner_mask, 2);
+        draw_corner_mask(ctx, x + w - r, y + h - r, r, color, corner_mask, 3);
+    }
 }
 static void draw_window_content(gfx_context_t *ctx, Window *win) {
     if (win->is_collapsed)
@@ -407,7 +406,7 @@ static void draw_window_content(gfx_context_t *ctx, Window *win) {
     if (win->gfx_buffer) {
         int w = win->w;
         int h = win->h - TITLE_BAR_HEIGHT;
-        int r = WIN_RADIUS;
+        int r = corner_mask ? WIN_RADIUS : 0;
         int main_body_h = h - r - WIN_CONTENT_GAP;
         int draw_w = w;
         if (win->x + draw_w > (int)ctx->width)
@@ -431,21 +430,18 @@ static void draw_window_content(gfx_context_t *ctx, Window *win) {
             src += w;
         }
         for (int i = 0; i < radius_rows; i++) {
-            int dy = i;
+            const uint8_t *mask_row = corner_mask + (r - 1 - i) * r;
             for (int j = 0; j < draw_w; j++) {
-                bool draw = true;
+                uint8_t coverage = 255;
                 if (j < r) {
-                    int dx = r - 1 - j;
-                    if (dx * dx + dy * dy >= r * r)
-                        draw = false;
+                    coverage = mask_row[j];
                 } else if (j >= w - r) {
-                    int dx = j - (w - r);
-                    if (dx * dx + dy * dy >= r * r)
-                        draw = false;
+                    coverage = mask_row[w - 1 - j];
                 }
-                if (draw) {
+                if (coverage == 255)
                     dst[j] = src[j];
-                }
+                else if (coverage)
+                    dst[j] = gfx_blend_colors(src[j], dst[j], coverage);
             }
             dst = (uint32_t *)((uint8_t *)dst + ctx->pitch);
             src += w;
@@ -527,7 +523,7 @@ void draw_window_head(gfx_context_t *ctx, Window *win, bool active) {
     int x = win->x;
     int y = win->y;
     int w = win->w;
-    int r = WIN_RADIUS;
+    int r = corner_mask ? WIN_RADIUS : 0;
     uint32_t title_color = COLOR_WIN_ACTIVE;
     uint32_t head_bg = COLOR_WIN_HEADER;
     gfx_rect_fill(ctx, x, y + r, w, TITLE_BAR_HEIGHT - r, head_bg);
