@@ -267,7 +267,7 @@ run-hvf: disk
 		-device virtio-keyboard-device \
 		-device virtio-tablet-device \
 		-serial stdio \
-		-display cocoa,zoom-to-fit=on
+		-display cocoa,zoom-to-fit=on,zoom-interpolation=on
 
 run-hvf-multi: disk $(DATA_DISKS)
 	qemu-system-aarch64 \
@@ -289,7 +289,7 @@ run-hvf-multi: disk $(DATA_DISKS)
 		-device virtio-keyboard-device \
 		-device virtio-tablet-device \
 		-serial stdio \
-		-display cocoa,zoom-to-fit=on
+		-display cocoa,zoom-to-fit=on,zoom-interpolation=on
 
 run-tcg: $(UBOOT) disk
 	qemu-system-aarch64 \
@@ -305,7 +305,7 @@ run-tcg: $(UBOOT) disk
 		-device virtio-keyboard-device \
 		-device virtio-tablet-device \
 		-serial stdio \
-		-display cocoa,zoom-to-fit=on
+		-display cocoa,zoom-to-fit=on,zoom-interpolation=on
 
 clean:
 	find src -name "*.d" -delete
