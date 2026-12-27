@@ -36,10 +36,7 @@ fb_info_t fb;
 gfx_context_t ctx;
 int32_t mx = 512, my = 384;
 uint32_t fps_counter = 0, last_fps_update = 0;
-static uint8_t *wallpaper_bmp;
-static uint32_t wallpaper_size;
-static uint8_t *wallpaper_rgba;
-static int wallpaper_width, wallpaper_height;
+static uint32_t *wallpaper_pixels;
 int current_fps = 0;
 static int debug_overlay_visible = 0;
 static uint32_t total_ipc_messages = 0;
@@ -71,8 +68,8 @@ static int power_overlay_hover = -1;
 static int sleep_mode_active = 0;
 static power_action_t power_actions[POWER_ACTION_COUNT] = {
     {"Shutdown", ICON_SHUTDOWN, POWER_ACTION_SHUTDOWN, {0, 0, 0, 0}},
-    {"Reboot", ICON_UP, POWER_ACTION_REBOOT, {0, 0, 0, 0}},
-    {"Sleep", ICON_SUN, POWER_ACTION_SLEEP, {0, 0, 0, 0}}};
+    {"Reboot", ICON_RESTART, POWER_ACTION_REBOOT, {0, 0, 0, 0}},
+    {"Sleep", ICON_SLEEP, POWER_ACTION_SLEEP, {0, 0, 0, 0}}};
 static uint32_t *blur_buffer = 0;
 static int blur_buf_w = 0;
 static int blur_buf_h = 0;
@@ -92,10 +89,6 @@ typedef struct {
 } drag_session_t;
 static drag_session_t g_drag;
 
-#ifndef ICON_IMAGE
-#define ICON_IMAGE 0xEA06
-#endif
-static void process_message(message_t *msg);
 static inline int clamp_int(int v, int min, int max) {
     if (v < min)
         return min;
@@ -108,21 +101,7 @@ static int ensure_storage_pid(void) {
         storage_server_pid = qk_get_server_pid(QK_SERVER_STORAGE);
     return (storage_server_pid < 0) ? -1 : 0;
 }
-static int wait_for_storage_reply(message_t *resp) {
-    if (!resp)
-        return -1;
-    message_t msg;
-    while (1) {
-        if (qk_ipc_recv(&msg) != 0)
-            continue;
-        if (msg.sender_pid == storage_server_pid) {
-            memcpy(resp, &msg, sizeof(message_t));
-            return 0;
-        }
-        process_message(&msg);
-    }
-}
-static void *load_file_from_storage(const char *filename, uint32_t *out_size) {
+static void *load_file_from_storage(const char *filename, uint32_t max_size, uint32_t *out_size) {
     if (out_size)
         *out_size = 0;
     if (!filename || ensure_storage_pid() != 0)
@@ -134,7 +113,7 @@ static void *load_file_from_storage(const char *filename, uint32_t *out_size) {
     strncpy((char *)req.payload, filename, sizeof(req.payload) - 1);
     if (qk_ipc_send_recv(storage_server_pid, &req, &resp) != 0)
         return 0;
-    if (resp.type != MSG_FILE_SIZE || resp.data1 == 0)
+    if (resp.type != MSG_FILE_SIZE || resp.data1 == 0 || resp.data1 > max_size)
         return 0;
     uint32_t size = resp.data1;
     if (out_size)
@@ -175,9 +154,7 @@ static void *load_file_from_storage(const char *filename, uint32_t *out_size) {
         req.type = MSG_REQ_DATA;
         req.data1 = offset;
         req.data2 = 4088;
-        if (qk_sys_ipc_send(storage_server_pid, &req) != 0)
-            break;
-        if (wait_for_storage_reply(&resp) != 0)
+        if (qk_ipc_send_recv(storage_server_pid, &req, &resp) != 0)
             break;
         if (resp.type != MSG_FILE_DATA)
             break;
@@ -631,6 +608,23 @@ static void process_message(message_t *msg) {
                 }
             }
         }
+    } else if (msg->type == MSG_WIN_DRAW_ICON) {
+        uint32_t icon, size;
+        memcpy(&icon, msg->payload, sizeof(icon));
+        memcpy(&size, msg->payload + sizeof(icon), sizeof(size));
+        int x = (int32_t)msg->data1, y = (int32_t)msg->data2;
+        if (icon > 0xFFFF || !size || size > 128 || x < -1048576 || x > 1048576 ||
+            y < -1048576 || y > 1048576)
+            return;
+        for (int i = 0; i < window_count; ++i) {
+            Window *win = window_stack[i];
+            if (win->owner_pid != msg->sender_pid || !win->gfx_buffer)
+                continue;
+            gfx_context_t win_ctx = {win->gfx_buffer, (uint32_t)win->w,
+                                     (uint32_t)(win->h - TITLE_BAR_HEIGHT),
+                                     (uint32_t)win->w * 4};
+            draw_icon_sized(&win_ctx, gui_icons, x, y, icon, msg->data3, (int)size);
+        }
     } else if (msg->type == MSG_WIN_PRINT_AT) {
         msg->payload[sizeof(msg->payload) - 1] = 0;
         if ((int32_t)msg->data1 < -1048576 || (int32_t)msg->data1 > 1048576 ||
@@ -772,32 +766,102 @@ static void process_message(message_t *msg) {
     }
 }
 
-void render() {
-    if (wallpaper_rgba && wallpaper_width > 0 && wallpaper_height > 0) {
-        uint32_t crop_w = (uint32_t)wallpaper_width;
-        uint32_t crop_h = (uint32_t)wallpaper_height;
-        uint32_t crop_x = 0, crop_y = 0;
-        if (crop_w * fb.height > crop_h * fb.width) {
-            uint32_t new_w = crop_h * fb.width / fb.height;
-            crop_x = (crop_w - new_w) / 2;
-            crop_w = new_w;
-        } else {
-            uint32_t new_h = crop_w * fb.height / fb.width;
-            crop_y = (crop_h - new_h) / 2;
-            crop_h = new_h;
-        }
-        for (uint32_t y = 0; y < fb.height; y++) {
-            uint32_t sy = crop_y + y * crop_h / fb.height;
-            for (uint32_t x = 0; x < fb.width; x++) {
-                uint32_t sx = crop_x + x * crop_w / fb.width;
-                uint8_t *px = wallpaper_rgba + ((sy * wallpaper_width + sx) * 4);
-                ctx.buffer[y * fb.width + x] = 0xFF000000u | ((uint32_t)px[0] << 16) |
-                                               ((uint32_t)px[1] << 8) | px[2];
-            }
-        }
-    } else {
-        memset32(ctx.buffer, UI_SURFACE_COLOR, (fb.width * fb.height));
+static void show_boot_logo(void) {
+    uint32_t size = 0;
+    uint8_t *data = load_file_from_storage("/SYS/DAT/LOGO.BMP", 2 * 1024 * 1024, &size);
+    int width = 0, height = 0;
+    if (!data || !stbi_info_from_memory(data, (int)size, &width, &height, 0) ||
+        width <= 0 || height <= 0 || width > 512 || height > 512) {
+        free(data);
+        return;
     }
+    uint8_t *pixels = stbi_load_from_memory(data, (int)size, &width, &height, 0, 4);
+    free(data);
+    if (!pixels)
+        return;
+
+    memset32(ctx.buffer, 0xFF000000, fb.width * fb.height);
+    int left = ((int)fb.width - width) / 2;
+    int top = ((int)fb.height - height) / 2;
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const uint8_t *pixel = pixels + (y * width + x) * 4;
+            uint32_t color = ((uint32_t)pixel[0] << 16) | ((uint32_t)pixel[1] << 8) | pixel[2];
+            gfx_put_pixel_aa(&ctx, left + x, top + y, color, pixel[3]);
+        }
+    }
+    for (uint32_t y = 0; y < fb.height; ++y)
+        memcpy((uint8_t *)fb.buffer + y * fb.pitch, ctx.buffer + y * ctx.width, ctx.width * 4);
+    qk_gpu_flush();
+    stbi_image_free(pixels);
+}
+
+static uint32_t wallpaper_sample_position(uint32_t index, uint32_t output, uint32_t crop) {
+    uint64_t sample = (2 * (uint64_t)index + 1) * crop * 128 / output;
+    if (sample < 128)
+        return 0;
+    uint32_t last = (crop - 1) * 256;
+    return sample - 128 > last ? last : (uint32_t)(sample - 128);
+}
+
+static void load_wallpaper(void) {
+    uint32_t size = 0;
+    uint8_t *file = load_file_from_storage("/SYS/DAT/BG.PNG", 0x7FFFFFFFu, &size);
+    if (!file)
+        return;
+    int width, height;
+    uint8_t *image = stbi_load_from_memory(file, (int)size, &width, &height, 0, 4);
+    free(file);
+    if (!image)
+        return;
+    wallpaper_pixels = malloc(fb.width * fb.height * sizeof(*wallpaper_pixels));
+    if (!wallpaper_pixels) {
+        stbi_image_free(image);
+        return;
+    }
+
+    uint32_t crop_w = width, crop_h = height;
+    if ((uint64_t)crop_w * fb.height > (uint64_t)crop_h * fb.width)
+        crop_w = (uint64_t)crop_h * fb.width / fb.height;
+    else
+        crop_h = (uint64_t)crop_w * fb.height / fb.width;
+    if (!crop_w)
+        crop_w = 1;
+    if (!crop_h)
+        crop_h = 1;
+    uint32_t crop_x = (width - crop_w) / 2;
+    uint32_t crop_y = (height - crop_h) / 2;
+
+    for (uint32_t y = 0; y < fb.height; ++y) {
+        uint32_t sy = wallpaper_sample_position(y, fb.height, crop_h);
+        uint32_t row = sy >> 8;
+        uint32_t fy = sy & 255;
+        const uint8_t *top = image + ((crop_y + row) * width + crop_x) * 4;
+        const uint8_t *bottom = row + 1 < crop_h ? top + width * 4 : top;
+        for (uint32_t x = 0; x < fb.width; ++x) {
+            uint32_t sx = wallpaper_sample_position(x, fb.width, crop_w);
+            uint32_t col = sx >> 8;
+            uint32_t fx = sx & 255;
+            uint32_t left = col * 4;
+            uint32_t right = col + 1 < crop_w ? left + 4 : left;
+            uint32_t rgb = 0;
+            for (uint32_t c = 0; c < 3; ++c) {
+                uint32_t upper = top[left + c] * (256 - fx) + top[right + c] * fx;
+                uint32_t lower = bottom[left + c] * (256 - fx) + bottom[right + c] * fx;
+                uint32_t channel = (upper * (256 - fy) + lower * fy + 32768) >> 16;
+                rgb = (rgb << 8) | channel;
+            }
+            wallpaper_pixels[y * fb.width + x] = 0xFF000000u | rgb;
+        }
+    }
+    stbi_image_free(image);
+}
+
+void render() {
+    if (wallpaper_pixels)
+        memcpy32(ctx.buffer, wallpaper_pixels, fb.width * fb.height * 4);
+    else
+        memset32(ctx.buffer, UI_SURFACE_COLOR, (fb.width * fb.height));
     draw_windows(&ctx);
     desktop_shell_render_bar(&ctx, current_fps);
     if (power_overlay_visible || sleep_mode_active) {
@@ -853,20 +917,18 @@ void render() {
     fps_counter++;
 }
 int main() {
-    wallpaper_bmp = load_file_from_storage("/SYS/DAT/BG.BMP", &wallpaper_size);
-    if (wallpaper_bmp && wallpaper_size <= 0x7FFFFFFFu)
-        wallpaper_rgba = stbi_load_from_memory(wallpaper_bmp, (int)wallpaper_size,
-                                               &wallpaper_width, &wallpaper_height, 0, 4);
-    icon_font_load_from_disk("/SYS/DAT/LUCIDE.TTF");
     if (qk_map_framebuffer(&fb) != 0)
         return 1;
     ctx = (gfx_context_t){(uint32_t *)malloc(fb.width * fb.height * 4), fb.width, fb.height,
                           fb.width * 4};
     if (!ctx.buffer)
         return 1;
-    font_atlas_load_from_disk("/SYS/DAT/INTER.TTF");
     window_manager_init();
     window_manager_set_screen_size((int)fb.width, (int)fb.height);
+    show_boot_logo();
+    load_wallpaper();
+    icon_font_load_from_disk("/SYS/DAT/CARBON.TTF");
+    font_atlas_load_from_disk("/SYS/DAT/PLEX.TTF");
     last_fps_update = qk_get_uptime();
     uint32_t last_render_ms = qk_get_uptime();
     message_t msg;

@@ -1,6 +1,11 @@
-#include "drivers/video/bitmaps.h"
 #include "output.h"
+#include "user/libui/font_atlas.h"
+#include "user/libui/icons_def.h"
 #include "string.h"
+
+#define CURSOR_SIZE 22
+#define CURSOR_OFFSET 3
+#define CURSOR_EXTENT (CURSOR_SIZE + 1)
 
 typedef struct { int x0, y0, x1, y1; } rect_i_t;
 static rect_i_t prev_cursor_rect;
@@ -19,10 +24,10 @@ static inline int rect_equals(rect_i_t a, rect_i_t b) {
 }
 static inline rect_i_t clamp_cursor_rect(int x, int y, int max_w, int max_h) {
     rect_i_t r;
-    r.x0 = clamp_int(x, 0, max_w);
-    r.y0 = clamp_int(y, 0, max_h);
-    r.x1 = clamp_int(x + CURSOR_W, 0, max_w);
-    r.y1 = clamp_int(y + CURSOR_H, 0, max_h);
+    r.x0 = clamp_int(x - CURSOR_OFFSET, 0, max_w);
+    r.y0 = clamp_int(y - CURSOR_OFFSET, 0, max_h);
+    r.x1 = clamp_int(x - CURSOR_OFFSET + CURSOR_EXTENT, 0, max_w);
+    r.y1 = clamp_int(y - CURSOR_OFFSET + CURSOR_EXTENT, 0, max_h);
     return r;
 }
 static void copy_rect_from_ctx(rect_i_t r, uint8_t *dst, uint8_t *src, int dst_stride,
@@ -103,7 +108,10 @@ void compositor_output_frame(gfx_context_t *frame, fb_info_t *fb, int mx, int my
         copy_rect_from_ctx(prev_cursor_rect, dst, src, dst_stride, src_stride);
     if (!prev_cursor_valid || !rect_equals(prev_cursor_rect, new_cursor_rect))
         copy_rect_from_ctx(new_cursor_rect, dst, src, dst_stride, src_stride);
-    gfx_draw_sprite(&fb_ctx, mx, my, CURSOR_W, CURSOR_H, cursor, cursor_palette);
+    draw_icon_sized(&fb_ctx, gui_icons, mx - CURSOR_OFFSET + 1, my - CURSOR_OFFSET + 1,
+                    ICON_CURSOR, 0xFF101010, CURSOR_SIZE);
+    draw_icon_sized(&fb_ctx, gui_icons, mx - CURSOR_OFFSET, my - CURSOR_OFFSET,
+                    ICON_CURSOR, 0xFFFFFFFF, CURSOR_SIZE);
     if (new_cursor_valid) {
         prev_cursor_rect = new_cursor_rect;
         prev_cursor_valid = 1;

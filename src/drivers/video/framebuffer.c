@@ -3,7 +3,6 @@
 #include "stdlib.h"
 #include "kernel/mm/memory.h"
 #include "kernel/lib/util.h"
-#include "drivers/video/console_font.h"
 #include "arch/aarch64/platform.h"
 uint32_t *fb_ptr = 0;
 uint8_t *back_buffer = 0;
@@ -85,24 +84,4 @@ void drv_fb_swap_buffers() {
         memcpy(dest, src, fb_width * 4);
     }
     virtio_gpu_flush();
-}
-static void char_draw(int x, int y, char c, uint32_t color, uint32_t bgcolor) {
-    if (c == 0)
-        return;
-    const uint8_t *glyph = &font[(int)(unsigned char)c * 16];
-    for (int row = 0; row < 16; row++) {
-        uint8_t data = glyph[row];
-        for (int col = 0; col < 8; col++) {
-            if ((data >> (7 - col)) & 1)
-                put_pixel(x + col, y + row, color);
-            else
-                put_pixel(x + col, y + row, bgcolor);
-        }
-    }
-}
-void string_draw(int x, int y, const char *str, uint32_t color, uint32_t bgcolor) {
-    while (*str) {
-        char_draw(x, y, *str++, color, bgcolor);
-        x += 8;
-    }
 }

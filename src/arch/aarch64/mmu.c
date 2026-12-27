@@ -124,10 +124,10 @@ extern uint64_t aarch64_kernel_l1[];
 void kernel_panic(const char *msg) {
     arm_irq_disable();
     clear_screen(COLOR_RED);
-    string_draw(20, 20, "KERNEL PANIC", COLOR_WHITE, COLOR_RED);
+    arm_uart_puts("KERNEL PANIC: ");
     if (msg && *msg)
-        string_draw(20, 50, msg, COLOR_WHITE, COLOR_RED);
-    string_draw(20, 90, "System halted", COLOR_WHITE, COLOR_RED);
+        arm_uart_puts(msg);
+    arm_uart_puts("\nSystem halted\n");
     drv_fb_swap_buffers();
     while (1)
         arm_wfi();

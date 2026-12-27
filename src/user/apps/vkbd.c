@@ -155,7 +155,7 @@ int main(void) {
     comp_pid = qk_get_server_pid(QK_SERVER_COMPOSITOR);
     if (comp_pid <= 0)
         return 1;
-    font_atlas_load_from_disk("/SYS/DAT/INTER.TTF");
+    font_atlas_load_from_disk("/SYS/DAT/PLEX.TTF");
     int pw = vkbd_panel_w();
     int ph = vkbd_panel_h();
     message_t msg;

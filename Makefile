@@ -36,13 +36,13 @@ LDFLAGS = -T $(KERNEL_LINKER_SCRIPT) --gc-sections -nostdlib
 USER_LDFLAGS = -T $(USER_LINKER_SCRIPT) --gc-sections -nostdlib
 
 ASSETS_DESK := $(wildcard assets/desk/*)
-ASSETS_SYS  := $(filter-out assets/images/wallpaper.bmp,$(wildcard assets/images/*)) $(wildcard assets/apps/*)
+ASSETS_SYS  := $(filter-out assets/images/wallpaper.png,$(wildcard assets/images/*)) $(wildcard assets/apps/*)
 
-KERNEL_C = src/kernel/core/kernel.c src/kernel/core/tick.c src/drivers/video/bootsplash.c src/kernel/lib/util.c \
+KERNEL_C = src/kernel/core/kernel.c src/kernel/core/tick.c src/kernel/lib/util.c \
  src/drivers/timer.c src/kernel/mm/kmalloc.c src/kernel/mm/shared_buffer.c src/drivers/video/framebuffer.c \
- src/drivers/video/console_font.c src/kernel/lib/kstdlib.c \
+ src/kernel/lib/kstdlib.c \
  src/kernel/lib/math.c src/kernel/core/scheduler.c src/kernel/core/syscalls.c \
- src/drivers/video/bmp.c src/arch/aarch64/gic.c src/arch/aarch64/mmu.c \
+ src/arch/aarch64/gic.c src/arch/aarch64/mmu.c \
  src/arch/aarch64/arch_timer.c src/drivers/virtio/virtio_gpu.c src/drivers/virtio/virtio_input.c \
  src/drivers/virtio/virtio_blk.c src/drivers/uart/uart_pl011.c src/drivers/rtc/rtc_pl031.c \
  src/arch/aarch64/platform.c src/kernel/core/klog.c
@@ -158,11 +158,7 @@ $(foreach command,$(USER_COMMAND_NAMES),$(eval $(call USER_COMMAND_template,$(co
 
 user_bin: $(USER_APP_ELFS) $(USER_COMMAND_ELFS)
 
-build/logo.bmp: assets/images/logo.bmp
-	@mkdir -p build
-	cp $< $@
-
-src/arch/aarch64/modules.o: src/arch/aarch64/modules.S user_bin build/logo.bmp
+src/arch/aarch64/modules.o: src/arch/aarch64/modules.S user_bin
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(USER_LINKER_SCRIPT): src/user/linker.ld
@@ -201,9 +197,14 @@ disk: $(KERNEL_BIN) $(BOOT_SCRIPT) user_bin
 	$(foreach n,$(USER_APP_NAMES),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/$(n).elf ::PRG/$(shell echo $(n) | tr '[:lower:]' '[:upper:]').ELF ;)
 	$(foreach n,$(filter-out init,$(USER_APP_NAMES)),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/$(n).elf ::BIN/$(shell echo $(n) | tr '[:lower:]' '[:upper:]').ELF ;)
 	$(foreach n,$(USER_COMMAND_NAMES),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/command_$(n).elf ::BIN/$(shell echo $(n) | tr '[:lower:]' '[:upper:]').ELF ;)
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/images/wallpaper.bmp ::SYS/DAT/BG.BMP
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/inter.ttf ::SYS/DAT/INTER.TTF
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/lucide.ttf ::SYS/DAT/LUCIDE.TTF
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/images/wallpaper.png ::SYS/DAT/BG.PNG
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/IBMPlexMono-Regular.ttf ::SYS/DAT/PLEX.TTF
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/JetBrainsMono-Regular.ttf ::SYS/DAT/JETBRAI.TTF
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/CarbonIcons.ttf ::SYS/DAT/CARBON.TTF
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/IBM-Plex-OFL.txt ::SYS/DAT/PLEX-OFL.TXT
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/JetBrains-Mono-OFL.txt ::SYS/DAT/JET-OFL.TXT
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/Carbon-Apache-2.0.txt ::SYS/DAT/CARBON.TXT
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/NOTICE.txt ::SYS/DAT/NOTICE.TXT
 	$(foreach f,$(ASSETS_SYS),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(f) ::SYS/DAT/$(shell echo $(notdir $(f)) | tr '[:lower:]' '[:upper:]') ;)
 	$(foreach f,$(ASSETS_DESK),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(f) ::USR/DEFAULT/DESK/$(shell echo $(notdir $(f)) | tr '[:lower:]' '[:upper:]') ;)
 	touch empty.tmp && $(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) empty.tmp ::TMP/.KEEP

@@ -289,7 +289,7 @@ int main(void) {
     if (comp_pid < 0)
         return 1;
 
-    font_atlas_load_from_disk("/SYS/DAT/INTER.TTF");
+    font_atlas_load_from_disk("/SYS/DAT/PLEX.TTF");
 
     message_t msg;
     win_id = qk_win_create(comp_pid, WIN_W, WIN_H, "Paint");

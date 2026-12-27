@@ -6,7 +6,6 @@
 #include "drivers/rtc/rtc.h"
 #include "drivers/timer.h"
 #include "kernel/lib/util.h"
-#include "drivers/video/bootsplash.h"
 #include "abi/ipc.h"
 #include "kernel/core/process.h"
 #include "stdlib.h"
@@ -86,7 +85,6 @@ void kmain(boot_info_t *boot_info) {
     ready_queue->kernel_stack = (uintptr_t)&stack_top;
     int launched = kernel_exec_internal(boot_info);
     KLOG_BOOT(LOG_INFO, "Started %d embedded processes", launched);
-    draw_boot_splash();
     extern void arm_timer_init(void);
     arm_timer_init();
     drv_timer_init();

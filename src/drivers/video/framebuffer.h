@@ -22,6 +22,5 @@ void drv_fb_swap_buffers();
 void put_pixel(int x, int y, uint32_t color);
 void put_pixel_AA(int x, int y, uint32_t color, uint8_t alpha);
 void rect_fill(int x, int y, int w, int h, uint32_t color);
-void string_draw(int x, int y, const char *str, uint32_t color, uint32_t bgcolor);
 void clear_screen(uint32_t color);
 #endif

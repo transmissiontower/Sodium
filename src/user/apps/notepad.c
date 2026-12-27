@@ -542,7 +542,7 @@ int main(void) {
     storage_pid = qk_get_server_pid(QK_SERVER_STORAGE);
     if (comp_pid < 0 || storage_pid < 0)
         return 1;
-    font_atlas_load_from_disk("/SYS/DAT/INTER.TTF");
+    font_atlas_load_from_disk("/SYS/DAT/PLEX.TTF");
     message_t msg;
     win_id = qk_win_create(comp_pid, WIN_W, WIN_H, "Notepad");
     if (win_id < 0) return 1;

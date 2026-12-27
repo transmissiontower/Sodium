@@ -425,15 +425,17 @@ int main(void) {
     if (comp_pid < 0)
         return 1;
 
-    font_atlas_load_from_disk("/SYS/DAT/INTER.TTF");
+    message_t msg;
+    win_id = qk_win_create(comp_pid, 800, 520, "Terminal");
+    if (win_id < 0)
+        return 1;
+
+    font_atlas_load_from_disk("/SYS/DAT/JETBRAI.TTF");
 
     cell_h = get_font_height();
     if (cell_h < 8 || cell_h > 30)
         cell_h = 18;
 
-    message_t msg;
-    win_id = qk_win_create(comp_pid, 800, 520, "Terminal");
-    if (win_id < 0) return 1;
     gfx = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
     if (!gfx) return 1;
 

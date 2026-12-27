@@ -41,7 +41,3 @@ _mod_ttysh_end:
 _mod_init_start:
 .incbin "build_aarch64_user/init.elf"
 _mod_init_end:
-
-.global _mod_logo_start
-_mod_logo_start:
-.incbin "build/logo.bmp"

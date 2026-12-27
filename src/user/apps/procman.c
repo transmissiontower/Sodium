@@ -29,13 +29,12 @@ void render_ui() {
     qk_get_stats(&used_mem, &total_mem, &cpu_load);
     uint32_t uptime = qk_get_uptime() / 1000;
     draw_rect_rpc(0, 0, WIN_W, 50, 0xFF242424);
-    uint32_t icon_color = 0xFF9A9A9A;
-    draw_rect_rpc(15, 20, 18, 1, icon_color);
-    draw_rect_rpc(15, 31, 18, 1, icon_color);
-    draw_rect_rpc(15, 20, 1, 12, icon_color);
-    draw_rect_rpc(32, 20, 1, 12, icon_color);
-    draw_rect_rpc(23, 32, 3, 3, icon_color);
-    draw_rect_rpc(19, 35, 11, 1, icon_color);
+    message_t icon = {.type = MSG_WIN_DRAW_ICON, .data1 = 15, .data2 = 18,
+                      .data3 = 0xFF9A9A9A};
+    uint32_t icon_id = ICON_MONITOR, icon_size = 20;
+    memcpy(icon.payload, &icon_id, sizeof(icon_id));
+    memcpy(icon.payload + sizeof(icon_id), &icon_size, sizeof(icon_size));
+    qk_sys_ipc_send(comp_pid, &icon);
     qk_print_at(42, 32, 0xFFFFFFFF, "System Activity");
     char up_s[32], t_s[16];
     int_to_str(uptime, t_s, 10);

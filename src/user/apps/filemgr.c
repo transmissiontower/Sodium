@@ -4,9 +4,6 @@
 #include "user/libui/font_atlas.h"
 #include "user/libui/gfx.h"
 #include "user/libui/icons_def.h"
-#ifndef ICON_IMAGE
-#define ICON_IMAGE 0xEA06
-#endif
 #include "user/libc/libapi.h"
 #include "user/clients/app_registry.h"
 #include "user/clients/storage_client.h"
@@ -23,8 +20,6 @@
 #define GCOLS 4
 #define GITEM_W 160
 #define GITEM_H 110
-#define GICON_W 100
-#define GICON_H 80
 #define CB_HEADER 0xFF242424u
 #define CB_SIDEBAR 0xFF202020u
 #define CB_CONTENT 0xFF1A1A1Au
@@ -34,15 +29,6 @@
 #define C_TEXT 0xFFDDDDDDu
 #define C_DIM 0xFF6B7C7Cu
 #define C_ACCENT 0xFF59B2D4u
-#define CF_BODY 0xFF78AEE8u
-#define CF_TOP 0xFF5A8FD0u
-#define CF_TAB 0xFF1F5DA8u
-#define CF_SHADE 0xFF96C3F0u
-#define CF_SHADOW 0xFF2A4E8Au
-#define CF_FILE 0xFFDCE3EAu
-#define CF_FFOLD 0xFFAAB6C2u
-#define CF_EXE 0xFF80CC80u
-#define CF_EFOLD 0xFF52A452u
 #define C_SBICO 0xFF8BAAB2u
 static int comp_pid = -1;
 static int storage_pid = -1;
@@ -162,7 +148,6 @@ static sb_item_t sb[SB_MAX] = {
 static int sb_count = SB_STATIC;
 static char disk_labels[SB_MAX_DISKS][24];
 static int disk_ejected[SB_MAX_DISKS];
-#define ICON_EJECT 0xEAF8u
 static void rebuild_path(void);
 static void load_dir(void);
 static void init_disk_sidebar(void) {
@@ -349,27 +334,6 @@ static int str_eq_ci(const char *a, const char *b) {
         if (!ca)
             return 1;
     }
-}
-static void draw_folder_icon(int x, int y, int w, int h) {
-    int tab_h = h / 6;
-    int tab_w = (w * 50) / 100;
-    int body_y = y + tab_h;
-    int body_h = h - tab_h;
-    fill(x + 4, y + h + 1, w - 4, 3, CF_SHADOW);
-    fill(x + w, body_y + 2, 3, body_h - 2, CF_SHADOW);
-    fill(x, body_y, w, body_h, CF_BODY);
-    fill(x, body_y, w, 3, CF_SHADE);
-    fill(x, body_y + body_h - 5, w, 5, CF_TOP);
-    fill(x, y, tab_w, tab_h, CF_TAB);
-    fill(x + tab_w, body_y, 2, 2, CF_BODY);
-}
-static void draw_file_icon(int x, int y, int w, int h, uint32_t bg, uint32_t fold) {
-    int fc = w / 5;
-    fill(x, y, w - fc, h, bg);
-    fill(x + w - fc, y + fc, fc, h - fc, bg);
-    fill(x + w - fc, y, fc, fc, CB_CONTENT);
-    fill(x + w - fc, y, 1, fc, fold);
-    fill(x + w - fc, y + fc - 1, fc, 1, fold);
 }
 static void rebuild_path(void) {
     if (dir_depth == 0) {
@@ -825,17 +789,6 @@ static void render(void) {
                                                              : C_TEXT;
                 draw_icon_sized(&ctx2, gui_icons, ix, iy, icon_id, ic, GICON_SZ);
                 (void)icon_draw;
-            } else {
-                int ix = cx + (item_w - GICON_W) / 2;
-                int iy = cy + 18;
-                if (iy + GICON_H <= gfx_h) {
-                    if (e->is_dir)
-                        draw_folder_icon(ix, iy, GICON_W, GICON_H);
-                    else if (str_ends_ext(e->name, "ELF"))
-                        draw_file_icon(ix, iy, GICON_W, GICON_H, CF_EXE, CF_EFOLD);
-                    else
-                        draw_file_icon(ix, iy, GICON_W, GICON_H, CF_FILE, CF_FFOLD);
-                }
             }
             int ty = cy + 20 + GICON_SZ + 6;
             if (ty + fh <= gfx_h) {
@@ -1151,8 +1104,8 @@ int main(void) {
         return 1;
     init_disk_sidebar();
 
-    font_atlas_load_from_disk("/SYS/DAT/INTER.TTF");
-    icon_font_load_from_disk("/SYS/DAT/LUCIDE.TTF");
+    font_atlas_load_from_disk("/SYS/DAT/PLEX.TTF");
+    icon_font_load_from_disk("/SYS/DAT/CARBON.TTF");
     {
         message_t sub;
         memset(&sub, 0, sizeof(sub));

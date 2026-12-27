@@ -1,0 +1,23 @@
+Third-party visual assets
+=========================
+
+IBM Plex Mono Regular, version 2.3
+Copyright 2017 IBM Corp. All rights reserved.
+Licensed under the SIL Open Font License 1.1; see PLEX-OFL.TXT.
+Source: https://github.com/google/fonts/tree/main/ofl/ibmplexmono
+SHA-256: 6a3412f058c7d8dfd9170c41e85ade48e5156ecb89356110ca57a0a27734af46
+
+JetBrains Mono Regular, version 2.305
+Copyright 2020 The JetBrains Mono Project Authors.
+Licensed under the SIL Open Font License 1.1; see JET-OFL.TXT.
+Source: https://github.com/JetBrains/JetBrainsMono
+SHA-256: e6fd0d7e91550b3ed2b735d4312474362c4716edc4fc0577a0f61ed782d5aed1
+
+Sodium Carbon Icons, derived from IBM Carbon Icons 11.94.0
+Copyright IBM Corp. 2016, 2023. Licensed under Apache License 2.0;
+see CARBON.TXT. Source: https://github.com/carbon-design-system/carbon
+The selected Carbon 32px SVG paths were converted to quadratic TrueType
+outlines and assigned private-use code points for use by Sodium. The
+original SVG files and conversion script are included in the source tree.
+Original npm package SHA-256:
+314f3e18080c203487fc9f4eb013532d95c0a915f4c2d7c054af63632e59e1b1
