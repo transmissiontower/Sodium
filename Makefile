@@ -1,4 +1,5 @@
 CROSS ?= aarch64-elf-
+HOSTCC ?= cc
 CC      = $(CROSS)gcc
 LD      = $(CROSS)ld
 OBJCOPY = $(CROSS)objcopy
@@ -7,6 +8,7 @@ MCOPY   = mcopy
 KERNEL  = sodium.elf
 KERNEL_BIN = build/sodium.bin
 DISK    = sodium.img
+DISK_FORMATTER = build/format_disk
 DISK_FAT_OFFSET_SECTORS ?= 2048
 DISK_FAT_OFFSET = $(shell expr $(DISK_FAT_OFFSET_SECTORS) \* 512)
 UBOOT   ?= boot/uboot/u-boot.bin
@@ -171,9 +173,12 @@ $(BOOT_SCRIPT): boot/uboot/boot.cmd
 	@mkdir -p build
 	$(MKIMAGE) -A arm64 -T script -C none -n "Sodium U-Boot boot" -d $< $@
 
-disk: $(KERNEL_BIN) $(BOOT_SCRIPT) user_bin
-	mkdir -p build
-	python3 tools/format_disk.py "$(MKFS_FAT)" "$(DISK)" 32 64 --partition-start $(DISK_FAT_OFFSET_SECTORS)
+$(DISK_FORMATTER): tools/format_disk.c
+	@mkdir -p build
+	$(HOSTCC) -std=c11 -O2 -Wall -Wextra $< -o $@
+
+disk: $(KERNEL_BIN) $(BOOT_SCRIPT) user_bin $(DISK_FORMATTER)
+	$(DISK_FORMATTER) "$(MKFS_FAT)" "$(DISK)" 32 64 --partition-start $(DISK_FAT_OFFSET_SECTORS)
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(KERNEL_BIN) ::SODIUM.BIN
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(BOOT_SCRIPT) ::BOOT.SCR
 	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::PRG
@@ -239,9 +244,9 @@ DATA_DISKS = build/data-small.img build/data-readonly.img build/data-large.img
 build/data-small.img: DATA_SIZE_MIB = 12
 build/data-readonly.img: DATA_SIZE_MIB = 16
 build/data-large.img: DATA_SIZE_MIB = 50
-$(DATA_DISKS): tools/format_disk.py
+$(DATA_DISKS): $(DISK_FORMATTER)
 	@mkdir -p build
-	python3 tools/format_disk.py "$(MKFS_FAT)" "$@.tmp" 16 $(DATA_SIZE_MIB)
+	$(DISK_FORMATTER) "$(MKFS_FAT)" "$@.tmp" 16 $(DATA_SIZE_MIB)
 	mv "$@.tmp" "$@"
 
 # QEMU 11.1's HVF backend asserts on a data abort during the U-Boot path.
@@ -306,6 +311,7 @@ clean:
 	rm -f $(KERNEL) $(DISK)
 	rm -f boot.log empty.tmp
 	rm -f $(DATA_DISKS)
+	rm -f $(DISK_FORMATTER)
 	rm -rf build_aarch64_user
 	rm -f build/*.bin build/*.elf build/logo.bmp $(KERNEL_LINKER_SCRIPT) $(USER_LINKER_SCRIPT)
 
