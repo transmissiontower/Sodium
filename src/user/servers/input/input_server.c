@@ -43,7 +43,8 @@ static void send_key(int display_pid, uint16_t code, EventType type, uint32_t mo
 static void send_mouse(int display_pid, EventType type, uint8_t button, int32_t scroll) {
     message_t msg = {.type = MSG_MOUSE_EVENT, .data1 = type, .data2 = mouse_x, .data3 = mouse_y};
     Event *event = (Event *)msg.payload;
-    *event = (Event){.type = type, .x = mouse_x, .y = mouse_y, .button = button, .scroll = scroll};
+    *event = (Event){.type = type, .x = mouse_x, .y = mouse_y, .button = button,
+                     .scroll = scroll, .modifiers = keyboard_modifiers()};
     qk_sys_ipc_send(display_pid, &msg);
 }
 

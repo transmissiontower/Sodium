@@ -88,7 +88,7 @@ COMMAND_IMPL_purge := clear
 COMMAND_IMPL_nano := quill
 COMMAND_IMPL_mnt := mount
 COMMAND_IMPL_unmnt := unmount
-USER_SERVICE_NAMES := display_server input_server time_server storage_server
+USER_SERVICE_NAMES := display_server desktop_wm input_server time_server storage_server
 USER_COMMAND_ELFS := $(foreach n,$(USER_COMMAND_NAMES),$(AARCH64_USER_DIR)/command_$(n).elf)
 USER_APP_ELFS := $(foreach n,$(USER_APP_NAMES) $(USER_SERVICE_NAMES),$(AARCH64_USER_DIR)/$(n).elf)
 AARCH64_USER_LIBGCC = $(shell $(CC) -mcpu=cortex-a57 -print-libgcc-file-name)
@@ -103,6 +103,9 @@ $(AARCH64_USER_DIR)/init.o: src/user/init/init.c
 	@mkdir -p $(AARCH64_USER_DIR)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 $(AARCH64_USER_DIR)/display_server.o: src/user/servers/display/display_server.c
+	@mkdir -p $(AARCH64_USER_DIR)
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+$(AARCH64_USER_DIR)/desktop_wm.o: src/user/desktop/window_manager.c
 	@mkdir -p $(AARCH64_USER_DIR)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 $(AARCH64_USER_DIR)/input_server.o: src/user/servers/input/input_server.c

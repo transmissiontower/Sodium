@@ -20,6 +20,7 @@ static int display_server_pid = -1;
 static int input_server_pid = -1;
 static int ttysh_server_pid = -1;
 static int terminal_pid = -1;
+static int window_manager_pid = -1;
 static int tty_foreground_group;
 static void tty_set_foreground(int group);
 static uint32_t kphys_list[4096];
@@ -78,6 +79,8 @@ int sys_set_server_pid(int type, int pid) {
         }
     } else if (type == 4)
         terminal_pid = pid;
+    else if (type == 5)
+        window_manager_pid = pid;
     return 0;
 }
 int sys_get_server_pid(int type) {
@@ -91,6 +94,8 @@ int sys_get_server_pid(int type) {
         return ttysh_server_pid;
     if (type == 4)
         return terminal_pid;
+    if (type == 5)
+        return window_manager_pid;
     return -1;
 }
 static int is_server_pid(int pid) {

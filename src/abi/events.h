@@ -20,5 +20,6 @@ typedef struct {
     uint32_t key;
     uint8_t button;
     int32_t scroll;
+    uint32_t modifiers;
 } Event;
 #endif

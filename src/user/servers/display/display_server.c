@@ -29,6 +29,12 @@ static Surface surfaces[MAX_SURFACES];
 static Surface *stack[MAX_SURFACES];
 static uint32_t surface_count;
 static Surface *pointer_grab;
+static struct {
+    Surface *surface;
+    uint32_t token;
+    bool active;
+} wm_drag;
+static int wm_pid;
 static int pointer_x, pointer_y;
 static uint8_t cursor_mask[CURSOR_SIZE][CURSOR_SIZE];
 static bool repaint_pending;
@@ -118,6 +124,10 @@ static void retire_surface(uint32_t index) {
         return;
     if (pointer_grab == surface)
         pointer_grab = 0;
+    if (wm_drag.surface == surface) {
+        wm_drag.surface = 0;
+        wm_drag.active = false;
+    }
     surface->owner_pid = 0;
     --surface_count;
     for (uint32_t i = index; i < surface_count; ++i)
@@ -271,6 +281,71 @@ static void send_pointer_event(Surface *surface, message_t *message, Event event
     qk_sys_ipc_send(surface->owner_pid, message);
 }
 
+static bool handle_move_gesture(Surface *target, Event event) {
+    bool left_press = event.type == EVENT_MOUSE_DOWN && event.button == MOUSE_BTN_LEFT;
+    if (left_press) {
+        wm_drag.active = false;
+        wm_drag.surface = 0;
+        if (!target || pointer_grab || !(event.modifiers & KEY_MOD_ALT))
+            return false;
+        wm_drag.active = true;
+        if (wm_pid < 0)
+            return true;
+        if (++wm_drag.token == 0)
+            ++wm_drag.token;
+        message_t begin = {.type = MSG_WM_DRAG_BEGIN, .data1 = wm_drag.token,
+                           .data2 = target->x, .data3 = target->y};
+        memcpy(begin.payload, &event, sizeof(event));
+        if (qk_sys_ipc_send(wm_pid, &begin) != 0)
+            return true;
+        raise_surface(target);
+        wm_drag.surface = target;
+        return true;
+    }
+    if (!wm_drag.active)
+        return false;
+
+    bool release = (event.type == EVENT_MOUSE_UP && event.button == MOUSE_BTN_LEFT) ||
+                   (event.type == EVENT_MOUSE_MOVE && !(event.button & MOUSE_BTN_LEFT));
+    if (release) {
+        event.type = EVENT_MOUSE_UP;
+        event.button = MOUSE_BTN_LEFT;
+        wm_drag.active = false;
+    }
+    if (wm_drag.surface && (release || event.type == EVENT_MOUSE_MOVE)) {
+        message_t update = {.type = MSG_WM_DRAG_UPDATE, .data1 = wm_drag.token};
+        memcpy(update.payload, &event, sizeof(event));
+        qk_sys_ipc_send(wm_pid, &update);
+    }
+    return true;
+}
+
+static uint32_t clamp_position(int32_t position, uint32_t limit) {
+    if (position <= 0)
+        return 0;
+    return (uint32_t)position < limit ? (uint32_t)position : limit;
+}
+
+static void move_surface(const message_t *request) {
+    if (request->sender_pid != wm_pid)
+        return;
+    message_t reply = {.type = MSG_ERROR};
+    Surface *surface = wm_drag.surface;
+    if (surface && surface->presented && request->data1 == wm_drag.token) {
+        uint32_t x = clamp_position((int32_t)request->data2, framebuffer.width - surface->width);
+        uint32_t y = clamp_position((int32_t)request->data3, framebuffer.height - surface->height);
+        if (surface->x != x || surface->y != y) {
+            surface->x = x;
+            surface->y = y;
+            repaint_pending = true;
+        }
+        if (request->payload[0] && !wm_drag.active)
+            wm_drag.surface = 0;
+        reply.type = MSG_OK;
+    }
+    qk_sys_ipc_send(wm_pid, &reply);
+}
+
 static void handle_pointer(message_t *message) {
     Event event;
     memcpy(&event, message->payload, sizeof(event));
@@ -284,6 +359,8 @@ static void handle_pointer(message_t *message) {
     pointer_y = event.y;
 
     Surface *target = pointer_grab ? pointer_grab : surface_at_pointer();
+    if (handle_move_gesture(target, event))
+        return;
     if (!target)
         return;
     if (event.type == EVENT_MOUSE_DOWN && event.button == MOUSE_BTN_LEFT) {
@@ -340,6 +417,9 @@ static void handle_message(message_t *message) {
         if (message->sender_pid == qk_get_server_pid(QK_SERVER_INPUT))
             handle_pointer(message);
         break;
+    case MSG_WM_MOVE:
+        move_surface(message);
+        break;
     case MSG_CLIP_GET:
         if (surface_for_owner(message->sender_pid)) {
             message_t reply = {.type = MSG_CLIP_DATA};
@@ -379,6 +459,7 @@ int main(void) {
     surface_capacity = (limit + PAGE_BYTES - 1) & ~(PAGE_BYTES - 1);
     pointer_x = framebuffer.width / 2;
     pointer_y = framebuffer.height / 2;
+    wm_pid = qk_get_server_pid(QK_SERVER_WINDOW_MANAGER);
     load_cursor();
     paint(false);
     for (;;)
