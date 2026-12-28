@@ -1,10 +1,82 @@
 #include "user/libui/window.h"
+#include "abi/input.h"
 #include "kernel/lib/math.h"
 #include "stdbool.h"
 #include "stdlib.h"
 #include "user/libui/font_atlas.h"
 #include "user/libui/icons_def.h"
 #include "user/libc/libapi.h"
+
+WindowHeader window_header_reserve(int width, uint32_t left, uint32_t right) {
+    if (width < WINDOW_CONTROLS_WIDTH + WINDOW_BUTTON_SIZE)
+        return (WindowHeader){0};
+    uint32_t available = width - WINDOW_CONTROLS_WIDTH - WINDOW_BUTTON_SIZE;
+    if (right > available)
+        right = available;
+    if (left > available - right)
+        left = available - right;
+    return (WindowHeader){width, WINDOW_CONTROLS_WIDTH + (int)left, width - (int)right};
+}
+
+bool window_header_widget_at(WindowHeader header, int x) {
+    return x >= WINDOW_CONTROLS_WIDTH && x < header.width &&
+           (x < header.left_end || x >= header.right_start);
+}
+
+void window_present_with_header(int display, WindowHeader header) {
+    message_t message = {.type = MSG_WIN_DIRTY,
+                         .data1 = header.width,
+                         .data2 = header.left_end - WINDOW_CONTROLS_WIDTH,
+                         .data3 = header.width - header.right_start};
+    qk_sys_ipc_send(display, &message);
+}
+
+#define PROMPT_WIDTH 210
+#define PROMPT_HEIGHT 88
+#define PROMPT_BUTTON_WIDTH 88
+#define PROMPT_BUTTON_HEIGHT 28
+#define PROMPT_BUTTON_TOP 46
+
+static int prompt_button_x(int width, bool discard) {
+    return width / 2 + (discard ? 5 : -5 - PROMPT_BUTTON_WIDTH);
+}
+
+void draw_discard_prompt(gfx_context_t *ctx) {
+    int x = (ctx->width - PROMPT_WIDTH) / 2;
+    int y = (ctx->height - PROMPT_HEIGHT) / 2;
+    gfx_rect_rounded_fill(ctx, x, y, PROMPT_WIDTH, PROMPT_HEIGHT, 5, 0xFF666666);
+    gfx_rect_rounded_fill(ctx, x + 1, y + 1, PROMPT_WIDTH - 2, PROMPT_HEIGHT - 2, 4,
+                          WINDOW_HEADER_COLOR);
+    const char *question = "Discard changes?";
+    draw_string_vector(ctx, x + (PROMPT_WIDTH - get_string_width(question)) / 2,
+                       y + 27, question, 0xFFE0E0E0);
+    const char *labels[] = {"Cancel", "Discard"};
+    for (int i = 0; i < 2; ++i) {
+        int left = prompt_button_x(ctx->width, i);
+        int top = y + PROMPT_BUTTON_TOP;
+        gfx_rect_rounded_fill(ctx, left, top, PROMPT_BUTTON_WIDTH, PROMPT_BUTTON_HEIGHT,
+                              4, i ? 0xFF303030 : 0xFF494949);
+        draw_string_vector(ctx, left + (PROMPT_BUTTON_WIDTH - get_string_width(labels[i])) / 2,
+                           top + 19, labels[i], 0xFFE0E0E0);
+    }
+}
+
+DiscardAction discard_prompt_event(const Event *event, int width, int height) {
+    if (event->type == EVENT_KEY_PRESS && event->key == KEY_ESC)
+        return DISCARD_CANCEL;
+    if (event->type != EVENT_MOUSE_DOWN || event->button != MOUSE_BTN_LEFT)
+        return DISCARD_WAIT;
+    int top = TITLE_BAR_HEIGHT + (height - PROMPT_HEIGHT) / 2 + PROMPT_BUTTON_TOP;
+    if (event->y < top || event->y >= top + PROMPT_BUTTON_HEIGHT)
+        return DISCARD_WAIT;
+    for (int i = 0; i < 2; ++i) {
+        int left = prompt_button_x(width, i);
+        if (event->x >= left && event->x < left + PROMPT_BUTTON_WIDTH)
+            return i ? DISCARD_CONFIRM : DISCARD_CANCEL;
+    }
+    return DISCARD_WAIT;
+}
+
 #define RESIZE_HANDLE_SIZE 22
 Window windows[MAX_WINDOWS];
 static char window_text_buffers[MAX_WINDOWS][4096];
@@ -39,7 +111,6 @@ static uint32_t *wm_gfx_alloc(uint32_t size_bytes) {
         prev = &node->next;
         node = node->next;
     }
-    /* Reserve full pixel pages. Both heap headers live on an unshared preceding page. */
     void *allocation = malloc(size_bytes + 4095u + sizeof(wm_gfx_block_t));
     if (!allocation)
         return 0;
@@ -53,8 +124,6 @@ static uint32_t *wm_gfx_alloc(uint32_t size_bytes) {
 static void wm_gfx_free(uint32_t *ptr) {
     if (!ptr)
         return;
-    /* Old aliases remain usable until the client's successful remap or exit.
-       Retired blocks stay quarantined in this list until the kernel reports no aliases. */
     qk_retire_shared_buffer((uint32_t)(uintptr_t)ptr);
     wm_gfx_block_t *hdr = ((wm_gfx_block_t *)ptr) - 1;
     hdr->next = wm_gfx_free_list;

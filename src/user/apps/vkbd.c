@@ -2,6 +2,7 @@
 #include "user/libui/font_atlas.h"
 #include "user/libui/gfx.h"
 #include "user/libc/libapi.h"
+#include "user/libui/window.h"
 #define VKBD_KEY_W 36
 #define VKBD_KEY_H 34
 #define VKBD_GAP 4
@@ -114,7 +115,7 @@ static void send_key_to_system(uint16_t code, int release) {
 }
 static void handle_mouse(Event *e) {
     int local_x = e->x;
-    int local_y = e->y;
+    int local_y = e->y - TITLE_BAR_HEIGHT;
     int pw = vkbd_panel_w();
     int ph = vkbd_panel_h();
     if (local_x < 0 || local_x >= pw || local_y < 0 || local_y >= ph)
@@ -159,7 +160,7 @@ int main(void) {
     int pw = vkbd_panel_w();
     int ph = vkbd_panel_h();
     message_t msg;
-    win_id = qk_win_create(comp_pid, pw, ph + 34, "Virtual Keyboard");
+    win_id = qk_win_create(comp_pid, pw, ph + TITLE_BAR_HEIGHT, "Virtual Keyboard");
     if (win_id < 0) return 1;
     int width = 0, height = 0;
     vkbd_buf = qk_win_map_buffer(comp_pid, win_id, &width, &height);
@@ -170,6 +171,8 @@ int main(void) {
     while (1) {
         if (qk_ipc_recv(&msg) != 0)
             continue;
+        if (msg.sender_pid == comp_pid && msg.type == MSG_WIN_CLOSE)
+            return 0;
         if (msg.type == MSG_MOUSE_EVENT) {
             handle_mouse((Event *)msg.payload);
             render_vkbd();

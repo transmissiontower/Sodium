@@ -43,6 +43,7 @@ static int tcursor = 0;
 static int scroll_ln = 0;
 static char tfile[64] = "untitled.txt";
 static bool tmod = false;
+static bool confirm_close;
 static uint32_t *gfx = 0;
 static int gfx_w = 0;
 static int gfx_h = 0;
@@ -54,35 +55,6 @@ static int sel_start = -1;
 static int sel_end = -1;
 static bool mouse_sel = false;
 
-static void clip_set(const char *text, int len) {
-    message_t m;
-    memset(&m, 0, sizeof(m));
-    m.type = MSG_CLIP_SET;
-    if (len > 4095)
-        len = 4095;
-    m.data1 = (uint32_t)len;
-    memcpy(m.payload, text, len);
-    qk_sys_ipc_send(comp_pid, &m);
-}
-static int clip_get(char *out, int max) {
-    message_t m, r;
-    memset(&m, 0, sizeof(m));
-    m.type = MSG_CLIP_GET;
-    qk_sys_ipc_send(comp_pid, &m);
-    while (1) {
-        qk_ipc_recv(&r);
-        qk_reap_child_exit(&r);
-        if (r.type == MSG_CLIP_DATA)
-            break;
-    }
-    int len = (int)r.data1;
-    if (len > max - 1)
-        len = max - 1;
-    if (len > 0)
-        memcpy(out, r.payload, len);
-    out[len] = 0;
-    return len;
-}
 static void fill(int x, int y, int w, int h, uint32_t c) {
     if (w <= 0 || h <= 0)
         return;
@@ -410,11 +382,10 @@ static void render(void) {
         scat(sb, " lines");
         int sb_text_y = sy + (STATUS_H - fh) / 2;
         dstr(8, sb_text_y, sb, COL_DIM);
-        const char *hint = "Ctrl+S Save  Ctrl+O Open  ";
-        int hx = gfx_w;
-        for (int i = slen(hint) - 1; i >= 0; i--)
-            hx -= get_char_width(hint[i]);
-        dstr(hx, sb_text_y, hint, COL_DIM);
+    }
+    if (confirm_close) {
+        gfx_context_t ctx = {gfx, gfx_w, gfx_h, gfx_w * sizeof(*gfx)};
+        draw_discard_prompt(&ctx);
     }
     qk_win_dirty(comp_pid);
 }
@@ -480,11 +451,13 @@ static void save_file_to(const char *path) {
         for (const char *p = path; *p; p++)
             if (*p == '/')
                 slash = p + 1;
-        storage_send_file(storage_pid, 0, slash, (const uint8_t *)tbuf, (uint32_t)strlen(tbuf),
-                          file_disk);
+        if (storage_send_file(storage_pid, 0, slash, (const uint8_t *)tbuf,
+                              (uint32_t)strlen(tbuf), file_disk) != 0)
+            return;
     } else {
-        storage_send_file(storage_pid, dir_cluster, fname, (const uint8_t *)tbuf,
-                          (uint32_t)strlen(tbuf), file_disk);
+        if (storage_send_file(storage_pid, dir_cluster, fname, (const uint8_t *)tbuf,
+                              (uint32_t)strlen(tbuf), file_disk) != 0)
+            return;
     }
     strncpy(tfile, path, 63);
     tfile[63] = 0;
@@ -604,7 +577,7 @@ int main(void) {
             tcursor = (int)off;
         }
     } else {
-        const char *init = "# Welcome to Notepad\n# Ctrl+S Save  Ctrl+O Open\n\n";
+        const char *init = "# Welcome to Notepad\n\n";
         strncpy(tbuf, init, BUF_SIZE - 1);
         tcursor = slen(tbuf);
         strncpy(tfile, "untitled.txt", 63);
@@ -626,6 +599,25 @@ int main(void) {
             render();
             continue;
         }
+        if (msg.sender_pid == comp_pid && msg.type == MSG_WIN_CLOSE) {
+            if (!tmod)
+                return 0;
+            confirm_close = true;
+            render();
+            continue;
+        }
+        if (msg.sender_pid != comp_pid)
+            continue;
+        if (confirm_close && (msg.type == MSG_KEY_EVENT || msg.type == MSG_MOUSE_EVENT)) {
+            DiscardAction action = discard_prompt_event((Event *)msg.payload, gfx_w, gfx_h);
+            if (action == DISCARD_CONFIRM)
+                return 0;
+            if (action != DISCARD_CANCEL)
+                continue;
+            confirm_close = false;
+            render();
+            continue;
+        }
         if (msg.type == MSG_WIN_RESIZED) {
             uint32_t *ng = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
             if (ng)
@@ -637,7 +629,6 @@ int main(void) {
             if (((Event *)msg.payload)->type != EVENT_KEY_PRESS)
                 continue;
             uint32_t sc = msg.data1;
-            bool ctrl = (msg.data2 & KEY_MOD_CTRL) != 0;
             if (sc == KEY_LEFT) {
                 if (sel_start >= 0 && sel_start != sel_end) {
                     tcursor = sel_start < sel_end ? sel_start : sel_end;
@@ -691,59 +682,6 @@ int main(void) {
                     tcursor = next_start + (col < next_len ? col : next_len);
                 }
                 render();
-                continue;
-            }
-            if (ctrl && sc == KEY_S) {
-                save_file();
-                render();
-                continue;
-            }
-            if (ctrl && sc == KEY_O) {
-                spawn_picker(0);
-                continue;
-            }
-            if (ctrl && sc == KEY_A) {
-                sel_start = 0;
-                sel_end = slen(tbuf);
-                tcursor = sel_end;
-                render();
-                continue;
-            }
-            if (ctrl && sc == KEY_C) {
-                if (sel_start >= 0 && sel_start != sel_end) {
-                    int cs0 = sel_start < sel_end ? sel_start : sel_end;
-                    int cs1 = sel_start < sel_end ? sel_end : sel_start;
-                    clip_set(tbuf + cs0, cs1 - cs0);
-                }
-                continue;
-            }
-            if (ctrl && sc == KEY_X) {
-                if (sel_start >= 0 && sel_start != sel_end) {
-                    int cs0 = sel_start < sel_end ? sel_start : sel_end;
-                    int cs1 = sel_start < sel_end ? sel_end : sel_start;
-                    clip_set(tbuf + cs0, cs1 - cs0);
-                    delete_selection();
-                    tmod = true;
-                    render();
-                }
-                continue;
-            }
-            if (ctrl && sc == KEY_V) {
-                char cbuf[4096];
-                int clen = clip_get(cbuf, sizeof(cbuf));
-                if (clen > 0) {
-                    if (sel_start >= 0 && sel_start != sel_end)
-                        delete_selection();
-                    int len = slen(tbuf);
-                    if (len + clen < BUF_SIZE - 1) {
-                        memmove(tbuf + tcursor + clen, tbuf + tcursor, len - tcursor + 1);
-                        memcpy(tbuf + tcursor, cbuf, clen);
-                        tcursor += clen;
-                    }
-                    sel_start = sel_end = -1;
-                    tmod = true;
-                    render();
-                }
                 continue;
             }
             if (sc == KEY_PAGEUP) {

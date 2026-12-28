@@ -337,6 +337,8 @@ int main(void) {
     while (1) {
         message_t ev;
         while (qk_ipc_recv_nb(&ev) == 0) {
+            if (ev.sender_pid == comp_pid && ev.type == MSG_WIN_CLOSE)
+                return 0;
             if (ev.type == MSG_WIN_RESIZED) {
                 int new_gfx_w = 0, new_gfx_h = 0;
                 uint32_t *new_gfx =

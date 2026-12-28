@@ -20,11 +20,11 @@ int main(void) {
             continue;
 
         Event event;
-        if (message.type == MSG_WM_DRAG_BEGIN) {
+        if (message.type == MSG_WM_DRAG_BEGIN || message.type == MSG_WM_RESIZE_BEGIN) {
             memcpy(&event, message.payload, sizeof(event));
             drag = (Drag){message.data1, event.x - (int32_t)message.data2,
                           event.y - (int32_t)message.data3,
-                          event.button == MOUSE_BTN_RIGHT ? MSG_WM_RESIZE : MSG_WM_MOVE};
+                          message.type == MSG_WM_RESIZE_BEGIN ? MSG_WM_RESIZE : MSG_WM_MOVE};
         } else if (message.type == MSG_WM_DRAG_UPDATE && drag.token &&
                    message.data1 == drag.token) {
             memcpy(&event, message.payload, sizeof(event));

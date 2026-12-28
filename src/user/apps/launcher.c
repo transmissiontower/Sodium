@@ -685,6 +685,8 @@ int main(void) {
 
         while (qk_ipc_recv_nb(&ev) == 0) {
             qk_reap_child_exit(&ev);
+            if (ev.sender_pid == comp_pid && ev.type == MSG_WIN_CLOSE)
+                return 0;
             if (ev.type == MSG_WIN_RESIZED) {
                 dirty = remap_window_buffer() || dirty;
             } else if (ev.type == MSG_KEY_EVENT) {
@@ -737,7 +739,10 @@ int main(void) {
                     int list_y  = SEARCH_H + 6;
                     int avail_h = gfx_h - list_y - 6;
                     int max_vis = avail_h / ITEM_H;
-                    int vy      = (e->y - list_y) / ITEM_H;
+                    int local_y = e->y - TITLE_BAR_HEIGHT - list_y;
+                    if (local_y < 0)
+                        continue;
+                    int vy = local_y / ITEM_H;
                     if (vy >= 0 && vy < max_vis && (scroll + vy) < cur_n) {
                         if ((scroll + vy) == sel) {
                             if (file_mode) launch_file(sel);

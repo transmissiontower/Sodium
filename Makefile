@@ -102,7 +102,10 @@ $(AARCH64_USER_START_OBJ): src/user/libc/start.S
 $(AARCH64_USER_DIR)/init.o: src/user/init/init.c
 	@mkdir -p $(AARCH64_USER_DIR)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
+USER_EXTRA_OBJS_display_server = $(AARCH64_USER_DIR)/frame.o
+$(AARCH64_USER_DIR)/frame.o: src/user/servers/display/frame.c
 $(AARCH64_USER_DIR)/display_server.o: src/user/servers/display/display_server.c
+$(AARCH64_USER_DIR)/frame.o $(AARCH64_USER_DIR)/display_server.o:
 	@mkdir -p $(AARCH64_USER_DIR)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 $(AARCH64_USER_DIR)/desktop_wm.o: src/user/desktop/window_manager.c
@@ -257,8 +260,6 @@ $(DATA_DISKS): $(DISK_FORMATTER)
 	$(DISK_FORMATTER) "$(MKFS_FAT)" "$@.tmp" 16 $(DATA_SIZE_MIB)
 	mv "$@.tmp" "$@"
 
-# QEMU 11.1's HVF backend asserts on a data abort during the U-Boot path.
-# Boot the AArch64 Image directly for HVF runs.
 run-hvf: disk
 	qemu-system-aarch64 \
 		-M virt,gic-version=3 \

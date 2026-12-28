@@ -4,8 +4,43 @@
 #include "stdbool.h"
 #include "stdint.h"
 #include "user/libui/gfx.h"
+#include "user/libui/icons_def.h"
 #define MAX_WINDOWS 32
-#define TITLE_BAR_HEIGHT 34
+#define WINDOW_BUTTON_SIZE 22
+#define WINDOW_BUTTON_MARGIN 10
+#define WINDOW_BUTTON_COUNT 3
+#define TITLE_BAR_HEIGHT (WINDOW_BUTTON_SIZE + 2 * WINDOW_BUTTON_MARGIN - 1)
+#define WINDOW_CONTROLS_WIDTH (WINDOW_BUTTON_COUNT * WINDOW_BUTTON_SIZE + 2 * WINDOW_BUTTON_MARGIN + 1)
+#define WINDOW_HEADER_COLOR 0xFF151515u
+#define WINDOW_HEADER_ICON_COLOR 0xFFF0F0F0u
+static inline int window_header_icon_size(uint32_t icon) {
+    switch (icon) {
+    case ICON_UP:
+    case ICON_DOWN:
+    case ICON_CHEVRON_LEFT:
+    case ICON_CHEVRON_RIGHT:
+        return 20;
+    case ICON_REFRESH:
+    case ICON_USER:
+    case ICON_SEARCH:
+        return 18;
+    case ICON_USERS:
+        return 14;
+    default:
+        return 16;
+    }
+}
+
+typedef struct {
+    int width;
+    int left_end;
+    int right_start;
+} WindowHeader;
+
+WindowHeader window_header_reserve(int width, uint32_t left, uint32_t right);
+bool window_header_widget_at(WindowHeader header, int x);
+void window_present_with_header(int display, WindowHeader header);
+
 #define WIN_RADIUS 18
 #define WIN_CONTENT_GAP 0
 #define INPUT_BUFFER_SIZE 256
@@ -58,6 +93,10 @@ extern Window windows[MAX_WINDOWS];
 extern Window *window_stack[MAX_WINDOWS];
 extern int window_count;
 extern Window *dragging_window;
+typedef enum { DISCARD_WAIT, DISCARD_CANCEL, DISCARD_CONFIRM } DiscardAction;
+void draw_discard_prompt(gfx_context_t *ctx);
+DiscardAction discard_prompt_event(const Event *event, int width, int height);
+
 void window_manager_init(void);
 void window_manager_set_screen_size(int width, int height);
 void window_retry_buffer_maps(uint32_t now);

@@ -1324,7 +1324,12 @@ int main(void) {
         int needs_render = 0;
         do {
             qk_reap_child_exit(&msg);
-            if (msg.type == MSG_DISK_CHANGED) {
+            if (msg.sender_pid == comp_pid && msg.type == MSG_WIN_CLOSE) {
+                if (picker_mode)
+                    picker_send_cancel();
+                return 0;
+            }
+            if (msg.sender_pid == storage_pid && msg.type == MSG_DISK_CHANGED) {
                 int di = (int)msg.data1;
                 int mounted = (int)msg.data2;
                 if (di >= 0 && di < SB_MAX_DISKS) {

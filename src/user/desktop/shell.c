@@ -187,9 +187,19 @@ static bool read_windows(int display) {
     memcpy(windows, reply.payload, window_count * sizeof(windows[0]));
     for (uint32_t i = 0; i < window_count; ++i) {
         windows[i].title[sizeof(windows[i].title) - 1] = 0;
-        for (uint32_t j = 0; j < LAUNCHER_COUNT; ++j)
-            if (launchers[j].pending_pid == (int)windows[i].owner_pid)
-                launchers[j].pending_pid = -1;
+        for (uint32_t j = 0; j < LAUNCHER_COUNT; ++j) {
+            if (launchers[j].pending_pid != (int)windows[i].owner_pid)
+                continue;
+            launchers[j].pending_pid = -1;
+            if (windows[i].workspace == active_workspace && windows[i].id != focused_id) {
+                request.type = MSG_DESKTOP_FOCUS_WINDOW;
+                request.data1 = windows[i].id;
+                request.data2 = windows[i].owner_pid;
+                reply.type = MSG_OK;
+                if (qk_ipc_send_recv_type(display, &request, &reply) == 0 && reply.type == MSG_OK)
+                    focused_id = windows[i].id;
+            }
+        }
     }
     return changed;
 }

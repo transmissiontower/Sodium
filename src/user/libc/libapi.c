@@ -40,12 +40,16 @@ int qk_display_info(fb_info_t *f) {
     return syscall(QK_SYS_DISPLAY_INFO, (long)f, 0, 0);
 }
 int qk_win_create(int compositor, uint32_t width, uint32_t height, const char *title) {
+    return qk_win_create_with_flags(compositor, width, height, title, 0);
+}
+int qk_win_create_with_flags(int display, uint32_t width, uint32_t height, const char *title,
+                             uint32_t flags) {
     if (!title)
         return -1;
-    message_t request = {.type = MSG_WIN_CREATE, .data1 = width, .data2 = height};
+    message_t request = {.type = MSG_WIN_CREATE, .data1 = width, .data2 = height, .data3 = flags};
     message_t reply = {.type = MSG_WIN_CREATED};
     strncpy((char *)request.payload, title, sizeof(request.payload) - 1);
-    if (qk_ipc_send_recv_type(compositor, &request, &reply) != 0 ||
+    if (qk_ipc_send_recv_type(display, &request, &reply) != 0 ||
         reply.type != MSG_WIN_CREATED || reply.data1 == 0)
         return -1;
     return (int)reply.data1;
@@ -230,6 +234,8 @@ static const struct {
 };
 
 char qk_key_to_char(uint32_t code, uint32_t modifiers) {
+    if (modifiers & (KEY_MOD_CTRL | KEY_MOD_ALT))
+        return 0;
     bool shift = (modifiers & KEY_MOD_SHIFT) != 0;
     if (code == KEY_KPENTER)
         return '\n';

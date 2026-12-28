@@ -34,6 +34,7 @@ static uint32_t draw_color = 0xFF000000u;
 static bool drawing = false;
 static int last_x = -1;
 static int last_y = -1;
+static bool modified, confirm_close;
 
 static const int brush_r[] = {0, 1, 4, 8};
 #define BRUSH_COUNT 4
@@ -281,6 +282,10 @@ static void redraw_window(void) {
     layout_toolbar();
     redraw_canvas();
     render_toolbar();
+    if (confirm_close) {
+        gfx_context_t ctx = {gfx, gfx_w, gfx_h, gfx_w * sizeof(*gfx)};
+        draw_discard_prompt(&ctx);
+    }
     qk_win_dirty(comp_pid);
 }
 
@@ -305,6 +310,23 @@ int main(void) {
         if (qk_ipc_recv(&msg) != 0 || msg.sender_pid != comp_pid)
             continue;
 
+        if (msg.type == MSG_WIN_CLOSE) {
+            if (!modified)
+                return 0;
+            confirm_close = true;
+            redraw_window();
+            continue;
+        }
+        if (confirm_close && (msg.type == MSG_KEY_EVENT || msg.type == MSG_MOUSE_EVENT)) {
+            DiscardAction action = discard_prompt_event((Event *)msg.payload, gfx_w, gfx_h);
+            if (action == DISCARD_CONFIRM)
+                return 0;
+            if (action != DISCARD_CANCEL)
+                continue;
+            confirm_close = false;
+            redraw_window();
+            continue;
+        }
         if (msg.type == MSG_WIN_RESIZED) {
             uint32_t *ng = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
             if (ng) {
@@ -330,6 +352,7 @@ int main(void) {
                     qk_win_dirty(comp_pid);
                 } else {
                     drawing = true;
+                    modified = true;
                     if (cur_tool == TOOL_FILL) {
                         flood_fill(mx, my - toolbar_height, draw_color);
                         redraw_canvas();
