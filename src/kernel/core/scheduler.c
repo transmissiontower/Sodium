@@ -447,16 +447,9 @@ process_t *k_proc_spawn(uint8_t *code, uint32_t size) {
         *--sp64 = (uint64_t)(USER_STACK_BASE + USER_STACK_SIZE);
         *--sp64 = (uint64_t)image_info.entry;
 
-        sp64 -= 14;
-
-        sp64[10] = 0;
+        sp64 -= ARM_SWITCH_FRAME_SIZE / sizeof(*sp64);
+        memset(sp64, 0, ARM_SWITCH_FRAME_SIZE);
         sp64[11] = (uint64_t)(uintptr_t)start_user_context;
-
-        for (int i = 0; i < 10; i++)
-            sp64[i] = 0;
-
-        sp64[12] = 0;
-        sp64[13] = 0;
         proc->saved_sp = (uintptr_t)sp64;
     }
     void k_pipe_process_inherit(process_t *proc);

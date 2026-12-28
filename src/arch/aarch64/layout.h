@@ -12,6 +12,7 @@
 #define KERNEL_HEAP_START     0xD0000000
 #define KERNEL_HEAP_LIMIT     0xE0000000
 #define ARM_DIRECT_MAP_BASE   0x100000000
+#define ARM_SWITCH_FRAME_SIZE 0xB0
 
 #define ARM_L1_SHIFT          30
 #define ARM_L2_SHIFT          21
