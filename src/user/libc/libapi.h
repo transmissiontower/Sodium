@@ -24,7 +24,8 @@ typedef enum {
     QK_SERVER_INPUT = 2,
     QK_SERVER_TTYSH = 3,
     QK_SERVER_TERMINAL = 4,
-    QK_SERVER_WINDOW_MANAGER = 5
+    QK_SERVER_WINDOW_MANAGER = 5,
+    QK_SERVER_DESKTOP_SHELL = 6
 } qk_server_type_t;
 
 void qk_sys_exit(int code);

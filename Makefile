@@ -88,7 +88,7 @@ COMMAND_IMPL_purge := clear
 COMMAND_IMPL_nano := quill
 COMMAND_IMPL_mnt := mount
 COMMAND_IMPL_unmnt := unmount
-USER_SERVICE_NAMES := display_server desktop_wm input_server time_server storage_server
+USER_SERVICE_NAMES := display_server desktop_wm session_shell input_server time_server storage_server
 USER_COMMAND_ELFS := $(foreach n,$(USER_COMMAND_NAMES),$(AARCH64_USER_DIR)/command_$(n).elf)
 USER_APP_ELFS := $(foreach n,$(USER_APP_NAMES) $(USER_SERVICE_NAMES),$(AARCH64_USER_DIR)/$(n).elf)
 AARCH64_USER_LIBGCC = $(shell $(CC) -mcpu=cortex-a57 -print-libgcc-file-name)
@@ -106,6 +106,9 @@ $(AARCH64_USER_DIR)/display_server.o: src/user/servers/display/display_server.c
 	@mkdir -p $(AARCH64_USER_DIR)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 $(AARCH64_USER_DIR)/desktop_wm.o: src/user/desktop/window_manager.c
+	@mkdir -p $(AARCH64_USER_DIR)
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+$(AARCH64_USER_DIR)/session_shell.o: src/user/desktop/shell.c
 	@mkdir -p $(AARCH64_USER_DIR)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 $(AARCH64_USER_DIR)/input_server.o: src/user/servers/input/input_server.c
@@ -200,6 +203,8 @@ disk: $(KERNEL_BIN) $(BOOT_SCRIPT) user_bin $(DISK_FORMATTER)
 	$(foreach n,$(USER_COMMAND_NAMES),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/command_$(n).elf ::BIN/$(shell echo $(n) | tr '[:lower:]' '[:upper:]').ELF ;)
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/images/wallpaper.png ::SYS/DAT/BG.PNG
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/IBMPlexMono-Regular.ttf ::SYS/DAT/PLEX.TTF
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/IBMPlexMono-Medium.ttf ::SYS/DAT/PLEXMED.TTF
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/IBMPlexMono-Bold.ttf ::SYS/DAT/PLEXBOLD.TTF
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/JetBrainsMono-Regular.ttf ::SYS/DAT/JETBRAI.TTF
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/CarbonIcons.ttf ::SYS/DAT/CARBON.TTF
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/IBM-Plex-OFL.txt ::SYS/DAT/PLEX-OFL.TXT

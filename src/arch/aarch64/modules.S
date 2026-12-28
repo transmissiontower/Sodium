@@ -30,6 +30,12 @@ _mod_wm_start:
 .incbin "build_aarch64_user/desktop_wm.elf"
 _mod_wm_end:
 
+.global _mod_shell_start
+.global _mod_shell_end
+_mod_shell_start:
+.incbin "build_aarch64_user/session_shell.elf"
+_mod_shell_end:
+
 .global _mod_terminal_start
 .global _mod_terminal_end
 _mod_terminal_start:

@@ -6,7 +6,7 @@
 
 #define PAGE_BYTES 4096u
 #define MAX_SURFACE_BYTES (16u * 1024 * 1024)
-#define MAX_SURFACES 4
+#define MAX_SURFACES DESKTOP_WINDOW_LIMIT
 #define CASCADE_STEP 112u
 #define BACKGROUND_COLOR 0xFF101010u
 #define FOCUS_COLOR 0xFF629BFFu
@@ -23,6 +23,8 @@ typedef struct {
     uint32_t *spare_pixels;
     uint32_t pending_width, pending_height;
     unsigned resize_notices;
+    uint32_t workspace;
+    char title[sizeof(((desktop_window_info_t *)0)->title)];
     bool ready;
     bool presented;
 } Surface;
@@ -31,8 +33,16 @@ static fb_info_t framebuffer;
 static gfx_context_t scanout;
 static uint32_t surface_capacity;
 static Surface surfaces[MAX_SURFACES];
+static Surface desktop;
+static uint32_t *panel_pixels;
+static int desktop_pid = -1;
+static bool panel_grab;
+static desktop_panel_hit_t panel_hits[DESKTOP_PANEL_HIT_LIMIT];
+static uint32_t panel_hit_count, panel_generation, shown_panel_generation;
 static Surface *stack[MAX_SURFACES];
 static uint32_t surface_count;
+static uint32_t active_workspace;
+static uint32_t shown_workspace;
 static Surface *pointer_grab;
 static struct {
     Surface *surface;
@@ -78,6 +88,8 @@ static bool buffer_is_mapped(const Surface *surface, const uint32_t *pixels) {
 }
 
 static Surface *surface_for_owner(int pid) {
+    if (pid > 0 && desktop.owner_pid == pid)
+        return &desktop;
     for (uint32_t i = 0; i < surface_count; ++i)
         if (stack[i]->owner_pid == pid)
             return stack[i];
@@ -86,18 +98,31 @@ static Surface *surface_for_owner(int pid) {
 
 static Surface *focused_surface(void) {
     for (uint32_t i = surface_count; i > 0; --i)
-        if (stack[i - 1]->presented)
+        if (stack[i - 1]->presented && stack[i - 1]->workspace == active_workspace)
             return stack[i - 1];
     return 0;
 }
 
-static void draw_surface(const Surface *surface) {
-    for (uint32_t row = 0; row < surface->height; ++row) {
+static void draw_surface(const Surface *surface, uint32_t rows) {
+    for (uint32_t row = 0; row < rows; ++row) {
         uint8_t *destination = (uint8_t *)framebuffer.buffer +
                                (surface->y + row) * framebuffer.pitch +
                                surface->x * sizeof(*surface->pixels);
         memcpy(destination, surface->pixels + row * surface->width,
                surface->width * sizeof(*surface->pixels));
+    }
+}
+
+static void draw_panel(void) {
+    uint32_t rows = framebuffer.height < DESKTOP_PANEL_HEIGHT ? framebuffer.height : DESKTOP_PANEL_HEIGHT;
+    for (uint32_t y = 0; y < rows; ++y) {
+        uint32_t *destination = (uint32_t *)((uint8_t *)scanout.buffer + y * scanout.pitch);
+        for (uint32_t x = 0; x < desktop.width; ++x) {
+            uint32_t pixel = panel_pixels[y * desktop.width + x];
+            uint8_t alpha = pixel >> 24;
+            if (alpha)
+                destination[x] = gfx_blend_colors(pixel | 0xFF000000u, destination[x], alpha);
+        }
     }
 }
 
@@ -122,14 +147,24 @@ static void clear_resize_preview(void) {
 }
 
 static void paint(bool full_batch) {
-    gfx_rect_fill(&scanout, 0, 0, scanout.width, scanout.height, BACKGROUND_COLOR);
+    bool desktop_drawn = desktop.owner_pid > 0 && (desktop.ready || full_batch) &&
+                         buffer_is_mapped(&desktop, desktop.pixels);
+    if (desktop_drawn)
+        draw_surface(&desktop, framebuffer.height);
+    else
+        gfx_rect_fill(&scanout, 0, 0, scanout.width, scanout.height, BACKGROUND_COLOR);
     bool drawn[MAX_SURFACES] = {false};
     Surface *top = 0;
     for (uint32_t i = 0; i < surface_count; ++i) {
         Surface *surface = stack[i];
+        if (surface->workspace != active_workspace) {
+            if (full_batch && !surface->ready && buffer_is_mapped(surface, surface->pixels))
+                surface->ready = true;
+            continue;
+        }
         if (surface->presented || ((surface->ready || full_batch) &&
                                    buffer_is_mapped(surface, surface->pixels))) {
-            draw_surface(surface);
+            draw_surface(surface, surface->height);
             drawn[i] = true;
             top = surface;
         }
@@ -138,15 +173,34 @@ static void paint(bool full_batch) {
         gfx_rect_fill(&scanout, top->x, (int)top->y - 2, top->width, 2, FOCUS_COLOR);
 
     draw_resize_preview();
+    if (desktop_drawn)
+        draw_panel();
     draw_cursor(1, BACKGROUND_COLOR);
     draw_cursor(0, 0xFFFFFFFFu);
 
     if (qk_gpu_flush() == 0) {
+        shown_workspace = active_workspace;
+        shown_panel_generation = panel_generation;
+        desktop.presented = desktop_drawn;
+        desktop.ready |= desktop_drawn;
         for (uint32_t i = 0; i < surface_count; ++i) {
-            stack[i]->presented = drawn[i];
-            stack[i]->ready |= drawn[i];
+            if (stack[i]->workspace == active_workspace) {
+                stack[i]->presented = drawn[i];
+                stack[i]->ready |= drawn[i];
+            }
         }
     }
+}
+
+static void retire_desktop(void) {
+    if (desktop.owner_pid && qk_retire_shared_buffer((uint32_t)(uintptr_t)desktop.pixels) != 0)
+        return;
+    desktop.owner_pid = 0;
+    desktop_pid = -1;
+    desktop.ready = false;
+    desktop.presented = false;
+    panel_hit_count = 0;
+    repaint_pending = true;
 }
 
 static void retire_surface(uint32_t index) {
@@ -181,6 +235,8 @@ static void commit_resize(Surface *surface) {
 }
 
 static void reap_missing_owners(void) {
+    if (desktop.presented && !buffer_is_mapped(&desktop, desktop.pixels))
+        retire_desktop();
     static process_info_t processes[256];
     const int limit = sizeof(processes) / sizeof(processes[0]);
     int count = -1;
@@ -211,7 +267,7 @@ static void reap_missing_owners(void) {
     }
 }
 
-static bool reserve_pixels(uint32_t **pixels) {
+static bool reserve_pixels(uint32_t **pixels, uint32_t capacity) {
     if (*pixels)
         return true;
 
@@ -219,7 +275,7 @@ static bool reserve_pixels(uint32_t **pixels) {
     if (end < 0)
         return false;
     uint32_t address = ((uint32_t)end + PAGE_BYTES - 1) & ~(PAGE_BYTES - 1);
-    if (qk_sbrk(address - (uint32_t)end + surface_capacity) != end)
+    if (qk_sbrk(address - (uint32_t)end + capacity) != end)
         return false;
     *pixels = (uint32_t *)(uintptr_t)address;
     return true;
@@ -252,7 +308,7 @@ static uint32_t allocate_surface(const message_t *request) {
         Surface *surface = &surfaces[i];
         if (surface->owner_pid)
             continue;
-        if (!reserve_pixels(&surface->pixels))
+        if (!reserve_pixels(&surface->pixels, surface_capacity))
             return 0;
         memset(surface->pixels, 0, surface_capacity);
         surface->owner_pid = request->sender_pid;
@@ -261,6 +317,13 @@ static uint32_t allocate_surface(const message_t *request) {
         surface->y = slot_position(framebuffer.height - height, i);
         surface->width = width;
         surface->height = height;
+        surface->workspace = active_workspace;
+        uint32_t length = 0;
+        while (length < sizeof(surface->title) - 1 && request->payload[length]) {
+            uint8_t c = request->payload[length];
+            surface->title[length++] = c >= 32 && c <= 126 ? (char)c : '?';
+        }
+        surface->title[length] = 0;
         surface->ready = false;
         surface->presented = false;
         for (uint32_t z = surface_count; z > position; --z)
@@ -274,7 +337,27 @@ static uint32_t allocate_surface(const message_t *request) {
 
 static void create_surface(const message_t *request) {
     reap_missing_owners();
-    uint32_t id = allocate_surface(request);
+    uint32_t id = 0;
+    if (request->sender_pid == desktop_pid) {
+        uint64_t height = (uint64_t)framebuffer.height + DESKTOP_PANEL_HEIGHT;
+        uint64_t bytes = (uint64_t)framebuffer.width * height * sizeof(uint32_t);
+        if (!desktop.owner_pid && bytes <= MAX_SURFACE_BYTES) {
+            uint32_t capacity = ((uint32_t)bytes + PAGE_BYTES - 1) & ~(PAGE_BYTES - 1);
+            uint32_t panel_bytes = framebuffer.width * DESKTOP_PANEL_HEIGHT * sizeof(uint32_t);
+            uint32_t panel_capacity = (panel_bytes + PAGE_BYTES - 1) & ~(PAGE_BYTES - 1);
+            if (reserve_pixels(&panel_pixels, panel_capacity) && reserve_pixels(&desktop.pixels, capacity)) {
+                memset(desktop.pixels, 0, capacity);
+                memset(panel_pixels, 0, panel_bytes);
+                desktop.owner_pid = desktop_pid;
+                desktop.id = MAX_SURFACES + 1;
+                desktop.width = framebuffer.width;
+                desktop.height = (uint32_t)height;
+                id = desktop.id;
+            }
+        }
+    } else {
+        id = allocate_surface(request);
+    }
     message_t reply = {.type = id ? MSG_WIN_CREATED : MSG_ERROR, .data1 = id};
     qk_sys_ipc_send(request->sender_pid, &reply);
 }
@@ -305,7 +388,8 @@ static Surface *surface_at_pointer(void) {
     uint32_t y = (uint32_t)pointer_y;
     for (uint32_t i = surface_count; i > 0; --i) {
         Surface *surface = stack[i - 1];
-        if (surface->presented && x >= surface->x && x - surface->x < surface->width &&
+        if (surface->workspace == active_workspace && surface->presented &&
+            x >= surface->x && x - surface->x < surface->width &&
             y >= surface->y && y - surface->y < surface->height)
             return surface;
     }
@@ -403,7 +487,7 @@ static void notify_resize(Surface *surface) {
 static bool offer_resize(Surface *surface, uint32_t width, uint32_t height) {
     if (width == surface->width && height == surface->height)
         return true;
-    if (surface->pending_width || !reserve_pixels(&surface->spare_pixels))
+    if (surface->pending_width || !reserve_pixels(&surface->spare_pixels, surface_capacity))
         return false;
 
     uint32_t bytes = width * height * sizeof(uint32_t);
@@ -465,7 +549,8 @@ static void configure_surface(const message_t *request) {
     bool resizing = request->type == MSG_WM_RESIZE;
     uint8_t button = resizing ? MOUSE_BTN_RIGHT : MOUSE_BTN_LEFT;
     bool final = request->payload[0] != 0;
-    if (surface && surface->presented && request->data1 == wm_drag.token &&
+    if (surface && surface->workspace == active_workspace && surface->presented &&
+        request->data1 == wm_drag.token &&
         button == wm_drag.button && (!final || !wm_drag.active)) {
         if (resizing) {
             if (resize_surface(surface, request, final))
@@ -480,6 +565,13 @@ static void configure_surface(const message_t *request) {
     qk_sys_ipc_send(wm_pid, &reply);
 }
 
+static bool panel_hit_at(uint32_t x) {
+    for (uint32_t i = 0; i < panel_hit_count; ++i)
+        if (x >= panel_hits[i].start && x < panel_hits[i].end)
+            return true;
+    return false;
+}
+
 static void handle_pointer(message_t *message) {
     Event event;
     memcpy(&event, message->payload, sizeof(event));
@@ -491,6 +583,31 @@ static void handle_pointer(message_t *message) {
         repaint_pending = true;
     pointer_x = event.x;
     pointer_y = event.y;
+
+    bool left_press = event.type == EVENT_MOUSE_DOWN && event.button == MOUSE_BTN_LEFT;
+    if (left_press)
+        panel_grab = false;
+    if (panel_grab) {
+        if ((event.type == EVENT_MOUSE_UP && event.button == MOUSE_BTN_LEFT) ||
+            (event.type == EVENT_MOUSE_MOVE && !(event.button & MOUSE_BTN_LEFT)))
+            panel_grab = false;
+        return;
+    }
+    if (left_press && desktop.presented && !pointer_grab && !wm_drag.active &&
+        event.y < DESKTOP_PANEL_HEIGHT) {
+        if (panel_generation != shown_panel_generation)
+            return;
+        if (panel_hit_at((uint32_t)event.x)) {
+            wm_drag.surface = 0;
+            panel_grab = true;
+            message->data1 = shown_panel_generation;
+            qk_sys_ipc_send(desktop.owner_pid, message);
+            return;
+        }
+    }
+
+    if (active_workspace != shown_workspace)
+        return;
 
     Surface *target = pointer_grab ? pointer_grab : surface_at_pointer();
     if (handle_window_gesture(target, event))
@@ -514,6 +631,69 @@ static void handle_pointer(message_t *message) {
         send_pointer_event(target, message, event);
 }
 
+static bool update_panel(const message_t *request) {
+    uint32_t count = request->data1;
+    desktop_panel_hit_t updated[DESKTOP_PANEL_HIT_LIMIT];
+    if (count > DESKTOP_PANEL_HIT_LIMIT || !buffer_is_mapped(&desktop, desktop.pixels))
+        return false;
+    memcpy(updated, request->payload, count * sizeof(updated[0]));
+    for (uint32_t i = 0; i < count; ++i)
+        if (updated[i].start >= updated[i].end || updated[i].end > desktop.width ||
+            (i && updated[i - 1].end > updated[i].start))
+            return false;
+    memcpy(panel_hits, updated, count * sizeof(updated[0]));
+    const uint32_t *overlay = desktop.pixels + framebuffer.height * desktop.width;
+    memcpy(panel_pixels, overlay, desktop.width * DESKTOP_PANEL_HEIGHT * sizeof(*panel_pixels));
+    panel_hit_count = count;
+    panel_generation = request->data2;
+    desktop.ready = true;
+    repaint_pending = true;
+    return true;
+}
+
+static void handle_desktop_request(const message_t *request) {
+    if (request->sender_pid != desktop.owner_pid || desktop.owner_pid <= 0)
+        return;
+
+    message_t reply = {.type = MSG_ERROR};
+    if (request->type == MSG_DESKTOP_GET_STATE) {
+        const Surface *focused = focused_surface();
+        reply.type = MSG_DESKTOP_STATE;
+        reply.data1 = active_workspace;
+        reply.data2 = focused ? focused->id : 0;
+        for (uint32_t i = 0; i < MAX_SURFACES; ++i) {
+            const Surface *surface = &surfaces[i];
+            if (surface->owner_pid <= 0 || !surface->ready)
+                continue;
+            desktop_window_info_t entry = {.id = surface->id, .owner_pid = (uint32_t)surface->owner_pid,
+                                           .workspace = surface->workspace};
+            memcpy(entry.title, surface->title, strlen(surface->title));
+            memcpy(reply.payload + reply.data3 * sizeof(entry), &entry, sizeof(entry));
+            ++reply.data3;
+        }
+    } else if (request->type == MSG_DESKTOP_PANEL_UPDATE) {
+        if (update_panel(request))
+            reply.type = MSG_OK;
+    } else if (!pointer_grab && !wm_drag.active && request->type == MSG_DESKTOP_SWITCH_WORKSPACE &&
+               request->data1 < DESKTOP_WORKSPACES) {
+        wm_drag.surface = 0;
+        clear_resize_preview();
+        repaint_pending |= active_workspace != request->data1;
+        active_workspace = request->data1;
+        reply.type = MSG_OK;
+    } else if (!pointer_grab && !wm_drag.active && request->type == MSG_DESKTOP_FOCUS_WINDOW &&
+               request->data1 > 0 && request->data1 <= MAX_SURFACES) {
+        Surface *surface = &surfaces[request->data1 - 1];
+        if (surface->owner_pid > 0 && (uint32_t)surface->owner_pid == request->data2 &&
+            surface->workspace == active_workspace && surface->presented) {
+            wm_drag.surface = 0;
+            raise_surface(surface);
+            reply.type = MSG_OK;
+        }
+    }
+    qk_sys_ipc_send(desktop.owner_pid, &reply);
+}
+
 static void handle_message(message_t *message) {
     if (message->type == MSG_ALARM && message->sender_pid == 0) {
         resize_alarm_armed = false;
@@ -521,6 +701,10 @@ static void handle_message(message_t *message) {
         return;
     }
     if (message->type == MSG_PROCESS_TERMINATED && message->sender_pid == 0) {
+        if (desktop_pid > 0 && (uint32_t)desktop_pid == message->data1) {
+            retire_desktop();
+            return;
+        }
         for (uint32_t i = 0; i < surface_count; ++i) {
             if ((uint32_t)stack[i]->owner_pid == message->data1) {
                 retire_surface(i);
@@ -544,12 +728,13 @@ static void handle_message(message_t *message) {
         surface = surface_for_owner(message->sender_pid);
         if (surface && buffer_is_mapped(surface, surface->pixels)) {
             surface->ready = true;
-            repaint_pending = true;
+            repaint_pending |= surface == &desktop || surface->workspace == active_workspace;
         }
         break;
     case MSG_KEY_EVENT:
         surface = focused_surface();
-        if (surface && message->sender_pid == qk_get_server_pid(QK_SERVER_INPUT))
+        if (surface && active_workspace == shown_workspace &&
+            message->sender_pid == qk_get_server_pid(QK_SERVER_INPUT))
             qk_sys_ipc_send(surface->owner_pid, message);
         break;
     case MSG_MOUSE_EVENT:
@@ -559,6 +744,12 @@ static void handle_message(message_t *message) {
     case MSG_WM_MOVE:
     case MSG_WM_RESIZE:
         configure_surface(message);
+        break;
+    case MSG_DESKTOP_GET_STATE:
+    case MSG_DESKTOP_SWITCH_WORKSPACE:
+    case MSG_DESKTOP_FOCUS_WINDOW:
+    case MSG_DESKTOP_PANEL_UPDATE:
+        handle_desktop_request(message);
         break;
     case MSG_CLIP_GET:
         if (surface_for_owner(message->sender_pid)) {
@@ -596,7 +787,7 @@ static void receive_batch(void) {
     }
     reap_missing_owners();
     retry_resizes();
-    bool full_batch = received == RECEIVE_BATCH_SIZE && surface_count > 0;
+    bool full_batch = received == RECEIVE_BATCH_SIZE && (surface_count > 0 || desktop.owner_pid > 0);
     if (repaint_pending || full_batch) {
         repaint_pending = false;
         paint(full_batch);
@@ -616,6 +807,7 @@ int main(void) {
     pointer_x = framebuffer.width / 2;
     pointer_y = framebuffer.height / 2;
     wm_pid = qk_get_server_pid(QK_SERVER_WINDOW_MANAGER);
+    desktop_pid = qk_get_server_pid(QK_SERVER_DESKTOP_SHELL);
     load_cursor();
     paint(false);
     for (;;)

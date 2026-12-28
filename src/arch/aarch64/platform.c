@@ -14,6 +14,7 @@ extern uint8_t _mod_input_server_start[], _mod_input_server_end[];
 extern uint8_t _mod_time_server_start[], _mod_time_server_end[];
 extern uint8_t _mod_display_start[], _mod_display_end[];
 extern uint8_t _mod_wm_start[], _mod_wm_end[];
+extern uint8_t _mod_shell_start[], _mod_shell_end[];
 extern uint8_t _mod_terminal_start[], _mod_terminal_end[];
 extern uint8_t _mod_ttysh_start[], _mod_ttysh_end[];
 extern uint8_t _mod_init_start[], _mod_init_end[];
@@ -33,6 +34,7 @@ static const boot_module_t boot_modules[] = {
     {"time_server", _mod_time_server_start, _mod_time_server_end, -1},
     {"display_server", _mod_display_start, _mod_display_end, 1},
     {"window_manager", _mod_wm_start, _mod_wm_end, 5},
+    {"desktop_shell", _mod_shell_start, _mod_shell_end, 6},
     {"ttysh", _mod_ttysh_start, _mod_ttysh_end, 3},
     {"terminal", _mod_terminal_start, _mod_terminal_end, 4},
     {"init", _mod_init_start, _mod_init_end, -1},

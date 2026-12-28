@@ -1467,7 +1467,8 @@ void main() {
                         r.data2 = current_file_page_count;
                         r.data3 = current_file_page_offset;
                         uint32_t first_batch =
-                            current_file_page_count < 128 ? current_file_page_count : 128;
+                            current_file_page_count < FILE_PAGE_BATCH_COUNT ? current_file_page_count
+                                                                          : FILE_PAGE_BATCH_COUNT;
                         memcpy(r.payload, current_file_pages, first_batch * sizeof(uint32_t));
                     }
                 }
@@ -1479,7 +1480,7 @@ void main() {
             uint32_t pg_off = msg.data1;
             if (pg_off < current_file_page_count) {
                 uint32_t avail = current_file_page_count - pg_off;
-                uint32_t send = avail < 128 ? avail : 128;
+                uint32_t send = avail < FILE_PAGE_BATCH_COUNT ? avail : FILE_PAGE_BATCH_COUNT;
                 memcpy(r.payload, current_file_pages + pg_off, send * sizeof(uint32_t));
                 r.type = MSG_FILE_SIZE;
                 r.data1 = send;

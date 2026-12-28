@@ -68,9 +68,6 @@ AtlasFont *gui_icons = 0;
 #define DEFAULT_SIZE 17
 #define TEXT_Y_OFFSET 13
 
-static stbtt_fontinfo g_ttf;
-static int g_ttf_ready = 0;
-static float g_scale = 0.0f;
 static int g_ascent_px = 0;
 static int g_line_h = 0;
 static stbtt_fontinfo g_icon_ttf;
@@ -83,44 +80,57 @@ typedef struct {
     int w, h, xoff, yoff, adv;
     int size;
 } CGlyph;
-static CGlyph g_cache[CACHE_SZ];
 
-static CGlyph *glyph_get(uint32_t cp, int size) {
-    float sc = stbtt_ScaleForPixelHeight(&g_ttf, (float)size);
-    if (cp < CACHE_SZ) {
-        CGlyph *cg = &g_cache[cp];
-        if (cg->size != size) {
-            font_free(cg->bm);
-            cg->bm = stbtt_GetCodepointBitmap(&g_ttf, 0, sc, (int)cp, &cg->w, &cg->h, &cg->xoff,
-                                              &cg->yoff);
-            int adv, lsb;
-            stbtt_GetCodepointHMetrics(&g_ttf, (int)cp, &adv, &lsb);
-            cg->adv = (int)(adv * sc + 0.5f);
-            cg->size = size;
+struct FontFace {
+    stbtt_fontinfo ttf;
+    CGlyph cache[CACHE_SZ];
+    CGlyph scratch;
+};
+
+static FontFace default_face;
+static FontStyle default_style = {.size = DEFAULT_SIZE};
+
+static void sharpen_coverage(uint8_t *bitmap, int width, int height) {
+    if (!bitmap)
+        return;
+    const int scale = 255 * 255;
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            int a = bitmap[x];
+            int smoothstep = (a * a * (3 * 255 - 2 * a) + scale / 2) / scale;
+            bitmap[x] = (a + 3 * smoothstep + 2) / 4;
         }
-        return cg;
+        bitmap += width;
     }
+}
 
-    static CGlyph tmp;
-    font_free(tmp.bm);
-    float sc2 = stbtt_ScaleForPixelHeight(&g_ttf, (float)size);
-    tmp.bm =
-        stbtt_GetCodepointBitmap(&g_ttf, 0, sc2, (int)cp, &tmp.w, &tmp.h, &tmp.xoff, &tmp.yoff);
+static CGlyph *glyph_get(FontFace *face, uint32_t cp, int size) {
+    CGlyph *glyph = cp < CACHE_SZ ? &face->cache[cp] : &face->scratch;
+    if (cp < CACHE_SZ && glyph->size == size)
+        return glyph;
+    float scale = stbtt_ScaleForPixelHeight(&face->ttf, (float)size);
+    font_free(glyph->bm);
+    glyph->bm = stbtt_GetCodepointBitmap(&face->ttf, 0, scale, (int)cp, &glyph->w, &glyph->h,
+                                         &glyph->xoff, &glyph->yoff);
+    sharpen_coverage(glyph->bm, glyph->w, glyph->h);
     int adv, lsb;
-    stbtt_GetCodepointHMetrics(&g_ttf, (int)cp, &adv, &lsb);
-    tmp.adv = (int)(adv * sc2 + 0.5f);
-    return &tmp;
+    stbtt_GetCodepointHMetrics(&face->ttf, (int)cp, &adv, &lsb);
+    glyph->adv = (int)(adv * scale + 0.5f);
+    glyph->size = size;
+    return glyph;
 }
 
 static void ttf_init(uint8_t *data) {
-    if (!stbtt_InitFont(&g_ttf, data, 0))
+    stbtt_fontinfo ttf = {0};
+    if (!stbtt_InitFont(&ttf, data, 0))
         return;
-    g_ttf_ready = 1;
-    g_scale = stbtt_ScaleForPixelHeight(&g_ttf, (float)DEFAULT_SIZE);
+    default_face.ttf = ttf;
+    default_style.face = &default_face;
+    float scale = stbtt_ScaleForPixelHeight(&ttf, (float)DEFAULT_SIZE);
     int asc, desc, lg;
-    stbtt_GetFontVMetrics(&g_ttf, &asc, &desc, &lg);
-    g_ascent_px = (int)(asc * g_scale + 0.5f);
-    g_line_h = (int)((asc - desc + lg) * g_scale + 0.5f);
+    stbtt_GetFontVMetrics(&ttf, &asc, &desc, &lg);
+    g_ascent_px = (int)(asc * scale + 0.5f);
+    g_line_h = (int)((asc - desc + lg) * scale + 0.5f);
     if (g_line_h < DEFAULT_SIZE)
         g_line_h = DEFAULT_SIZE + 2;
 
@@ -135,8 +145,8 @@ static void ttf_init(uint8_t *data) {
     user_font->glyphs = 0;
     user_font->bitmap = 0;
     for (int i = 0; i < CACHE_SZ; ++i) {
-        font_free(g_cache[i].bm);
-        g_cache[i] = (CGlyph){0};
+        font_free(default_face.cache[i].bm);
+        default_face.cache[i] = (CGlyph){0};
     }
 }
 
@@ -229,23 +239,43 @@ static uint8_t *read_file_from_disk(const char *path, uint32_t *out_size) {
     return data;
 }
 
-int font_atlas_load_from_disk(const char *path) {
+static uint8_t *read_ttf(const char *path) {
     uint32_t size = 0;
     uint8_t *data = read_file_from_disk(path, &size);
     /* TrueType's sfnt signature is 0x00010000 in big endian. */
     if (!data || size < 4 || data[0] != 0 || data[1] != 1 || data[2] != 0 || data[3] != 0) {
         free(data);
-        return -1;
+        return 0;
     }
+    return data;
+}
+
+FontFace *font_face_load(const char *path) {
+    uint8_t *data = read_ttf(path);
+    if (!data)
+        return 0;
+    FontFace *face = malloc(sizeof(*face));
+    if (face) {
+        memset(face, 0, sizeof(*face));
+        if (stbtt_InitFont(&face->ttf, data, 0))
+            return face;
+        free(face);
+    }
+    free(data);
+    return 0;
+}
+
+int font_atlas_load_from_disk(const char *path) {
+    uint8_t *data = read_ttf(path);
+    if (!data)
+        return -1;
     font_atlas_init(data);
     return user_font ? 0 : -1;
 }
 
 int icon_font_load_from_disk(const char *path) {
-    uint32_t size = 0;
-    uint8_t *data = read_file_from_disk(path, &size);
-    if (!data || size < 4 || data[0] != 0 || data[1] != 1 || data[2] != 0 || data[3] != 0 ||
-        !stbtt_InitFont(&g_icon_ttf, data, 0)) {
+    uint8_t *data = read_ttf(path);
+    if (!data || !stbtt_InitFont(&g_icon_ttf, data, 0)) {
         free(data);
         return -1;
     }
@@ -299,13 +329,16 @@ static GlyphInfo *glyph_find_atlas(AtlasFont *font, uint32_t cp) {
     return 0;
 }
 
-int get_codepoint_width(uint32_t cp) {
-    if (g_ttf_ready) {
+int get_codepoint_width_styled(uint32_t cp, FontStyle style) {
+    if (style.size <= 0)
+        return 0;
+    FontFace *face = style.face ? style.face : default_style.face;
+    if (face) {
         if (cp < CACHE_SZ)
-            return glyph_get(cp, DEFAULT_SIZE)->adv;
+            return glyph_get(face, cp, style.size)->adv;
         int adv, lsb;
-        stbtt_GetCodepointHMetrics(&g_ttf, (int)cp, &adv, &lsb);
-        return (int)(adv * g_scale + 0.5f);
+        stbtt_GetCodepointHMetrics(&face->ttf, (int)cp, &adv, &lsb);
+        return (int)(adv * stbtt_ScaleForPixelHeight(&face->ttf, (float)style.size) + 0.5f);
     }
     if (!user_font)
         return 0;
@@ -313,11 +346,15 @@ int get_codepoint_width(uint32_t cp) {
     return g ? g->advance : (int)user_font->line_height / 2;
 }
 
+int get_codepoint_width(uint32_t cp) {
+    return get_codepoint_width_styled(cp, default_style);
+}
+
 int get_char_width(char c) {
     return get_codepoint_width((uint32_t)(uint8_t)c);
 }
 
-int get_string_width(const char *str) {
+int get_string_width_styled(const char *str, FontStyle style) {
     if (!str)
         return 0;
     int w = 0;
@@ -325,22 +362,26 @@ int get_string_width(const char *str) {
     while (*p) {
         uint32_t cp;
         int n = utf8_decode(p, &cp);
-        w += get_codepoint_width(cp);
+        w += get_codepoint_width_styled(cp, style);
         p += n;
     }
     return w;
 }
 
+int get_string_width(const char *str) {
+    return get_string_width_styled(str, default_style);
+}
+
 int get_font_height(void) {
-    if (g_ttf_ready)
+    if (default_style.face)
         return g_line_h;
     return user_font ? (int)user_font->line_height : 0;
 }
 
-int draw_codepoint_vector(gfx_context_t *ctx, int x, int y, uint32_t cp, uint32_t color) {
-    y -= TEXT_Y_OFFSET;
-    if (g_ttf_ready) {
-        CGlyph *cg = glyph_get(cp, DEFAULT_SIZE);
+static int draw_glyph(gfx_context_t *ctx, int x, int baseline, uint32_t cp, uint32_t color,
+                      FontStyle style) {
+    if (style.face) {
+        CGlyph *cg = glyph_get(style.face, cp, style.size);
         if (!cg)
             return x;
         if (!cg->bm)
@@ -354,8 +395,7 @@ int draw_codepoint_vector(gfx_context_t *ctx, int x, int y, uint32_t cp, uint32_
                 if (a > 0) {
                     uint32_t c2 =
                         ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g2 << 8) | b;
-                    gfx_put_pixel_aa(ctx, x + cg->xoff + ix, y + g_ascent_px + cg->yoff + iy, c2,
-                                     a);
+                    gfx_put_pixel_aa(ctx, x + cg->xoff + ix, baseline + cg->yoff + iy, c2, a);
                 }
             }
         }
@@ -368,7 +408,7 @@ int draw_codepoint_vector(gfx_context_t *ctx, int x, int y, uint32_t cp, uint32_
         return x + (int)user_font->line_height / 2;
     if (g->w == 0)
         return x + g->advance;
-    int top_y = y + g->off_y;
+    int top_y = baseline - (int)user_font->ascent + g->off_y;
     for (int iy = 0; iy < g->h; iy++) {
         for (int ix = 0; ix < g->w; ix++) {
             uint32_t px = user_font->bitmap[(g->y + iy) * user_font->tex_width + (g->x + ix)];
@@ -380,30 +420,45 @@ int draw_codepoint_vector(gfx_context_t *ctx, int x, int y, uint32_t cp, uint32_
     return x + g->advance;
 }
 
+static int text_baseline(int y) {
+    int ascent = default_style.face ? g_ascent_px : (user_font ? (int)user_font->ascent : 0);
+    return y - TEXT_Y_OFFSET + ascent;
+}
+
+int draw_codepoint_vector(gfx_context_t *ctx, int x, int y, uint32_t cp, uint32_t color) {
+    return draw_glyph(ctx, x, text_baseline(y), cp, color, default_style);
+}
+
 int draw_char_vector(gfx_context_t *ctx, int x, int y, char c, uint32_t color) {
     return draw_codepoint_vector(ctx, x, y, (uint32_t)(uint8_t)c, color);
 }
 
-void draw_string_vector(gfx_context_t *ctx, int x, int y, const char *str, uint32_t color) {
-    if (!str)
+void draw_string_styled(gfx_context_t *ctx, int x, int baseline, const char *str, uint32_t color,
+                        FontStyle style) {
+    if (!str || style.size <= 0)
         return;
-    int lh = get_font_height();
+    if (!style.face)
+        style.face = default_style.face;
+    int lh = style.face && style.size != DEFAULT_SIZE ? style.size : get_font_height();
     int start_x = x;
     const uint8_t *p = (const uint8_t *)str;
     while (*p) {
         if (*p == '\n') {
-            y += lh;
+            baseline += lh;
             x = start_x;
             p++;
             continue;
         }
         uint32_t cp;
         int n = utf8_decode(p, &cp);
-        x = draw_codepoint_vector(ctx, x, y, cp, color);
+        x = draw_glyph(ctx, x, baseline, cp, color, style);
         p += n;
     }
 }
 
+void draw_string_vector(gfx_context_t *ctx, int x, int y, const char *str, uint32_t color) {
+    draw_string_styled(ctx, x, text_baseline(y), str, color, default_style);
+}
 
 
 
@@ -443,6 +498,7 @@ void draw_icon_sized(gfx_context_t *ctx, AtlasFont *atlas, int x, int y, uint32_
             font_free(bitmap);
             return;
         }
+        sharpen_coverage(bitmap, width, height);
         entry = &g_icon_cache[g_icon_cache_next++ % ICON_GLYPH_CACHE_SIZE];
         font_free(entry->bitmap);
         entry->codepoint = icon_id;

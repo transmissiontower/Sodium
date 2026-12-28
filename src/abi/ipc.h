@@ -31,6 +31,7 @@ typedef struct {
 #define MSG_FILE_READ 311
 #define MSG_FILE_PEEK 312
 #define MSG_FILE_GET_PAGES 313
+#define FILE_PAGE_BATCH_COUNT 128u
 #define MSG_WIN_SET_PIXEL 55
 #define MSG_WIN_DRAW_LINE 56
 #define MSG_WIN_DRAW_RECT 57
@@ -54,6 +55,24 @@ typedef struct {
 #define MSG_WM_DRAG_UPDATE 76
 #define MSG_WM_MOVE 77
 #define MSG_WM_RESIZE 78
+#define MSG_DESKTOP_GET_STATE 79
+#define MSG_DESKTOP_STATE 80
+#define MSG_DESKTOP_SWITCH_WORKSPACE 81
+#define MSG_DESKTOP_FOCUS_WINDOW 82
+#define MSG_DESKTOP_PANEL_UPDATE 83
+#define DESKTOP_PANEL_HEIGHT 46
+#define DESKTOP_WORKSPACES 4
+#define DESKTOP_WINDOW_LIMIT 4
+#define DESKTOP_PANEL_HIT_LIMIT 16
+typedef struct {
+    uint32_t start, end;
+} desktop_panel_hit_t;
+typedef struct {
+    uint32_t id;
+    uint32_t owner_pid;
+    uint32_t workspace;
+    char title[48];
+} desktop_window_info_t;
 #define MSG_ALARM 500
 #define MSG_SIGNAL 501
 #define MSG_TERM_ATTACH 600
