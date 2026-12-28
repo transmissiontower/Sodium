@@ -135,6 +135,7 @@ void *realloc(void *ptr, size_t new_size) {
     free(ptr);
     return replacement;
 }
+
 void memcpy32(void *dest, const void *src, uint32_t count_bytes) {
     uint32_t *d = (uint32_t *)dest;
     const uint32_t *s = (const uint32_t *)src;

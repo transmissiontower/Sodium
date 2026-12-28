@@ -2,8 +2,7 @@
 #define FAT_H
 #include "stdint.h"
 typedef struct {
-    uint8_t jmp[3];
-    char oem[8];
+    uint8_t padding_before_bpb[11];
     uint16_t bytes_per_sector;
     uint8_t sectors_per_cluster;
     uint16_t reserved_sectors;
@@ -12,22 +11,10 @@ typedef struct {
     uint16_t total_sectors_small;
     uint8_t media_type;
     uint16_t sectors_per_fat;
-    uint16_t sectors_per_track;
-    uint16_t heads;
-    uint32_t hidden_sectors;
+    uint8_t unused_geometry[8];
     uint32_t total_sectors_large;
-
-    uint8_t drive_number;
-    uint8_t reserved;
-    uint8_t signature;
-    uint32_t vol_id;
-    char vol_label[11];
-    char fs_type[8];
-
 } __attribute__((packed)) fat_boot_sector_t;
 
-#define FAT32_SECTORS_PER_FAT(buf) (*(uint32_t *)((uint8_t *)(buf) + 0x24))
-#define FAT32_ROOT_CLUSTER(buf) (*(uint32_t *)((uint8_t *)(buf) + 0x2C))
 typedef struct {
     char filename[8];
     char ext[3];

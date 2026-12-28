@@ -46,7 +46,7 @@ USER_OBJECTS=(
     "$USER_DIR/socket.o"
     "$USER_DIR/time.o"
 )
-LINK_FLAGS="-nostdlib -Wl,-T,$ROOT/src/user/linker.ld ${USER_OBJECTS[*]}"
+LINK_FLAGS="-nostdlib -Wl,-T,$ROOT/build/user.ld ${USER_OBJECTS[*]}"
 USER_FLAGS="-ffreestanding -fno-builtin -I$ROOT/src/include -include sys/select.h"
 
 cmake -S "$CURL_SOURCE_DIR" -B "$CURL_BUILD_DIR" \
@@ -122,10 +122,11 @@ for object in "$CLI_OBJECT_DIR"/toolx/*.obj; do
 done
 CLI_OBJECTS+=("$RENAMED_MAIN")
 
-"$LD" -T "$ROOT/src/user/linker.ld" -nostdlib \
+"$LD" -T "$ROOT/build/user.ld" -nostdlib \
     -o "$USER_DIR/command_curl.elf" \
     "${USER_OBJECTS[@]}" \
     "$USER_DIR/command_runtime.o" "$USER_DIR/curl_command.o" \
     "${CLI_OBJECTS[@]}" "$CURL_BUILD_DIR/lib/libcurl.a" "$LIBGCC"
 
+"${CROSS}elfedit" --output-abiversion 1 "$USER_DIR/command_curl.elf"
 echo "Built $USER_DIR/command_curl.elf"

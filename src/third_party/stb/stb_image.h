@@ -232,56 +232,6 @@ typedef unsigned char validate_uint32[sizeof(stbi__uint32) == 4 ? 1 : -1];
 #ifndef STBI_REALLOC_SIZED
 #define STBI_REALLOC_SIZED(p, oldsz, newsz) STBI_REALLOC(p, newsz)
 #endif
-#if defined(__x86_64__) || defined(_M_X64)
-#define STBI__X64_TARGET
-#elif defined(__i386) || defined(_M_IX86)
-#define STBI__X86_TARGET
-#endif
-#if defined(__GNUC__) && defined(STBI__X86_TARGET) && !defined(__SSE2__) && !defined(STBI_NO_SIMD)
-#define STBI_NO_SIMD
-#endif
-#if defined(__MINGW32__) && defined(STBI__X86_TARGET) && !defined(STBI_MINGW_ENABLE_SSE2) && \
-    !defined(STBI_NO_SIMD)
-#define STBI_NO_SIMD
-#endif
-#if !defined(STBI_NO_SIMD) && (defined(STBI__X86_TARGET) || defined(STBI__X64_TARGET))
-#define STBI_SSE2
-#include <emmintrin.h>
-#ifdef _MSC_VER
-#if _MSC_VER >= 1400
-#include <intrin.h>
-static int stbi__cpuid3(void) {
-    int info[4];
-    __cpuid(info, 1);
-    return info[3];
-}
-#else
-static int stbi__cpuid3(void) {
-    int res;
-    __asm {
-      mov  eax,1
-      cpuid
-      mov  res,edx
-    }
-    return res;
-}
-#endif
-#define STBI_SIMD_ALIGN(type, name) __declspec(align(16)) type name
-#if !defined(STBI_NO_JPEG) && defined(STBI_SSE2)
-static int stbi__sse2_available(void) {
-    int info3 = stbi__cpuid3();
-    return ((info3 >> 26) & 1) != 0;
-}
-#endif
-#else
-#define STBI_SIMD_ALIGN(type, name) type name __attribute__((aligned(16)))
-#if !defined(STBI_NO_JPEG) && defined(STBI_SSE2)
-static int stbi__sse2_available(void) {
-    return 1;
-}
-#endif
-#endif
-#endif
 #if defined(STBI_NO_SIMD) && defined(STBI_NEON)
 #undef STBI_NEON
 #endif
@@ -1775,150 +1725,6 @@ static void stbi__idct_block(stbi_uc *out, int out_stride, short data[64]) {
         o[4] = stbi__clamp((x3 - t0) >> 17);
     }
 }
-#ifdef STBI_SSE2
-static void stbi__idct_simd(stbi_uc *out, int out_stride, short data[64]) {
-    __m128i row0, row1, row2, row3, row4, row5, row6, row7;
-    __m128i tmp;
-#define dct_const(x, y) _mm_setr_epi16((x), (y), (x), (y), (x), (y), (x), (y))
-#define dct_rot(out0, out1, x, y, c0, c1)          \
-    __m128i c0##lo = _mm_unpacklo_epi16((x), (y)); \
-    __m128i c0##hi = _mm_unpackhi_epi16((x), (y)); \
-    __m128i out0##_l = _mm_madd_epi16(c0##lo, c0); \
-    __m128i out0##_h = _mm_madd_epi16(c0##hi, c0); \
-    __m128i out1##_l = _mm_madd_epi16(c0##lo, c1); \
-    __m128i out1##_h = _mm_madd_epi16(c0##hi, c1)
-#define dct_widen(out, in)                                                              \
-    __m128i out##_l = _mm_srai_epi32(_mm_unpacklo_epi16(_mm_setzero_si128(), (in)), 4); \
-    __m128i out##_h = _mm_srai_epi32(_mm_unpackhi_epi16(_mm_setzero_si128(), (in)), 4)
-#define dct_wadd(out, a, b)                        \
-    __m128i out##_l = _mm_add_epi32(a##_l, b##_l); \
-    __m128i out##_h = _mm_add_epi32(a##_h, b##_h)
-#define dct_wsub(out, a, b)                        \
-    __m128i out##_l = _mm_sub_epi32(a##_l, b##_l); \
-    __m128i out##_h = _mm_sub_epi32(a##_h, b##_h)
-#define dct_bfly32o(out0, out1, a, b, bias, s)                                      \
-    {                                                                               \
-        __m128i abiased_l = _mm_add_epi32(a##_l, bias);                             \
-        __m128i abiased_h = _mm_add_epi32(a##_h, bias);                             \
-        dct_wadd(sum, abiased, b);                                                  \
-        dct_wsub(dif, abiased, b);                                                  \
-        out0 = _mm_packs_epi32(_mm_srai_epi32(sum_l, s), _mm_srai_epi32(sum_h, s)); \
-        out1 = _mm_packs_epi32(_mm_srai_epi32(dif_l, s), _mm_srai_epi32(dif_h, s)); \
-    }
-#define dct_interleave8(a, b)    \
-    tmp = a;                     \
-    a = _mm_unpacklo_epi8(a, b); \
-    b = _mm_unpackhi_epi8(tmp, b)
-#define dct_interleave16(a, b)    \
-    tmp = a;                      \
-    a = _mm_unpacklo_epi16(a, b); \
-    b = _mm_unpackhi_epi16(tmp, b)
-#define dct_pass(bias, shift)                            \
-    {                                                    \
-        dct_rot(t2e, t3e, row2, row6, rot0_0, rot0_1);   \
-        __m128i sum04 = _mm_add_epi16(row0, row4);       \
-        __m128i dif04 = _mm_sub_epi16(row0, row4);       \
-        dct_widen(t0e, sum04);                           \
-        dct_widen(t1e, dif04);                           \
-        dct_wadd(x0, t0e, t3e);                          \
-        dct_wsub(x3, t0e, t3e);                          \
-        dct_wadd(x1, t1e, t2e);                          \
-        dct_wsub(x2, t1e, t2e);                          \
-                                                         \
-        dct_rot(y0o, y2o, row7, row3, rot2_0, rot2_1);   \
-        dct_rot(y1o, y3o, row5, row1, rot3_0, rot3_1);   \
-        __m128i sum17 = _mm_add_epi16(row1, row7);       \
-        __m128i sum35 = _mm_add_epi16(row3, row5);       \
-        dct_rot(y4o, y5o, sum17, sum35, rot1_0, rot1_1); \
-        dct_wadd(x4, y0o, y4o);                          \
-        dct_wadd(x5, y1o, y5o);                          \
-        dct_wadd(x6, y2o, y5o);                          \
-        dct_wadd(x7, y3o, y4o);                          \
-        dct_bfly32o(row0, row7, x0, x7, bias, shift);    \
-        dct_bfly32o(row1, row6, x1, x6, bias, shift);    \
-        dct_bfly32o(row2, row5, x2, x5, bias, shift);    \
-        dct_bfly32o(row3, row4, x3, x4, bias, shift);    \
-    }
-    __m128i rot0_0 =
-        dct_const(stbi__f2f(0.5411961f), stbi__f2f(0.5411961f) + stbi__f2f(-1.847759065f));
-    __m128i rot0_1 =
-        dct_const(stbi__f2f(0.5411961f) + stbi__f2f(0.765366865f), stbi__f2f(0.5411961f));
-    __m128i rot1_0 =
-        dct_const(stbi__f2f(1.175875602f) + stbi__f2f(-0.899976223f), stbi__f2f(1.175875602f));
-    __m128i rot1_1 =
-        dct_const(stbi__f2f(1.175875602f), stbi__f2f(1.175875602f) + stbi__f2f(-2.562915447f));
-    __m128i rot2_0 =
-        dct_const(stbi__f2f(-1.961570560f) + stbi__f2f(0.298631336f), stbi__f2f(-1.961570560f));
-    __m128i rot2_1 =
-        dct_const(stbi__f2f(-1.961570560f), stbi__f2f(-1.961570560f) + stbi__f2f(3.072711026f));
-    __m128i rot3_0 =
-        dct_const(stbi__f2f(-0.390180644f) + stbi__f2f(2.053119869f), stbi__f2f(-0.390180644f));
-    __m128i rot3_1 =
-        dct_const(stbi__f2f(-0.390180644f), stbi__f2f(-0.390180644f) + stbi__f2f(1.501321110f));
-    __m128i bias_0 = _mm_set1_epi32(512);
-    __m128i bias_1 = _mm_set1_epi32(65536 + (128 << 17));
-    row0 = _mm_load_si128((const __m128i *)(data + 0 * 8));
-    row1 = _mm_load_si128((const __m128i *)(data + 1 * 8));
-    row2 = _mm_load_si128((const __m128i *)(data + 2 * 8));
-    row3 = _mm_load_si128((const __m128i *)(data + 3 * 8));
-    row4 = _mm_load_si128((const __m128i *)(data + 4 * 8));
-    row5 = _mm_load_si128((const __m128i *)(data + 5 * 8));
-    row6 = _mm_load_si128((const __m128i *)(data + 6 * 8));
-    row7 = _mm_load_si128((const __m128i *)(data + 7 * 8));
-    dct_pass(bias_0, 10);
-    {
-        dct_interleave16(row0, row4);
-        dct_interleave16(row1, row5);
-        dct_interleave16(row2, row6);
-        dct_interleave16(row3, row7);
-        dct_interleave16(row0, row2);
-        dct_interleave16(row1, row3);
-        dct_interleave16(row4, row6);
-        dct_interleave16(row5, row7);
-        dct_interleave16(row0, row1);
-        dct_interleave16(row2, row3);
-        dct_interleave16(row4, row5);
-        dct_interleave16(row6, row7);
-    }
-    dct_pass(bias_1, 17);
-    {
-        __m128i p0 = _mm_packus_epi16(row0, row1);
-        __m128i p1 = _mm_packus_epi16(row2, row3);
-        __m128i p2 = _mm_packus_epi16(row4, row5);
-        __m128i p3 = _mm_packus_epi16(row6, row7);
-        dct_interleave8(p0, p2);
-        dct_interleave8(p1, p3);
-        dct_interleave8(p0, p1);
-        dct_interleave8(p2, p3);
-        dct_interleave8(p0, p2);
-        dct_interleave8(p1, p3);
-        _mm_storel_epi64((__m128i *)out, p0);
-        out += out_stride;
-        _mm_storel_epi64((__m128i *)out, _mm_shuffle_epi32(p0, 0x4e));
-        out += out_stride;
-        _mm_storel_epi64((__m128i *)out, p2);
-        out += out_stride;
-        _mm_storel_epi64((__m128i *)out, _mm_shuffle_epi32(p2, 0x4e));
-        out += out_stride;
-        _mm_storel_epi64((__m128i *)out, p1);
-        out += out_stride;
-        _mm_storel_epi64((__m128i *)out, _mm_shuffle_epi32(p1, 0x4e));
-        out += out_stride;
-        _mm_storel_epi64((__m128i *)out, p3);
-        out += out_stride;
-        _mm_storel_epi64((__m128i *)out, _mm_shuffle_epi32(p3, 0x4e));
-    }
-#undef dct_const
-#undef dct_rot
-#undef dct_widen
-#undef dct_wadd
-#undef dct_wsub
-#undef dct_bfly32o
-#undef dct_interleave8
-#undef dct_interleave16
-#undef dct_pass
-}
-#endif
 #ifdef STBI_NEON
 static void stbi__idct_simd(stbi_uc *out, int out_stride, short data[64]) {
     int16x8_t row0, row1, row2, row3, row4, row5, row6, row7;
@@ -2680,7 +2486,7 @@ static stbi_uc *stbi__resample_row_hv_2(stbi_uc *out, stbi_uc *in_near, stbi_uc 
     STBI_NOTUSED(hs);
     return out;
 }
-#if defined(STBI_SSE2) || defined(STBI_NEON)
+#ifdef STBI_NEON
 static stbi_uc *stbi__resample_row_hv_2_simd(stbi_uc *out, stbi_uc *in_near, stbi_uc *in_far, int w,
                                              int hs) {
     int i = 0, t0, t1;
@@ -2690,33 +2496,7 @@ static stbi_uc *stbi__resample_row_hv_2_simd(stbi_uc *out, stbi_uc *in_near, stb
     }
     t1 = 3 * in_near[0] + in_far[0];
     for (; i < ((w - 1) & ~7); i += 8) {
-#if defined(STBI_SSE2)
-        __m128i zero = _mm_setzero_si128();
-        __m128i farb = _mm_loadl_epi64((__m128i *)(in_far + i));
-        __m128i nearb = _mm_loadl_epi64((__m128i *)(in_near + i));
-        __m128i farw = _mm_unpacklo_epi8(farb, zero);
-        __m128i nearw = _mm_unpacklo_epi8(nearb, zero);
-        __m128i diff = _mm_sub_epi16(farw, nearw);
-        __m128i nears = _mm_slli_epi16(nearw, 2);
-        __m128i curr = _mm_add_epi16(nears, diff);
-        __m128i prv0 = _mm_slli_si128(curr, 2);
-        __m128i nxt0 = _mm_srli_si128(curr, 2);
-        __m128i prev = _mm_insert_epi16(prv0, t1, 0);
-        __m128i next = _mm_insert_epi16(nxt0, 3 * in_near[i + 8] + in_far[i + 8], 7);
-        __m128i bias = _mm_set1_epi16(8);
-        __m128i curs = _mm_slli_epi16(curr, 2);
-        __m128i prvd = _mm_sub_epi16(prev, curr);
-        __m128i nxtd = _mm_sub_epi16(next, curr);
-        __m128i curb = _mm_add_epi16(curs, bias);
-        __m128i even = _mm_add_epi16(prvd, curb);
-        __m128i odd = _mm_add_epi16(nxtd, curb);
-        __m128i int0 = _mm_unpacklo_epi16(even, odd);
-        __m128i int1 = _mm_unpackhi_epi16(even, odd);
-        __m128i de0 = _mm_srli_epi16(int0, 4);
-        __m128i de1 = _mm_srli_epi16(int1, 4);
-        __m128i outv = _mm_packus_epi16(de0, de1);
-        _mm_storeu_si128((__m128i *)(out + i * 2), outv);
-#elif defined(STBI_NEON)
+#ifdef STBI_NEON
         uint8x8_t farb = vld1_u8(in_far + i);
         uint8x8_t nearb = vld1_u8(in_near + i);
         int16x8_t diff = vreinterpretq_s16_u16(vsubl_u8(farb, nearb));
@@ -2802,52 +2582,10 @@ static void stbi__YCbCr_to_RGB_row(stbi_uc *out, const stbi_uc *y, const stbi_uc
         out += step;
     }
 }
-#if defined(STBI_SSE2) || defined(STBI_NEON)
+#ifdef STBI_NEON
 static void stbi__YCbCr_to_RGB_simd(stbi_uc *out, stbi_uc const *y, stbi_uc const *pcb,
                                     stbi_uc const *pcr, int count, int step) {
     int i = 0;
-#ifdef STBI_SSE2
-    if (step == 4) {
-        __m128i signflip = _mm_set1_epi8(-0x80);
-        __m128i cr_const0 = _mm_set1_epi16((short)(1.40200f * 4096.0f + 0.5f));
-        __m128i cr_const1 = _mm_set1_epi16(-(short)(0.71414f * 4096.0f + 0.5f));
-        __m128i cb_const0 = _mm_set1_epi16(-(short)(0.34414f * 4096.0f + 0.5f));
-        __m128i cb_const1 = _mm_set1_epi16((short)(1.77200f * 4096.0f + 0.5f));
-        __m128i y_bias = _mm_set1_epi8((char)(unsigned char)128);
-        __m128i xw = _mm_set1_epi16(255);
-        for (; i + 7 < count; i += 8) {
-            __m128i y_bytes = _mm_loadl_epi64((__m128i *)(y + i));
-            __m128i cr_bytes = _mm_loadl_epi64((__m128i *)(pcr + i));
-            __m128i cb_bytes = _mm_loadl_epi64((__m128i *)(pcb + i));
-            __m128i cr_biased = _mm_xor_si128(cr_bytes, signflip);
-            __m128i cb_biased = _mm_xor_si128(cb_bytes, signflip);
-            __m128i yw = _mm_unpacklo_epi8(y_bias, y_bytes);
-            __m128i crw = _mm_unpacklo_epi8(_mm_setzero_si128(), cr_biased);
-            __m128i cbw = _mm_unpacklo_epi8(_mm_setzero_si128(), cb_biased);
-            __m128i yws = _mm_srli_epi16(yw, 4);
-            __m128i cr0 = _mm_mulhi_epi16(cr_const0, crw);
-            __m128i cb0 = _mm_mulhi_epi16(cb_const0, cbw);
-            __m128i cb1 = _mm_mulhi_epi16(cbw, cb_const1);
-            __m128i cr1 = _mm_mulhi_epi16(crw, cr_const1);
-            __m128i rws = _mm_add_epi16(cr0, yws);
-            __m128i gwt = _mm_add_epi16(cb0, yws);
-            __m128i bws = _mm_add_epi16(yws, cb1);
-            __m128i gws = _mm_add_epi16(gwt, cr1);
-            __m128i rw = _mm_srai_epi16(rws, 4);
-            __m128i bw = _mm_srai_epi16(bws, 4);
-            __m128i gw = _mm_srai_epi16(gws, 4);
-            __m128i brb = _mm_packus_epi16(rw, bw);
-            __m128i gxb = _mm_packus_epi16(gw, xw);
-            __m128i t0 = _mm_unpacklo_epi8(brb, gxb);
-            __m128i t1 = _mm_unpackhi_epi8(brb, gxb);
-            __m128i o0 = _mm_unpacklo_epi16(t0, t1);
-            __m128i o1 = _mm_unpackhi_epi16(t0, t1);
-            _mm_storeu_si128((__m128i *)(out + 0), o0);
-            _mm_storeu_si128((__m128i *)(out + 16), o1);
-            out += 32;
-        }
-    }
-#endif
 #ifdef STBI_NEON
     if (step == 4) {
         uint8x8_t signflip = vdup_n_u8(0x80);
@@ -2923,13 +2661,6 @@ static void stbi__setup_jpeg(stbi__jpeg *j) {
     j->idct_block_kernel = stbi__idct_block;
     j->YCbCr_to_RGB_kernel = stbi__YCbCr_to_RGB_row;
     j->resample_row_hv_2_kernel = stbi__resample_row_hv_2;
-#ifdef STBI_SSE2
-    if (stbi__sse2_available()) {
-        j->idct_block_kernel = stbi__idct_simd;
-        j->YCbCr_to_RGB_kernel = stbi__YCbCr_to_RGB_simd;
-        j->resample_row_hv_2_kernel = stbi__resample_row_hv_2_simd;
-    }
-#endif
 #ifdef STBI_NEON
     j->idct_block_kernel = stbi__idct_simd;
     j->YCbCr_to_RGB_kernel = stbi__YCbCr_to_RGB_simd;

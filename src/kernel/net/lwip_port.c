@@ -130,10 +130,23 @@ int lwip_port_init(void) {
 }
 
 typedef struct {
-    uint8_t done;
+    int owner_pid;
+    uint8_t pending;
     uint8_t address[4];
     err_t error;
 } resolve_result_t;
+
+/* lwIP may finish after the caller times out or exits. Only reuse a slot
+ * once both the waiting process and the callback have released it. */
+static resolve_result_t requests[DNS_TABLE_SIZE];
+
+void lwip_port_release_owner(int pid) {
+    uint64_t flags = arm_irq_save();
+    for (unsigned i = 0; i < DNS_TABLE_SIZE; ++i)
+        if (requests[i].owner_pid == pid)
+            requests[i].owner_pid = 0;
+    arm_irq_restore(flags);
+}
 
 static void resolve_callback(const char *name, const ip_addr_t *address, void *arg) {
     LWIP_UNUSED_ARG(name);
@@ -148,7 +161,7 @@ static void resolve_callback(const char *name, const ip_addr_t *address, void *a
     } else {
         result->error = ERR_VAL;
     }
-    result->done = 1;
+    result->pending = 0;
 }
 
 int lwip_port_ensure_configured(uint32_t timeout_ms) {
@@ -169,36 +182,38 @@ int lwip_port_ensure_configured(uint32_t timeout_ms) {
 
 int lwip_port_resolve(const char *hostname, uint8_t address[4]) {
     if (!hostname || !address || lwip_port_ensure_configured(10000) != 0) return -1;
-    resolve_result_t result = {0};
     ip_addr_t resolved;
     uint64_t flags = arm_irq_save();
-    if (!active && lwip_port_activate() != 0) {
+    lwip_port_poll();
+    resolve_result_t *result = NULL;
+    for (unsigned i = 0; i < DNS_TABLE_SIZE; ++i) {
+        if (!requests[i].owner_pid && !requests[i].pending) {
+            result = &requests[i];
+            break;
+        }
+    }
+    if (!result) {
         arm_irq_restore(flags);
         return -1;
     }
-    err_t err = dns_gethostbyname(hostname, &resolved, resolve_callback, &result);
-    if (err == ERR_OK) {
-        const ip4_addr_t *ip = ip_2_ip4(&resolved);
-        result.address[0] = ip4_addr1(ip);
-        result.address[1] = ip4_addr2(ip);
-        result.address[2] = ip4_addr3(ip);
-        result.address[3] = ip4_addr4(ip);
-        result.done = 1;
-    } else if (err != ERR_INPROGRESS) {
-        arm_irq_restore(flags);
-        return -1;
-    }
-    arm_irq_restore(flags);
+    result->owner_pid = current_process->pid;
+    result->pending = 1;
+    err_t err = dns_gethostbyname(hostname, &resolved, resolve_callback, result);
+    if (err != ERR_INPROGRESS)
+        resolve_callback(hostname, err == ERR_OK ? &resolved : NULL, result);
+
     uint64_t deadline = get_uptime_ms() + 5000;
-    while (!result.done && get_uptime_ms() < deadline) {
+    while (result->pending && get_uptime_ms() < deadline) {
+        arm_irq_restore(flags);
+        block_current_process(1);
         flags = arm_irq_save();
         lwip_port_poll();
-        arm_irq_restore(flags);
-        if (!result.done) block_current_process(1);
     }
-    if (!result.done || result.error != ERR_OK) return -1;
-    memcpy(address, result.address, 4);
-    return 0;
+    int ok = !result->pending && result->error == ERR_OK;
+    if (ok) memcpy(address, result->address, 4);
+    result->owner_pid = 0;
+    arm_irq_restore(flags);
+    return ok ? 0 : -1;
 }
 
 int lwip_port_set_dns(const uint8_t servers[][4], uint32_t count) {

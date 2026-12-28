@@ -42,16 +42,9 @@ void command_main(const char *name) {
     char line[128];
     while (1) {
         tty_print("[quill] ");
-        uint8_t sp = 0;
-        int r = read_line_blocking(line, sizeof(line), &sp);
-        if (r == 2 && sp == SPECIAL_CTRL_C) {
-            tty_print("\nquill: exit.\n");
+        int r = read_line_blocking(line, sizeof(line));
+        if (r < 0)
             break;
-        }
-        if (r == 1) {
-            tty_print("\n");
-            continue;
-        }
         if (my_strcmp(line, ".save") == 0 || my_strcmp(line, ".safe") == 0) {
             if (save_file(name, buffer, strlen(buffer)) == 0)
                 tty_print("quill: saved.\n");

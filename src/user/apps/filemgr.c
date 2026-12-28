@@ -4,47 +4,45 @@
 #include "user/libui/font_atlas.h"
 #include "user/libui/gfx.h"
 #include "user/libui/icons_def.h"
-#ifndef ICON_IMAGE
-#define ICON_IMAGE 0xEA06
-#endif
 #include "user/libc/libapi.h"
 #include "user/clients/app_registry.h"
 #include "user/clients/storage_client.h"
 #include "user/libui/window.h"
 #include <string.h>
-#define WIN_W 900
-#define WIN_H 580
-#define HEADER_H 34
-#define SIDEBAR_W 185
-#define CONTENT_X SIDEBAR_W
-#define CONTENT_Y HEADER_H
-#define SB_ITEM_H 28
+#define WIN_W 899
+#define WIN_H 560
+#define HEADER_H TITLE_BAR_HEIGHT
+#define NAV_PADDING 8
+#define NAV_WIDTH WINDOW_BUTTON_SIZE
+#define NAV_LEFT (WINDOW_CONTROLS_WIDTH + NAV_PADDING)
+#define VIEW_WIDTH 26
+#define SEARCH_WIDTH (HEADER_H + 1)
+#define DOCUMENTS_PATH "/USR/DEFAULT/DOCS"
+#define SIDEBAR_MAX_WIDTH 173
+#define SIDEBAR_MIN_WIDTH 48
+#define CONTENT_RADIUS 3
+#define LIST_HEADER_H 34
+#define LIST_ROW_H 34
+#define LIST_NAME_X 50
+#define SB_ITEM_H 26
 #define SB_ICON_SZ 16
 #define SCROLLBAR_W 8
-#define GCOLS 4
-#define GITEM_W 160
-#define GITEM_H 110
-#define GICON_W 100
-#define GICON_H 80
-#define CB_HEADER 0xFF242424u
-#define CB_SIDEBAR 0xFF202020u
-#define CB_CONTENT 0xFF1A1A1Au
-#define CB_SEL 0xFF2E2E2Eu
+#define GITEM_W 98
+#define GITEM_H 94
+#define GICON_SZ 52
+#define CB_HEADER WINDOW_HEADER_COLOR
+#define CB_SIDEBAR WINDOW_HEADER_COLOR
+#define CB_CONTENT 0xFF1E1E1Eu
+#define CB_SEL 0xFF262626u
 #define CB_HOVER 0xFF272727u
-#define C_SEP 0xFF333333u
+#define C_SEP 0xFF393939u
 #define C_TEXT 0xFFDDDDDDu
-#define C_DIM 0xFF6B7C7Cu
-#define C_ACCENT 0xFF59B2D4u
-#define CF_BODY 0xFF78AEE8u
-#define CF_TOP 0xFF5A8FD0u
-#define CF_TAB 0xFF1F5DA8u
-#define CF_SHADE 0xFF96C3F0u
-#define CF_SHADOW 0xFF2A4E8Au
-#define CF_FILE 0xFFDCE3EAu
-#define CF_FFOLD 0xFFAAB6C2u
-#define CF_EXE 0xFF80CC80u
-#define CF_EFOLD 0xFF52A452u
-#define C_SBICO 0xFF8BAAB2u
+#define C_DIM 0xFF969696u
+#define C_ACCENT 0xFFECECECu
+static FontStyle regular = {.size = 15};
+static FontStyle heading = {.size = 15};
+static FontStyle caption = {.size = 13};
+static bool list_view;
 static int comp_pid = -1;
 static int storage_pid = -1;
 static uint32_t *gfx = 0;
@@ -55,6 +53,7 @@ static int win_id = -1;
 static uint32_t dir_stack[MAX_DEPTH];
 static char dir_names[MAX_DEPTH][16];
 static int dir_depth = 0;
+static int forward_depth;
 static uint32_t cur_cluster = 0;
 static char cur_path[128] = "/";
 static int fm_disk_idx = 0;
@@ -71,6 +70,7 @@ static message_t stash_buf[STASH_SIZE];
 static int stash_count = 0;
 static int selected = -1;
 static int grid_scroll = 0;
+static int sidebar_scroll = 0;
 static int hover_sb = -1;
 static int hover_grid = -1;
 static int mouse_held = 0;
@@ -87,12 +87,18 @@ static int reload_pending = 0;
 static int path_editing = 0;
 static char edit_buf[128];
 static int edit_len = 0;
-static int search_active = 0;
+static bool search_active;
 static char search_buf[64];
 static int search_len = 0;
-static char entry_paths[MAX_ENTRIES][96];
-static fm_entry_t search_cache[MAX_ENTRIES];
-static char search_cache_paths[MAX_ENTRIES][96];
+
+typedef struct {
+    fm_entry_t entry;
+    uint32_t parent_cluster;
+    char location[96];
+} SearchEntry;
+
+static SearchEntry search_cache[MAX_ENTRIES];
+static const SearchEntry *matches[MAX_ENTRIES];
 static int search_cache_count = 0;
 
 static int picker_mode = 0;
@@ -106,146 +112,46 @@ static int pfn_sel_start = -1;
 static int pfn_sel_end = -1;
 static bool pfn_mouse_sel = false;
 
-static void clip_set_fm(const char *text, int len) {
-    message_t m;
-    memset(&m, 0, sizeof(m));
-    m.type = MSG_CLIP_SET;
-    if (len > 4095)
-        len = 4095;
-    m.data1 = (uint32_t)len;
-    memcpy(m.payload, text, len);
-    qk_sys_ipc_send(comp_pid, &m);
-}
-static int clip_get_fm(char *out, int max) {
-    message_t m, r;
-    memset(&m, 0, sizeof(m));
-    m.type = MSG_CLIP_GET;
-    qk_sys_ipc_send(comp_pid, &m);
-    while (1) {
-        qk_ipc_recv(&r);
-        if (r.type == MSG_CLIP_DATA)
-            break;
-        if (stash_count < STASH_SIZE)
-            stash_buf[stash_count++] = r;
-    }
-    int len = (int)r.data1;
-    if (len > max - 1)
-        len = max - 1;
-    if (len > 0)
-        memcpy(out, r.payload, len);
-    out[len] = 0;
-    return len;
-}
 #define PICKER_BAR_H 36
+typedef enum { SHORTCUT, SECTION, DISK } SidebarKind;
+typedef enum { PINNED, DRIVES, SECTION_COUNT } SidebarSection;
 typedef struct {
     const char *label;
     const char *path;
-    int kind;
+    SidebarKind kind;
     uint32_t icon_id;
+    SidebarSection section;
     int disk_idx;
-} sb_item_t;
-#define SB_STATIC 10
+} SidebarItem;
+
 #define SB_MAX_DISKS 8
-#define SB_MAX (SB_STATIC + 1 + SB_MAX_DISKS)
-static sb_item_t sb[SB_MAX] = {
-    {"Home", "/USR/DEFAULT", 0, ICON_HOME, -1},
-    {"Programs", "/PRG", 0, ICON_TERMINAL, -1},
-    {"System", "/SYS", 0, ICON_MONITOR, -1},
-    {"Users", "/USR", 0, ICON_USERS, -1},
-    {"Temp", "/TMP", 0, ICON_CLOCK, -1},
-    {0, 0, 1, 0, -1},
-    {"Documents", "/USR/DEFAULT/DOCS", 0, ICON_FILE_TEXT, -1},
-    {"Desktop", "/USR/DEFAULT/DESK", 0, ICON_FOLDER_OPEN, -1},
-    {0, 0, 1, 0, -1},
-    {"Root", "/", 0, ICON_HARD_DRIVE, -1},
+#define SB_STATIC 6
+static SidebarItem sb[SB_STATIC + SB_MAX_DISKS] = {
+    {"Pinned", 0, SECTION, 0, PINNED, -1},
+    {"Downloads", "/USR/DEFAULT/DOWNLOAD", SHORTCUT, ICON_DOWNLOAD, PINNED, -1},
+    {"Documents", DOCUMENTS_PATH, SHORTCUT, ICON_DOCUMENTS, PINNED, -1},
+    {"Pictures", "/USR/DEFAULT/PICTURES", SHORTCUT, ICON_PICTURES, PINNED, -1},
+    {"Apps", "/PRG", SHORTCUT, ICON_APPS, PINNED, -1},
+    {"Drives", 0, SECTION, 0, DRIVES, -1},
 };
 static int sb_count = SB_STATIC;
-static char disk_labels[SB_MAX_DISKS][24];
+static bool collapsed[SECTION_COUNT];
+static char disk_labels[SB_MAX_DISKS][12];
 static int disk_ejected[SB_MAX_DISKS];
-#define ICON_EJECT 0xEAF8u
-static void rebuild_path(void);
-static void load_dir(void);
-static const char *disk_type_str(uint32_t type) {
-    switch (type) {
-    case 1:
-        return "HDD";
-    case 2:
-        return "CD-ROM";
-    case 3:
-        return "Floppy";
-    case 4:
-        return "USB";
-    default:
-        return "Disk";
-    }
-}
+
 static void init_disk_sidebar(void) {
     int ndisks = qk_disk_count();
-    if (ndisks <= 0)
-        return;
-    if (ndisks > SB_MAX_DISKS)
-        ndisks = SB_MAX_DISKS;
-    memset(disk_ejected, 0, sizeof(disk_ejected));
-
-    sb[sb_count].label = 0;
-    sb[sb_count].path = 0;
-    sb[sb_count].kind = 1;
-    sb[sb_count].icon_id = 0;
-    sb[sb_count].disk_idx = -1;
-    sb_count++;
-    for (int i = 0; i < ndisks && sb_count < SB_MAX; i++) {
+    for (int i = 0; i < ndisks && i < SB_MAX_DISKS; ++i) {
         disk_info_t info;
         if (qk_disk_info(i, &info) != 0)
             continue;
-        uint32_t mb = info.capacity_lo / 2048;
-        const char *ts = disk_type_str(info.type);
-
-        int p = 0;
-        disk_labels[i][p++] = 's';
-        disk_labels[i][p++] = 'd';
-        disk_labels[i][p++] = '0' + (char)i;
-        disk_labels[i][p++] = ' ';
-        for (int j = 0; ts[j] && p < 16; j++)
-            disk_labels[i][p++] = ts[j];
-        disk_labels[i][p++] = ' ';
-        disk_labels[i][p++] = '(';
-        uint32_t val = mb;
-        const char *unit = "MB";
-        if (val >= 1024) {
-            val = val / 1024;
-            unit = "GB";
-        }
-        char num[12];
-        int ni = 0;
-        if (val == 0) {
-            num[ni++] = '0';
-        } else {
-            uint32_t t = val;
-            while (t) {
-                num[ni++] = '0' + (t % 10);
-                t /= 10;
-            }
-            for (int a = 0; a < ni / 2; a++) {
-                char c = num[a];
-                num[a] = num[ni - 1 - a];
-                num[ni - 1 - a] = c;
-            }
-        }
-        for (int j = 0; j < ni && p < 20; j++)
-            disk_labels[i][p++] = num[j];
-        disk_labels[i][p++] = ' ';
-        for (int j = 0; unit[j]; j++)
-            disk_labels[i][p++] = unit[j];
-        disk_labels[i][p++] = ')';
-        disk_labels[i][p] = 0;
-        sb[sb_count].label = disk_labels[i];
-        sb[sb_count].path = 0;
-        sb[sb_count].kind = 2;
-        sb[sb_count].icon_id = ICON_HARD_DRIVE;
-        sb[sb_count].disk_idx = i;
-        sb_count++;
+        strncpy(disk_labels[i], i ? "Disk 0" : "Sodium", sizeof(disk_labels[i]) - 1);
+        if (i)
+            disk_labels[i][5] = '0' + i;
+        sb[sb_count++] = (SidebarItem){disk_labels[i], 0, DISK, ICON_HARD_DRIVE, DRIVES, i};
     }
 }
+
 static void fill(int x, int y, int w, int h, uint32_t c) {
     if (w <= 0 || h <= 0)
         return;
@@ -306,16 +212,14 @@ static void fill_round(int x, int y, int w, int h, uint32_t c) {
     fill(x + w - 2, y + h - 2, 1, 1, c);
 }
 static void dstr(int x, int y, const char *s, uint32_t c) {
-    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
-    draw_string_vector(&ctx, x, y + 15, s, c);
+    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
+    draw_string_styled(&ctx, x, y + 11, s, c, regular);
+}
+static int char_width(char ch) {
+    return get_codepoint_width_styled((uint8_t)ch, regular);
 }
 static int str_w(const char *s) {
-    int w = 0;
-    while (*s) {
-        w += get_char_width(*s);
-        s++;
-    }
-    return w;
+    return get_string_width_styled(s, regular);
 }
 static bool str_ends_ext(const char *n, const char *ext3) {
     int l = 0;
@@ -364,27 +268,6 @@ static int str_eq_ci(const char *a, const char *b) {
             return 1;
     }
 }
-static void draw_folder_icon(int x, int y, int w, int h) {
-    int tab_h = h / 6;
-    int tab_w = (w * 50) / 100;
-    int body_y = y + tab_h;
-    int body_h = h - tab_h;
-    fill(x + 4, y + h + 1, w - 4, 3, CF_SHADOW);
-    fill(x + w, body_y + 2, 3, body_h - 2, CF_SHADOW);
-    fill(x, body_y, w, body_h, CF_BODY);
-    fill(x, body_y, w, 3, CF_SHADE);
-    fill(x, body_y + body_h - 5, w, 5, CF_TOP);
-    fill(x, y, tab_w, tab_h, CF_TAB);
-    fill(x + tab_w, body_y, 2, 2, CF_BODY);
-}
-static void draw_file_icon(int x, int y, int w, int h, uint32_t bg, uint32_t fold) {
-    int fc = w / 5;
-    fill(x, y, w - fc, h, bg);
-    fill(x + w - fc, y + fc, fc, h - fc, bg);
-    fill(x + w - fc, y, fc, fc, CB_CONTENT);
-    fill(x + w - fc, y, 1, fc, fold);
-    fill(x + w - fc, y + fc - 1, fc, 1, fold);
-}
 static void rebuild_path(void) {
     if (dir_depth == 0) {
         cur_path[0] = '/';
@@ -403,7 +286,7 @@ static void rebuild_path(void) {
 }
 static void load_dir(void) {
     entry_count = 0;
-    selected = -1;
+    selected = hover_grid = mouse_held_idx = -1;
     grid_scroll = 0;
     search_active = 0;
     search_buf[0] = 0;
@@ -418,6 +301,7 @@ static void load_dir(void) {
     while (1) {
         message_t resp;
         qk_ipc_recv(&resp);
+        qk_reap_child_exit(&resp);
         if (resp.sender_pid != storage_pid || resp.type != MSG_DIR_REPLY) {
             if (stash_count < STASH_SIZE)
                 stash_buf[stash_count++] = resp;
@@ -455,12 +339,9 @@ static void load_dir(void) {
 static int navigate_to_path(const char *path) {
     if (!path || path[0] != '/')
         return 0;
-    dir_depth = 0;
-    cur_cluster = 0;
-    if (path[1] == 0) {
-        rebuild_path();
-        return 1;
-    }
+    int depth = 0;
+    uint32_t clusters[MAX_DEPTH] = {0};
+    char names[MAX_DEPTH][16] = {{0}};
     const char *p = path + 1;
     while (*p) {
         char seg[16];
@@ -468,6 +349,8 @@ static int navigate_to_path(const char *path) {
         while (*p && *p != '/' && si < 15)
             seg[si++] = *p++;
         seg[si] = 0;
+        if (*p && *p != '/')
+            return 0;
         if (*p == '/')
             p++;
         if (si == 0)
@@ -475,14 +358,16 @@ static int navigate_to_path(const char *path) {
         message_t req;
         memset(&req, 0, sizeof(req));
         req.type = MSG_DIR_REQ;
-        req.data1 = cur_cluster;
+        req.data1 = clusters[depth];
         req.data3 = (uint32_t)fm_disk_idx;
-        qk_sys_ipc_send(storage_pid, &req);
+        if (qk_sys_ipc_send(storage_pid, &req) != 0)
+            return 0;
         int found = 0;
-        uint16_t fc = 0;
+        uint32_t fc = 0;
         while (1) {
             message_t resp;
             qk_ipc_recv(&resp);
+            qk_reap_child_exit(&resp);
             if (resp.sender_pid != storage_pid || resp.type != MSG_DIR_REPLY) {
                 if (stash_count < STASH_SIZE)
                     stash_buf[stash_count++] = resp;
@@ -502,7 +387,7 @@ static int navigate_to_path(const char *path) {
                 }
                 if (*rp == '|')
                     rp++;
-                char nm[16];
+                char nm[64];
                 int ni = 0;
                 while (*rp && *rp != '\n' && ni < 63)
                     nm[ni++] = *rp++;
@@ -517,19 +402,53 @@ static int navigate_to_path(const char *path) {
             if (resp.data1 == 0)
                 break;
         }
-        if (!found)
+        if (!found || depth == MAX_DEPTH - 1)
             return 0;
-        if (dir_depth < MAX_DEPTH - 1) {
-            dir_depth++;
-            dir_stack[dir_depth] = fc;
-            strncpy(dir_names[dir_depth], seg, 15);
-            dir_names[dir_depth][15] = 0;
-            cur_cluster = fc;
-        }
+        clusters[++depth] = fc;
+        memcpy(names[depth], seg, si);
     }
+    dir_depth = forward_depth = depth;
+    cur_cluster = clusters[depth];
+    memcpy(dir_stack, clusters, sizeof(dir_stack));
+    memcpy(dir_names, names, sizeof(dir_names));
     rebuild_path();
     return 1;
 }
+typedef struct {
+    const char *label;
+    uint32_t icon;
+} Breadcrumb;
+
+static Breadcrumb home_folder(const char *name) {
+    if (str_eq_ci(name, "DOCS"))
+        return (Breadcrumb){"documents", ICON_DOCUMENTS};
+    if (str_eq_ci(name, "PICTURES"))
+        return (Breadcrumb){"pictures", ICON_PICTURES};
+    if (str_eq_ci(name, "DOWNLOAD"))
+        return (Breadcrumb){"downloads", ICON_DOWNLOAD};
+    if (str_eq_ci(name, "DESK"))
+        return (Breadcrumb){"desktop", ICON_MONITOR};
+    return (Breadcrumb){name, ICON_FOLDER};
+}
+
+static const char *entry_name(const fm_entry_t *entry, const char *location) {
+    if (entry->is_dir && !fm_disk_idx && str_eq_ci(location, "/USR/DEFAULT"))
+        return home_folder(entry->name).label;
+    return entry->name;
+}
+
+static uint32_t entry_parent(int index) {
+    return search_active ? matches[index]->parent_cluster : cur_cluster;
+}
+
+static void search_path(char *out, const SearchEntry *match) {
+    int len = strlen(match->location);
+    memcpy(out, match->location, len);
+    if (len > 1)
+        out[len++] = '/';
+    memcpy(out + len, match->entry.name, strlen(match->entry.name) + 1);
+}
+
 static void build_search_cache(void) {
     search_cache_count = 0;
 
@@ -542,7 +461,7 @@ static void build_search_cache(void) {
     qt = 1;
 
     while (qh != qt && search_cache_count < MAX_ENTRIES) {
-        uint16_t cls = q_cls[qh];
+        uint32_t cls = q_cls[qh];
         char dir_path[96];
         strncpy(dir_path, q_path[qh], 95);
         dir_path[95] = 0;
@@ -553,11 +472,13 @@ static void build_search_cache(void) {
         req.type = MSG_DIR_REQ;
         req.data1 = cls;
         req.data3 = (uint32_t)fm_disk_idx;
-        qk_sys_ipc_send(storage_pid, &req);
+        if (qk_sys_ipc_send(storage_pid, &req) != 0)
+            return;
 
         while (1) {
             message_t resp;
             qk_ipc_recv(&resp);
+            qk_reap_child_exit(&resp);
             if (resp.sender_pid != storage_pid || resp.type != MSG_DIR_REPLY) {
                 if (stash_count < STASH_SIZE)
                     stash_buf[stash_count++] = resp;
@@ -588,35 +509,18 @@ static void build_search_cache(void) {
                 if (ni == 0 || (e.name[0] == '.' && (ni == 1 || (ni == 2 && e.name[1] == '.'))))
                     continue;
 
-                search_cache[search_cache_count] = e;
-                int dl = 0;
-                while (dir_path[dl] && dl < 94) {
-                    search_cache_paths[search_cache_count][dl] = dir_path[dl];
-                    dl++;
-                }
-                if (dl > 1 && search_cache_paths[search_cache_count][dl - 1] != '/')
-                    search_cache_paths[search_cache_count][dl++] = '/';
-                for (int k = 0; e.name[k] && dl < 95; k++)
-                    search_cache_paths[search_cache_count][dl++] = e.name[k];
-                search_cache_paths[search_cache_count][dl] = 0;
-                search_cache_count++;
-
-                if (e.is_dir) {
-                    int nq = (qt + 1) % 64;
-                    if (nq != qh) {
-                        q_cls[qt] = e.cluster;
-                        int dl2 = 0;
-                        while (dir_path[dl2] && dl2 < 93) {
-                            q_path[qt][dl2] = dir_path[dl2];
-                            dl2++;
-                        }
-                        if (dl2 > 1 && q_path[qt][dl2 - 1] != '/')
-                            q_path[qt][dl2++] = '/';
-                        for (int k = 0; e.name[k] && dl2 < 95; k++)
-                            q_path[qt][dl2++] = e.name[k];
-                        q_path[qt][dl2] = 0;
-                        qt = nq;
-                    }
+                int length = strlen(dir_path);
+                if (length + (length > 1) + ni >= (int)sizeof(dir_path))
+                    continue;
+                SearchEntry *match = &search_cache[search_cache_count++];
+                match->entry = e;
+                match->parent_cluster = cls;
+                memcpy(match->location, dir_path, length + 1);
+                int next = (qt + 1) % 64;
+                if (e.is_dir && next != qh) {
+                    q_cls[qt] = e.cluster;
+                    search_path(q_path[qt], match);
+                    qt = next;
                 }
             }
             if (resp.data1 == 0)
@@ -627,321 +531,620 @@ static void build_search_cache(void) {
 
 static void do_global_search(void) {
     entry_count = 0;
-    selected = -1;
+    selected = hover_grid = mouse_held_idx = -1;
     grid_scroll = 0;
     if (!search_buf[0])
         return;
     for (int i = 0; i < search_cache_count && entry_count < MAX_ENTRIES; i++) {
-        if (str_contains_ci(search_cache[i].name, search_buf)) {
-            entries[entry_count] = search_cache[i];
-            strncpy(entry_paths[entry_count], search_cache_paths[i], 95);
-            entry_paths[entry_count][95] = 0;
-            entry_count++;
+        const SearchEntry *match = &search_cache[i];
+        const char *label = entry_name(&match->entry, match->location);
+        if (str_contains_ci(label, search_buf) ||
+            (label != match->entry.name && str_contains_ci(match->entry.name, search_buf))) {
+            matches[entry_count] = match;
+            entries[entry_count++] = match->entry;
         }
     }
     selected = (entry_count > 0) ? 0 : -1;
 }
-static char sc_to_char(uint8_t sc) {
-    static const char map[] = {
-        0,   0,   '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', 0,   0,   0,   'q', 'w',
-        'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', 0,   0,   0,   0,   'a', 's', 'd', 'f', 'g', 'h',
-        'j', 'k', 'l', 0,   0,   0,   0,   0,   'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/',
-    };
-    if (sc < (uint8_t)sizeof(map))
-        return map[sc];
-    return 0;
+static int sidebar_width(void) {
+    int width = gfx_w / 4;
+    if (width < SIDEBAR_MIN_WIDTH)
+        return SIDEBAR_MIN_WIDTH;
+    return width < SIDEBAR_MAX_WIDTH ? width : SIDEBAR_MAX_WIDTH;
 }
-static char sc_to_upper(uint8_t sc) {
-    char c = sc_to_char(sc);
-    if (c >= 'a' && c <= 'z')
-        c -= 32;
-    return c;
+
+static int grid_bottom(void) {
+    return gfx_h - (picker_mode ? PICKER_BAR_H : 0);
 }
+
+static int sidebar_bottom(void) {
+    return gfx_w < 420 ? grid_bottom() : gfx_h;
+}
+
+static int sidebar_item_height(int index) {
+    const SidebarItem *item = &sb[index];
+    if (item->kind == SECTION)
+        return item->section == PINNED ? 16 : 20;
+    if (collapsed[item->section] || (item->kind == DISK && disk_ejected[item->disk_idx]))
+        return 0;
+    return SB_ITEM_H;
+}
+
+static int sidebar_content_height(void) {
+    int height = 0;
+    for (int i = 0; i < sb_count; ++i)
+        height += sidebar_item_height(i);
+    return height;
+}
+
+static int clamp_scroll(int64_t scroll, int limit) {
+    if (scroll <= 0 || limit <= 0)
+        return 0;
+    return scroll < limit ? (int)scroll : limit;
+}
+
+static bool in_sidebar(int x, int y) {
+    return x >= 0 && x < sidebar_width() && y >= HEADER_H && y < sidebar_bottom();
+}
+
+static int sidebar_item_at(int x, int y) {
+    int top = HEADER_H;
+    if (!in_sidebar(x, y))
+        return -1;
+    int limit = sidebar_content_height() - (sidebar_bottom() - top);
+    int position = y - top + clamp_scroll(sidebar_scroll, limit);
+    for (int i = 0; i < sb_count; ++i) {
+        int height = sidebar_item_height(i);
+        if (position < height)
+            return i;
+        position -= height;
+    }
+    return -1;
+}
+
+static bool can_drop_on_shortcut(int index) {
+    return !fm_disk_idx && index >= 0 && index < sb_count && sb[index].kind == SHORTCUT;
+}
+
+static bool open_sidebar_item(int index) {
+    if (index < 0)
+        return false;
+    if (sb[index].kind == SECTION) {
+        SidebarSection section = sb[index].section;
+        collapsed[section] = !collapsed[section];
+        return true;
+    }
+    if (sb[index].kind == DISK) {
+        path_editing = search_active = 0;
+        fm_disk_idx = sb[index].disk_idx;
+        dir_depth = forward_depth = 0;
+        cur_cluster = 0;
+        rebuild_path();
+        load_dir();
+        return true;
+    }
+    if (sb[index].path) {
+        int previous_disk = fm_disk_idx;
+        fm_disk_idx = 0;
+        if (navigate_to_path(sb[index].path)) {
+            path_editing = search_active = 0;
+            load_dir();
+            return true;
+        }
+        fm_disk_idx = previous_disk;
+    }
+    return false;
+}
+
+typedef struct {
+    int left, top, columns, width, height, visible_rows, total_rows;
+    int location_x, kind_x;
+} Grid;
+
+static Grid grid_layout(void) {
+    int width = gfx_w - sidebar_width() - SCROLLBAR_W;
+    int top = HEADER_H + (list_view && entry_count ? LIST_HEADER_H : 0);
+    int height = grid_bottom() - top;
+    int columns = list_view ? 1 : (width - 30) / GITEM_W;
+    if (columns < 1)
+        columns = 1;
+    int kind_x = 0, location_x = 0;
+    int cell_height = height < GITEM_H ? (height < 76 ? 50 : 76) : GITEM_H;
+    if (list_view) {
+        if (width >= (search_active ? 480 : 300))
+            kind_x = width - 124;
+        if (search_active && width >= 330)
+            location_x = LIST_NAME_X + ((kind_x ? kind_x : width) - LIST_NAME_X) / 2;
+        cell_height = search_active && !location_x ? 44 : LIST_ROW_H;
+    }
+    int visible_rows = height / cell_height;
+    if (visible_rows < 1)
+        visible_rows = 1;
+    int cell_width = list_view || width < GITEM_W + 30 ? width : GITEM_W;
+    int left = sidebar_width() + (cell_width < width ? 17 : 0);
+    return (Grid){left, top, columns, cell_width, cell_height, visible_rows,
+                  (entry_count + columns - 1) / columns, location_x, kind_x};
+}
+
+static int grid_scroll_limit(Grid grid) {
+    int limit = grid.total_rows - grid.visible_rows;
+    return limit > 0 ? limit : 0;
+}
+
+static int grid_entry_at(Grid grid, int x, int y) {
+    x -= grid.left;
+    if (grid.width <= 0 || x < 0 || x >= grid.columns * grid.width ||
+        y < grid.top || y >= grid_bottom())
+        return -1;
+    int row = (y - grid.top) / grid.height + grid_scroll;
+    int index = row * grid.columns + x / grid.width;
+    return index >= 0 && index < entry_count ? index : -1;
+}
+
+static int fit_label(char label[128], const char *text, int width, FontStyle style, bool tail) {
+    if (tail) {
+        int full_width = get_string_width_styled(text, style);
+        while (*text && full_width > width)
+            full_width -= get_codepoint_width_styled((uint8_t)*text++, style);
+    }
+    int length = 0, drawn = 0;
+    while (length < 127 && text[length]) {
+        int cw = get_codepoint_width_styled((uint8_t)text[length], style);
+        if (cw + drawn > width)
+            break;
+        label[length] = text[length];
+        drawn += cw;
+        ++length;
+    }
+    label[length] = 0;
+    return drawn;
+}
+
+static int fit_text_in(gfx_context_t *ctx, int x, int y, const char *text, int width,
+                       uint32_t color, bool tail) {
+    char label[128];
+    int drawn = fit_label(label, text, width, regular, tail);
+    draw_string_styled(ctx, x, y + 11, label, color, regular);
+    return drawn;
+}
+
+static int fit_text(int x, int y, const char *text, int width, uint32_t color, bool tail) {
+    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
+    return fit_text_in(&ctx, x, y, text, width, color, tail);
+}
+
+static void render_sidebar_items(int font_height) {
+    int top = HEADER_H;
+    int height = sidebar_bottom() - top;
+    if (height <= 0)
+        return;
+
+    int width = sidebar_width() - 1;
+    int content_height = sidebar_content_height();
+    int limit = content_height - height;
+    sidebar_scroll = clamp_scroll(sidebar_scroll, limit);
+    gfx_context_t ctx = {gfx + top * gfx_w, (uint32_t)width, (uint32_t)height, (uint32_t)gfx_w * 4};
+    int y = -sidebar_scroll;
+    for (int i = 0; i < sb_count && y < height; ++i) {
+        int item_height = sidebar_item_height(i);
+        if (!item_height)
+            continue;
+        const SidebarItem *item = &sb[i];
+        if (item->kind == SECTION) {
+            int center = y + item_height - 8;
+            if (width >= 80)
+                draw_string_styled(&ctx, 10, center + 4, item->label, 0xFF565656u, heading);
+            draw_icon_sized(&ctx, gui_icons, width - 17, center - 6,
+                            collapsed[item->section] ? ICON_CHEVRON_RIGHT : ICON_DOWN, C_DIM, 12);
+        } else if (y + item_height > 0) {
+            bool active = item->kind == DISK
+                              ? item->disk_idx == fm_disk_idx && !dir_depth
+                              : item->path && !fm_disk_idx && str_eq_ci(cur_path, item->path);
+            uint32_t bg = i == drop_hover_sb ? 0xFF424242u : active ? CB_CONTENT : i == hover_sb ? CB_HOVER : 0;
+            if (bg)
+                gfx_rect_rounded_fill(&ctx, 6, y + 1, width - 10, SB_ITEM_H - 2, 2, bg);
+            draw_icon_sized(&ctx, gui_icons, 20 - SB_ICON_SZ / 2, y + (SB_ITEM_H - SB_ICON_SZ) / 2,
+                            item->icon_id, C_TEXT, SB_ICON_SZ);
+            if (width >= 110)
+                fit_text_in(&ctx, 36, y + (SB_ITEM_H - font_height) / 2, item->label,
+                            width - 45, C_TEXT, false);
+        }
+        y += item_height;
+    }
+    if (limit > 0) {
+        int thumb = height * height / content_height;
+        if (thumb < 8)
+            thumb = height < 8 ? height : 8;
+        int offset = (height - thumb) * sidebar_scroll / limit;
+        gfx_rect_fill(&ctx, width - 4, offset, 3, thumb, C_DIM);
+    }
+}
+
+static int picker_button_width(void) { return gfx_w < 420 ? 56 : 70; }
+static int picker_cancel_x(void) { return gfx_w - 2 * picker_button_width() - 30; }
+static int picker_action_x(void) { return gfx_w - picker_button_width() - 20; }
+static int picker_field_x(void) { return gfx_w < 420 ? 8 : sidebar_width() + 10; }
+
+static int picker_first_visible_col(void) {
+    int width = picker_cancel_x() - picker_field_x() - 22;
+    int cursor = pfn_cursor < picker_fn_len ? pfn_cursor : picker_fn_len;
+    int first = 0, span = 0;
+    for (int i = 0; i < cursor; ++i)
+        span += char_width(picker_filename[i]);
+    while (first < cursor && span >= width)
+        span -= char_width(picker_filename[first++]);
+    return first;
+}
+
 static int pfn_x_to_col(int mx) {
-    int tx = SIDEBAR_W + 10 + 8;
-    for (int i = 0; i < picker_fn_len; i++) {
-        int cw = get_char_width(picker_filename[i]);
+    int tx = picker_field_x() + 8;
+    for (int i = picker_first_visible_col(); i < picker_fn_len; i++) {
+        int cw = char_width(picker_filename[i]);
         if (mx < tx + cw / 2)
             return i;
         tx += cw;
     }
     return picker_fn_len;
 }
+
+static Breadcrumb breadcrumb_at(int depth) {
+    if (!depth)
+        return (Breadcrumb){disk_labels[fm_disk_idx], ICON_HARD_DRIVE};
+    const char *name = dir_names[depth];
+    if (!fm_disk_idx && str_eq_ci(dir_names[1], "USR")) {
+        if (depth == 1)
+            return (Breadcrumb){"users", ICON_USERS};
+        if (depth == 2)
+            return (Breadcrumb){str_eq_ci(name, "DEFAULT") ? "default" : name, ICON_USER};
+        if (depth == 3)
+            return home_folder(name);
+    }
+    return (Breadcrumb){name, ICON_FOLDER};
+}
+
+typedef struct {
+    WindowHeader widgets;
+    int path_left;
+    int search_left;
+    bool navigation;
+    bool views;
+} FilesHeader;
+
+static FilesHeader files_header(int width) {
+    int search_left = width - SEARCH_WIDTH;
+    int view_space = 2 * VIEW_WIDTH + NAV_PADDING;
+    const int path_start = SIDEBAR_MAX_WIDTH + NAV_PADDING - 1;
+    const int min_path = 100, drag_space = 2 * WINDOW_BUTTON_SIZE;
+    bool views = search_left - view_space - drag_space >= WINDOW_CONTROLS_WIDTH + min_path;
+    int actions = SEARCH_WIDTH + (views ? view_space : 1);
+    int left_end = width - actions - drag_space;
+    if (left_end > width * 2 / 3)
+        left_end = width * 2 / 3;
+    if (left_end < WINDOW_CONTROLS_WIDTH + min_path)
+        left_end = WINDOW_CONTROLS_WIDTH + min_path;
+    WindowHeader widgets = window_header_reserve(width, left_end - WINDOW_CONTROLS_WIDTH, actions);
+    bool navigation = widgets.left_end >= path_start + min_path;
+    int path_left = navigation ? path_start : WINDOW_CONTROLS_WIDTH + NAV_PADDING / 2;
+    return (FilesHeader){widgets, path_left, search_left, navigation, views};
+}
+
+static void header_icon(gfx_context_t *ctx, int center, uint32_t icon, uint32_t color) {
+    int size = window_header_icon_size(icon);
+    draw_icon_sized(ctx, gui_icons, center - size / 2, (HEADER_H + 1 - size) / 2,
+                    icon, color, size);
+}
+
+static int breadcrumbs(FilesHeader header, gfx_context_t *ctx, int pointer_x) {
+    const int gap = NAV_WIDTH;
+    int x = header.path_left + (header.navigation ? 6 : 0);
+    int right = header.widgets.left_end;
+    int icon_width = header.navigation ? NAV_WIDTH : 18;
+    Breadcrumb items[MAX_DEPTH];
+    int first = dir_depth;
+    int used = 0;
+    int root = dir_depth ? 1 : 0;
+    for (int depth = dir_depth; depth >= root; --depth) {
+        items[depth] = breadcrumb_at(depth);
+        if (depth == dir_depth && right - x < icon_width + str_w(items[depth].label))
+            icon_width = 0;
+        int span = icon_width + str_w(items[depth].label);
+        if (depth < dir_depth && used + gap + span > right - x)
+            break;
+        first = depth;
+        used += span + (depth < dir_depth ? gap : 0);
+    }
+
+    for (int depth = first; depth <= dir_depth; ++depth) {
+        Breadcrumb item = items[depth];
+        int span = icon_width + str_w(item.label);
+        if (pointer_x >= x && pointer_x < x + span)
+            return depth;
+        if (ctx) {
+            if (icon_width)
+                header_icon(ctx, x + 8, item.icon, WINDOW_HEADER_ICON_COLOR);
+            fit_text_in(ctx, x + icon_width, 14, item.label, right - x - icon_width, C_TEXT, true);
+            if (depth < dir_depth)
+                header_icon(ctx, x + span + gap / 2, ICON_CHEVRON_RIGHT, C_DIM);
+        }
+        x += span + gap;
+    }
+    return -1;
+}
+
+static void edit_path(void) {
+    picker_fn_editing = 0;
+    path_editing = 1;
+    edit_len = strlen(cur_path);
+    memcpy(edit_buf, cur_path, edit_len + 1);
+}
+
+static void render_search_field(gfx_context_t *ctx, int left, int width) {
+    gfx_rect_rounded_fill(ctx, left, 7, width, 28, 5, CB_SEL);
+    int x = left + 8;
+    if (width >= 29 + str_w("Search") + 6) {
+        header_icon(ctx, left + 15, ICON_SEARCH, C_DIM);
+        x = left + 29;
+    }
+    int right = left + width - 6;
+    if (!search_len) {
+        char prompt[32] = "Search";
+        if (width >= 180) {
+            strcat(prompt, " ");
+            strcat(prompt, disk_labels[fm_disk_idx]);
+        }
+        fit_text_in(ctx, x, 14, prompt, right - x, C_DIM, false);
+    } else {
+        if (width >= 220) {
+            char count[24];
+            int_to_str(entry_count, count, 0);
+            strcat(count, entry_count == 1 ? " result" : " results");
+            right -= get_string_width_styled(count, caption);
+            draw_string_styled(ctx, right, 25, count, C_DIM, caption);
+            right -= 12;
+        }
+        x += fit_text_in(ctx, x, 14, search_buf, right - x - 2, C_TEXT, true);
+    }
+    gfx_rect_fill(ctx, x - (search_len ? 0 : 2), 14, 1, 14, C_ACCENT);
+}
+
+static void render_header(FilesHeader header) {
+    gfx_context_t ctx = {gfx, gfx_w, HEADER_H, gfx_w * 4};
+    fill(0, 0, gfx_w, HEADER_H, CB_HEADER);
+    fill(WINDOW_CONTROLS_WIDTH, 12, 1, 19, C_SEP);
+    int left = header.path_left;
+    if (header.navigation) {
+        fill(left - NAV_PADDING, 12, 1, 19, C_SEP);
+        const uint32_t navigation[] = {ICON_CHEVRON_LEFT, ICON_CHEVRON_RIGHT, ICON_REFRESH};
+        for (int i = 0; i < 3; ++i)
+            header_icon(&ctx, NAV_LEFT + i * NAV_WIDTH + NAV_WIDTH / 2, navigation[i],
+                        WINDOW_HEADER_ICON_COLOR);
+    }
+
+    int path_width = header.widgets.left_end - left;
+    if (search_active) {
+        render_search_field(&ctx, left, path_width);
+    } else if (path_editing) {
+        fill_round(left, 8, path_width, 26, CB_SEL);
+        int width = fit_text(left + 6, 14, edit_buf, path_width - 12, C_TEXT, true);
+        fill(left + 7 + width, 14, 1, 14, C_TEXT);
+    } else {
+        breadcrumbs(header, &ctx, -1);
+    }
+    int actions = header.widgets.right_start;
+    if (header.views) {
+        fill_round(actions + (list_view ? VIEW_WIDTH : 0), 9, 24, 24, CB_CONTENT);
+        header_icon(&ctx, actions + 12, ICON_GRID, WINDOW_HEADER_ICON_COLOR);
+        header_icon(&ctx, actions + VIEW_WIDTH + 12, ICON_LIST, WINDOW_HEADER_ICON_COLOR);
+    }
+    fill(header.search_left - 1, 12, 1, 19, C_SEP);
+    header_icon(&ctx, header.search_left + SEARCH_WIDTH / 2,
+                search_active ? ICON_CLOSE : ICON_SEARCH, WINDOW_HEADER_ICON_COLOR);
+}
+
+typedef struct {
+    const char *kind;
+    uint32_t icon;
+} EntryStyle;
+
+static EntryStyle entry_style(const fm_entry_t *entry) {
+    const char *name = entry->name;
+    if (entry->is_dir)
+        return (EntryStyle){"Folder", ICON_FOLDER};
+    if (str_ends_ext(name, "ELF"))
+        return (EntryStyle){"Application", ICON_TERMINAL};
+    if (str_ends_ext(name, "BIN"))
+        return (EntryStyle){"Binary", ICON_BINARY};
+    if (str_ends_ext(name, "BMP") || str_ends_ext(name, "PNG") || str_ends_ext(name, "JPG"))
+        return (EntryStyle){"Image", ICON_IMAGE};
+    if (str_ends_ext(name, "TTF"))
+        return (EntryStyle){"Font", ICON_FILE_TEXT};
+    if (str_ends_ext(name, "TXT"))
+        return (EntryStyle){"Text file", ICON_FILE_TEXT};
+    return (EntryStyle){"File", ICON_FILE_TEXT};
+}
+
+static void render_list_header(Grid grid) {
+    gfx_context_t ctx = {gfx, gfx_w, grid.top, gfx_w * 4};
+    int baseline = HEADER_H + LIST_HEADER_H / 2 + 4;
+    draw_string_styled(&ctx, grid.left + LIST_NAME_X, baseline, "Name", C_DIM, heading);
+    if (grid.location_x)
+        draw_string_styled(&ctx, grid.left + grid.location_x, baseline, "Location", C_DIM, heading);
+    if (grid.kind_x)
+        draw_string_styled(&ctx, grid.left + grid.kind_x, baseline, "Kind", C_DIM, heading);
+    fill(grid.left + 12, grid.top - 2, grid.width - 16, 1, C_SEP);
+}
+
+static void render_list_row(gfx_context_t *ctx, Grid grid, int index, int y, EntryStyle style,
+                            const char *name, const char *location, uint32_t bg) {
+    int left = grid.left;
+    int center = y + grid.height / 2;
+    if (!bg && index % 2)
+        bg = 0xFF232323u;
+    if (bg)
+        gfx_rect_rounded_fill(ctx, left + 8, y + 1, grid.width - 8, grid.height - 2, 4, bg);
+    draw_icon_sized(ctx, gui_icons, left + 18, center - 11, style.icon, C_TEXT, 22);
+    int end = grid.kind_x ? grid.kind_x : grid.width;
+    if (grid.kind_x)
+        fit_text_in(ctx, left + grid.kind_x, center - 7, style.kind, grid.width - grid.kind_x - 12,
+                    C_DIM, false);
+    if (grid.location_x) {
+        fit_text_in(ctx, left + grid.location_x, center - 7, location, end - grid.location_x - 12,
+                    C_DIM, true);
+        end = grid.location_x;
+    } else if (location) {
+        fit_text_in(ctx, left + LIST_NAME_X, center + 1, location, end - LIST_NAME_X - 12, C_DIM, true);
+        center -= 8;
+    }
+    fit_text_in(ctx, left + LIST_NAME_X, center - 7, name, end - LIST_NAME_X - 12, C_TEXT, false);
+}
+
+static void render_caption(gfx_context_t *ctx, int x, int baseline, int width,
+                           const char *text, uint32_t color, uint32_t bg, bool tail) {
+    char label[128];
+    int drawn = fit_label(label, text, width - 8, caption, tail);
+    int left = x + (width - drawn) / 2;
+    if (bg)
+        gfx_rect_fill(ctx, left - 1, baseline - 10, drawn + 2, 13, bg);
+    draw_string_styled(ctx, left, baseline, label, color, caption);
+}
+
+static void render_entry(gfx_context_t *ctx, Grid grid, int index, int x, int y) {
+    fm_entry_t *entry = &entries[index];
+    EntryStyle style = entry_style(entry);
+    const char *parent = search_active ? matches[index]->location : 0;
+    const char *name = entry_name(entry, parent ? parent : cur_path);
+    uint32_t bg = selected == index ? C_SEP : hover_grid == index ? CB_HOVER : 0;
+    if (list_view) {
+        render_list_row(ctx, grid, index, y, style, name, parent, bg);
+        return;
+    }
+    int size = grid.height == GITEM_H ? GICON_SZ : grid.height == 76 ? 36 : 22;
+    int top = grid.height == GITEM_H ? 30 : 6;
+    if (search_active && grid.height == GITEM_H)
+        top = 14;
+    draw_icon_sized(ctx, gui_icons, x + (grid.width - size) / 2, y + top, style.icon, C_TEXT, size);
+    int baseline = y + top + size + 9;
+    render_caption(ctx, x, baseline, grid.width, name, C_TEXT, bg, false);
+    if (search_active && grid.height >= 76)
+        render_caption(ctx, x, baseline + 14, grid.width, parent, C_DIM, 0, true);
+}
+
 static void render(void) {
     if (!gfx)
         return;
     fill(0, 0, gfx_w, gfx_h, CB_CONTENT);
-    if (!user_font) {
-        qk_win_dirty(comp_pid);
+    int fh = regular.size;
+    if (!regular.face || fh <= 0) {
+        window_present_with_header(comp_pid, window_header_reserve(gfx_w, 0, 0));
         return;
     }
-    int fh = get_font_height();
-    if (fh <= 0) {
-        qk_win_dirty(comp_pid);
-        return;
-    }
-    int content_w = gfx_w - SIDEBAR_W;
-    int content_h = gfx_h - HEADER_H - (picker_mode ? PICKER_BAR_H : 0);
-    int item_w = GITEM_W;
-    fill(0, 0, gfx_w, HEADER_H, CB_HEADER);
-    fill(0, HEADER_H - 1, gfx_w, 1, C_SEP);
-    {
-        int tw = str_w("Files");
-        dstr((SIDEBAR_W - tw) / 2, (HEADER_H - fh) / 2, "Files", C_TEXT);
-        if (gui_icons) {
-            gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
-            draw_icon_sized(&ctx2, gui_icons, 8, (HEADER_H - 16) / 2, ICON_SEARCH,
-                            search_active ? C_ACCENT : C_DIM, 16);
-        }
-    }
-    fill(SIDEBAR_W - 1, 0, 1, HEADER_H, C_SEP);
-    {
-        int icon_y = (HEADER_H - 16) / 2;
-        gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
-        if (gui_icons) {
-            draw_icon_sized(&ctx2, gui_icons, CONTENT_X + 8, icon_y, ICON_ARROW_LEFT,
-                            dir_depth > 0 ? C_TEXT : C_DIM, 16);
-            draw_icon_sized(&ctx2, gui_icons, CONTENT_X + 30, icon_y, ICON_ARROW_RIGHT, C_DIM, 16);
-            draw_icon_sized(&ctx2, gui_icons, CONTENT_X + 52, icon_y, ICON_REFRESH, C_TEXT, 16);
-        } else {
-            dstr(CONTENT_X + 10, (HEADER_H - fh) / 2, "<", dir_depth > 0 ? C_TEXT : C_DIM);
-            dstr(CONTENT_X + 26, (HEADER_H - fh) / 2, ">", C_DIM);
-            dstr(CONTENT_X + 48, (HEADER_H - fh) / 2, "R", C_TEXT);
-        }
-    }
-    {
-        int pill_x = CONTENT_X + 76;
-        int pill_y = 5;
-        int pill_w = content_w - 84;
-        int pill_h = HEADER_H - 10;
-        fill_round(pill_x, pill_y, pill_w, pill_h, path_editing ? CB_SEL : CB_SIDEBAR);
-        int pill_ty = pill_y + (pill_h - fh) / 2;
-        if (path_editing) {
-            dstr(pill_x + 10, pill_ty, edit_buf, C_TEXT);
-            int cx2 = pill_x + 10 + str_w(edit_buf);
-            fill(cx2, pill_ty, 1, fh, C_TEXT);
-        } else {
-            const char *disp = (cur_path[0] == '/' && cur_path[1] == 0) ? "Root" : cur_path;
-            dstr(pill_x + 10, pill_ty, disp, C_TEXT);
-        }
-    }
-    fill(0, HEADER_H, SIDEBAR_W, gfx_h - HEADER_H, CB_SIDEBAR);
-    fill(SIDEBAR_W - 1, HEADER_H, 1, gfx_h - HEADER_H, C_SEP);
-#define SB_SEARCH_H 26
-    if (search_active) {
-        fill(0, HEADER_H, SIDEBAR_W - 1, SB_SEARCH_H, CB_SEL);
-        fill(0, HEADER_H + SB_SEARCH_H - 1, SIDEBAR_W - 1, 1, C_SEP);
-        int sty = HEADER_H + (SB_SEARCH_H - fh) / 2;
-        if (search_buf[0]) {
-            dstr(8, sty, search_buf, C_TEXT);
-            fill(8 + str_w(search_buf), sty, 1, fh, C_TEXT);
-        } else {
-            dstr(8, sty, "Search...", C_DIM);
-            fill(8, sty, 1, fh, C_TEXT);
-        }
-    }
-    int sb_extra = search_active ? SB_SEARCH_H : 0;
-    int active_sb = -1;
-    for (int i = 0; i < sb_count; i++) {
-        if (sb[i].kind == 2 && sb[i].disk_idx == fm_disk_idx && dir_depth == 0 &&
-            cur_cluster == 0) {
-            active_sb = i;
-            break;
-        }
-        if (sb[i].kind == 0 && sb[i].path && fm_disk_idx == 0 && str_eq_ci(cur_path, sb[i].path)) {
-            active_sb = i;
-            break;
-        }
-    }
-    {
-        int sy = HEADER_H + 8 + sb_extra;
-        for (int i = 0; i < sb_count; i++) {
-            if (sb[i].kind == 1) {
-                fill(12, sy + 4, SIDEBAR_W - 24, 1, C_SEP);
-                sy += 12;
-                continue;
-            }
-            if (!sb[i].label)
-                continue;
-
-            int ejected = (sb[i].kind == 2 && sb[i].disk_idx >= 0 &&
-                           sb[i].disk_idx < SB_MAX_DISKS && disk_ejected[sb[i].disk_idx]);
-            if (ejected) {
-                continue;
-            }
-            if (i == active_sb)
-                fill_round(6, sy + 2, SIDEBAR_W - 14, SB_ITEM_H - 4, CB_SEL);
-            else if (i == drop_hover_sb && drag_active)
-                fill_round(6, sy + 2, SIDEBAR_W - 14, SB_ITEM_H - 4, 0xFF3A3A3Au);
-            else if (i == hover_sb)
-                fill_round(6, sy + 2, SIDEBAR_W - 14, SB_ITEM_H - 4, CB_HOVER);
-            uint32_t col = i == active_sb ? C_TEXT : ejected ? 0xFF444444u : C_DIM;
-            int row_y = sy + (SB_ITEM_H - fh) / 2;
-            if (sb[i].icon_id && gui_icons) {
-                gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
-                int icon_y = sy + (SB_ITEM_H - SB_ICON_SZ) / 2;
-                draw_icon_sized(&ctx2, gui_icons, 12, icon_y, sb[i].icon_id, col, SB_ICON_SZ);
-            }
-            dstr(38, row_y, sb[i].label, col);
-            sy += SB_ITEM_H;
-        }
-    }
+    int content_x = sidebar_width();
+    int content_w = gfx_w - content_x;
+    Grid grid = grid_layout();
+    int content_h = grid_bottom() - grid.top;
+    FilesHeader header = files_header(gfx_w);
+    render_header(header);
+    fill(0, HEADER_H, content_x, gfx_h - HEADER_H, CB_SIDEBAR);
+    fill(content_x, HEADER_H, CONTENT_RADIUS, CONTENT_RADIUS, CB_SIDEBAR);
+    gfx_context_t grid_ctx = {gfx, gfx_w, grid_bottom(), gfx_w * 4};
+    gfx_rect_rounded_fill(&grid_ctx, content_x, HEADER_H, 2 * CONTENT_RADIUS, 2 * CONTENT_RADIUS,
+                          CONTENT_RADIUS, CB_CONTENT);
+    render_sidebar_items(fh);
+    if (grid.top > HEADER_H)
+        render_list_header(grid);
     int dc = entry_count;
     if (dc == 0) {
-        const char *msg = search_active ? (search_buf[0] ? "No results" : "Type to search...")
-                                        : "Empty directory";
+        const char *msg = "Empty directory";
+        if (search_active)
+            msg = search_len ? "No matches" : "Search this drive";
+        int center = grid.top + content_h / 2;
+        if (search_active && content_h >= 96) {
+            gfx_context_t ctx = {gfx, gfx_w, grid_bottom(), gfx_w * 4};
+            draw_icon_sized(&ctx, gui_icons, content_x + (content_w - 32) / 2, center - 29,
+                            ICON_SEARCH, 0xFF656565u, 32);
+            center += 19;
+        }
         int tw = str_w(msg);
-        dstr(CONTENT_X + (content_w - tw) / 2, CONTENT_Y + (content_h - fh) / 2, msg, C_DIM);
-        qk_win_dirty(comp_pid);
-        return;
+        int offset = tw < content_w ? (content_w - tw) / 2 : 4;
+        fit_text(content_x + offset, center - fh / 2, msg, content_w - offset - 4, C_DIM, false);
     }
-    int rows_total = (dc + GCOLS - 1) / GCOLS;
-    int rows_vis = content_h / GITEM_H;
-    if (rows_vis < 1)
-        rows_vis = 1;
-    int max_scroll = rows_total - rows_vis;
-    if (max_scroll < 0)
-        max_scroll = 0;
+    int rows_total = grid.total_rows;
+    int rows_vis = grid.visible_rows;
+    int max_scroll = grid_scroll_limit(grid);
     if (grid_scroll > max_scroll)
         grid_scroll = max_scroll;
     if (grid_scroll < 0)
         grid_scroll = 0;
-    int icon_draw = 48;
-    for (int row = 0; row <= rows_vis; row++) {
-        int real_row = row + grid_scroll;
-        if (real_row >= rows_total)
-            break;
-        for (int col = 0; col < GCOLS; col++) {
-            int idx = real_row * GCOLS + col;
-            if (idx >= dc)
+    for (int row = 0; row <= rows_vis && row + grid_scroll < rows_total; ++row) {
+        for (int col = 0; col < grid.columns; ++col) {
+            int index = (row + grid_scroll) * grid.columns + col;
+            if (index >= dc)
                 break;
-            fm_entry_t *e = &entries[idx];
-            int cx = CONTENT_X + col * item_w;
-            int cy = CONTENT_Y + row * GITEM_H;
-            if (cy >= gfx_h)
-                continue;
-            int visible_h = gfx_h - cy;
-            if (visible_h <= 0)
-                continue;
-            if (idx == selected || idx == hover_grid) {
-                int bx = cx + 10, by = cy + 6;
-                int bw = item_w - 20;
-                int bh = GITEM_H - 12;
-                if (bh > visible_h - 4)
-                    bh = visible_h - 4;
-                fill_round(bx, by, bw, bh, idx == selected ? CB_SEL : CB_HOVER);
-            }
-            if (gui_icons) {
-#define GICON_SZ 40
-                int ix = cx + (item_w - GICON_SZ) / 2;
-                int iy = cy + 20;
-                gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
-                int is_img = str_ends_ext(e->name, "BMP") || str_ends_ext(e->name, "PNG") ||
-                             str_ends_ext(e->name, "JPG");
-                uint32_t icon_id = e->is_dir ? ICON_FOLDER
-                                   : str_ends_ext(e->name, "ELF")
-                                       ? ICON_TERMINAL
-                                   : str_ends_ext(e->name, "BIN") ? ICON_BINARY
-                                   : is_img                       ? ICON_IMAGE
-                                                                  : ICON_FILE_TEXT;
-                uint32_t ic = e->is_dir ? C_ACCENT
-                              : str_ends_ext(e->name, "ELF")
-                                  ? 0xFF80CC80u
-                              : str_ends_ext(e->name, "BIN") ? 0xFFCC9944u
-                              : is_img                       ? 0xFF88AADDu
-                                                             : C_TEXT;
-                draw_icon_sized(&ctx2, gui_icons, ix, iy, icon_id, ic, GICON_SZ);
-                (void)icon_draw;
-            } else {
-                int ix = cx + (item_w - GICON_W) / 2;
-                int iy = cy + 18;
-                if (iy + GICON_H <= gfx_h) {
-                    if (e->is_dir)
-                        draw_folder_icon(ix, iy, GICON_W, GICON_H);
-                    else if (str_ends_ext(e->name, "ELF"))
-                        draw_file_icon(ix, iy, GICON_W, GICON_H, CF_EXE, CF_EFOLD);
-                    else
-                        draw_file_icon(ix, iy, GICON_W, GICON_H, CF_FILE, CF_FFOLD);
-                }
-            }
-            int ty = cy + 20 + GICON_SZ + 6;
-            if (ty + fh <= gfx_h) {
-                char label[16];
-                strncpy(label, e->name, 15);
-                label[15] = 0;
-                int tw = str_w(label);
-                while (tw > item_w - 8 && label[0]) {
-                    int l = 0;
-                    while (label[l])
-                        l++;
-                    if (l <= 1)
-                        break;
-                    label[l - 1] = 0;
-                    tw = str_w(label);
-                }
-                int tx = cx + (item_w - tw) / 2;
-                dstr(tx, ty, label, C_TEXT);
-            }
+            render_entry(&grid_ctx, grid, index, grid.left + col * grid.width,
+                         grid.top + row * grid.height);
         }
     }
     if (rows_total > rows_vis) {
-        int sx = gfx_w - SCROLLBAR_W;
-        int sy = CONTENT_Y;
+        int sy = grid.top;
         int sh = content_h;
-        fill(sx, sy, SCROLLBAR_W, sh, CB_SIDEBAR);
         int th = sh * rows_vis / rows_total;
         if (th < 16)
             th = 16;
-        int ty2 = sy;
-        if (rows_total > rows_vis)
-            ty2 = sy + (sh - th) * grid_scroll / (rows_total - rows_vis);
-        fill_round(sx + 1, ty2, SCROLLBAR_W - 2, th, C_DIM);
+        int offset = (sh - th) * grid_scroll / max_scroll;
+        fill(gfx_w - 5, sy + offset, 3, th, C_DIM);
     }
 
     if (picker_mode) {
         int bar_y = gfx_h - PICKER_BAR_H;
-        fill(SIDEBAR_W, bar_y, gfx_w - SIDEBAR_W, PICKER_BAR_H, CB_HEADER);
-        fill(SIDEBAR_W, bar_y, gfx_w - SIDEBAR_W, 1, C_SEP);
+        int bar_x = gfx_w < 420 ? 0 : sidebar_width();
+        fill(bar_x, bar_y, gfx_w - bar_x, PICKER_BAR_H, CB_HEADER);
+        fill(bar_x, bar_y, gfx_w - bar_x, 1, C_SEP);
 
-        int cancel_x = gfx_w - 170;
-        int action_x = gfx_w - 90;
-        const char *action_label = (picker_mode == 2) ? "Save" : "Open";
+        int cancel_x = picker_cancel_x();
+        int action_x = picker_action_x();
+        int button_w = picker_button_width();
+        bool saving = picker_mode == 2 && !search_active;
+        const char *action_label = saving ? "Save" : "Open";
 
-        fill_round(cancel_x, bar_y + 6, 70, 24, CB_SEL);
+        fill_round(cancel_x, bar_y + 6, button_w, 24, CB_SEL);
         int cw = str_w("Cancel");
-        dstr(cancel_x + (70 - cw) / 2, bar_y + 10, "Cancel", C_TEXT);
+        dstr(cancel_x + (button_w - cw) / 2, bar_y + 10, "Cancel", C_TEXT);
 
-        fill_round(action_x, bar_y + 6, 70, 24, C_ACCENT);
+        fill_round(action_x, bar_y + 6, button_w, 24, C_ACCENT);
         int aw = str_w(action_label);
-        dstr(action_x + (70 - aw) / 2, bar_y + 10, action_label, 0xFF1A1A1Au);
+        dstr(action_x + (button_w - aw) / 2, bar_y + 10, action_label, 0xFF1A1A1Au);
 
-        if (picker_mode == 2) {
-            int field_x = SIDEBAR_W + 10;
+        if (saving) {
+            int field_x = picker_field_x();
             int field_w = cancel_x - field_x - 10;
             fill_round(field_x, bar_y + 6, field_w, 24, CB_SIDEBAR);
             if (picker_filename[0]) {
-                gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+                gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
                 int tx = field_x + 8;
                 int ps0 = -1, ps1 = -1;
                 if (pfn_sel_start >= 0 && pfn_sel_start != pfn_sel_end) {
                     ps0 = pfn_sel_start < pfn_sel_end ? pfn_sel_start : pfn_sel_end;
                     ps1 = pfn_sel_start < pfn_sel_end ? pfn_sel_end : pfn_sel_start;
                 }
-                for (int ci = 0; ci < picker_fn_len; ci++) {
-                    int cw = get_char_width(picker_filename[ci]);
+                int first = picker_first_visible_col();
+                for (int ci = first; ci < picker_fn_len; ci++) {
+                    int cw = char_width(picker_filename[ci]);
+                    if (tx + cw >= field_x + field_w - 4)
+                        break;
                     if (ps0 >= 0 && ci >= ps0 && ci < ps1)
                         fill(tx, bar_y + 8, cw, 20, 0xFF264F78u);
-                    tx = draw_codepoint_vector(&ctx2, tx, bar_y + 25, (uint8_t)picker_filename[ci],
-                                               C_TEXT);
+                    tx = draw_codepoint_styled(&ctx2, tx, bar_y + 22, (uint8_t)picker_filename[ci],
+                                               C_TEXT, regular);
                 }
                 if (picker_fn_editing && ps0 < 0) {
                     int cx2 = field_x + 8;
-                    for (int ci = 0; ci < pfn_cursor && ci < picker_fn_len; ci++)
-                        cx2 += get_char_width(picker_filename[ci]);
-                    fill(cx2, bar_y + 8, 1, 20, C_TEXT);
+                    for (int ci = first; ci < pfn_cursor && ci < picker_fn_len; ci++)
+                        cx2 += char_width(picker_filename[ci]);
+                    if (cx2 < field_x + field_w - 4)
+                        fill(cx2, bar_y + 8, 1, 20, C_TEXT);
                 }
             } else {
-                dstr(field_x + 8, bar_y + 10, "Filename...", C_DIM);
+                fit_text(field_x + 8, bar_y + 10, "Filename...", field_w - 12, C_DIM, false);
                 if (picker_fn_editing)
                     fill(field_x + 8, bar_y + 8, 1, 20, C_TEXT);
             }
@@ -952,31 +1155,14 @@ static void render(void) {
         fm_entry_t *de = &entries[mouse_held_idx];
         int gw = GICON_SZ + 20, gh = GICON_SZ + fh + 20;
         int gx = drag_cur_x - gw / 2;
-        int gy = drag_cur_y - TITLE_BAR_HEIGHT - gh / 2;
+        int gy = drag_cur_y - gh / 2;
         if (gx < 0) gx = 0;
         if (gy < 0) gy = 0;
         if (gx + gw > gfx_w) gx = gfx_w - gw;
         if (gy + gh > gfx_h) gy = gfx_h - gh;
         fill_alpha(gx, gy, gw, gh, 0xCC2E2E2Eu);
-        if (gui_icons) {
-            gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
-            int is_img = str_ends_ext(de->name, "BMP") || str_ends_ext(de->name, "PNG") ||
-                         str_ends_ext(de->name, "JPG");
-            uint32_t icon_id = de->is_dir ? ICON_FOLDER
-                               : str_ends_ext(de->name, "ELF")
-                                   ? ICON_TERMINAL
-                               : str_ends_ext(de->name, "BIN") ? ICON_BINARY
-                               : is_img                        ? ICON_IMAGE
-                                                               : ICON_FILE_TEXT;
-            uint32_t ic = de->is_dir ? C_ACCENT
-                          : str_ends_ext(de->name, "ELF")
-                              ? 0xFF80CC80u
-                          : str_ends_ext(de->name, "BIN") ? 0xFFCC9944u
-                          : is_img                        ? 0xFF88AADDu
-                                                          : C_TEXT;
-            draw_icon_sized(&ctx2, gui_icons, gx + (gw - GICON_SZ) / 2, gy + 8, icon_id, ic,
-                            GICON_SZ);
-        }
+        draw_icon_sized(&grid_ctx, gui_icons, gx + (gw - GICON_SZ) / 2, gy + 8,
+                        entry_style(de).icon, C_TEXT, GICON_SZ);
         char label[16];
         strncpy(label, de->name, 15);
         label[15] = 0;
@@ -985,15 +1171,15 @@ static void render(void) {
     }
 
     if (cross_drop_active) {
-        int cax = CONTENT_X + 6, cay = HEADER_H + 6;
-        int caw = gfx_w - CONTENT_X - 12, cah = gfx_h - HEADER_H - 12;
+        int cax = sidebar_width() + 6, cay = HEADER_H + 6;
+        int caw = gfx_w - sidebar_width() - 12, cah = gfx_h - HEADER_H - 12;
         fill_alpha(cax, cay, caw, cah, 0x182E2E2Eu);
 
         fill_round(cax, cay, caw, cah, 0xFF484848u);
         fill_round(cax + 2, cay + 2, caw - 4, cah - 4, CB_CONTENT);
     }
 
-    qk_win_dirty(comp_pid);
+    window_present_with_header(comp_pid, header.widgets);
 }
 static int spawn_elf(const char *elf_path) {
     message_t req, resp;
@@ -1097,36 +1283,37 @@ static void launch_entry(int idx) {
         return;
     fm_entry_t *e = &entries[idx];
 
-    if (picker_mode && !e->is_dir) {
+    if (picker_mode == 1 && !e->is_dir) {
         char fp[128];
         if (search_active)
-            strncpy(fp, entry_paths[idx], 127);
+            search_path(fp, matches[idx]);
         else
             picker_build_path(fp, sizeof(fp), e->name);
-        fp[127] = 0;
-        if (picker_mode == 1) {
-            picker_send_result(fp);
+        picker_send_result(fp);
+        return;
+    }
+    if (picker_mode == 2 && !e->is_dir) {
+        if (search_active && !navigate_to_path(matches[idx]->location))
             return;
-        } else {
-            strncpy(picker_filename, e->name, 63);
-            picker_filename[63] = 0;
-            picker_fn_len = strlen(picker_filename);
-            pfn_cursor = picker_fn_len;
-            pfn_sel_start = pfn_sel_end = -1;
-            picker_fn_editing = 1;
+        strncpy(picker_filename, e->name, 63);
+        picker_filename[63] = 0;
+        picker_fn_len = strlen(picker_filename);
+        pfn_cursor = picker_fn_len;
+        pfn_sel_start = pfn_sel_end = -1;
+        picker_fn_editing = 1;
+        if (search_active)
+            load_dir();
+        else
             selected = idx;
-            render();
-            return;
-        }
+        render();
+        return;
     }
 
     if (search_active) {
-        const char *fp = entry_paths[idx];
+        char fp[96];
+        search_path(fp, matches[idx]);
         if (e->is_dir) {
             if (navigate_to_path(fp)) {
-                search_active = 0;
-                search_buf[0] = 0;
-                search_len = 0;
                 load_dir();
                 render();
             }
@@ -1145,6 +1332,7 @@ static void launch_entry(int idx) {
     if (e->is_dir) {
         if (dir_depth < MAX_DEPTH - 1) {
             dir_depth++;
+            forward_depth = dir_depth;
             dir_stack[dir_depth] = e->cluster;
             strncpy(dir_names[dir_depth], e->name, 15);
             dir_names[dir_depth][15] = 0;
@@ -1178,8 +1366,10 @@ int main(void) {
         return 1;
     init_disk_sidebar();
 
-    font_atlas_load_from_disk("/SYS/DAT/INTER.TTF");
-    icon_font_load_from_disk("/SYS/DAT/LUCIDE.TTF");
+    regular.face = font_face_load("/SYS/DAT/PLEX.TTF");
+    heading.face = font_face_load("/SYS/DAT/PLEXMED.TTF");
+    caption.face = regular.face;
+    icon_font_load_from_disk(ICON_FONT_PATH);
     {
         message_t sub;
         memset(&sub, 0, sizeof(sub));
@@ -1190,6 +1380,7 @@ int main(void) {
     {
         message_t probe;
         while (qk_ipc_recv_nb(&probe) == 0) {
+            qk_reap_child_exit(&probe);
             if (probe.type == MSG_PICKER_OPEN) {
                 requester_pid = probe.sender_pid;
                 picker_mode = (probe.data1 == 1) ? 2 : 1;
@@ -1217,27 +1408,21 @@ int main(void) {
                             : picker_mode == 2 ? "Save File"
                                                : "Files";
     message_t msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.type = MSG_WIN_CREATE;
-    msg.data1 = WIN_W;
-    msg.data2 = WIN_H;
-    strncpy((char *)msg.payload, win_title, 63);
-    qk_sys_ipc_send(comp_pid, &msg);
-    while (1) {
-        qk_ipc_recv(&msg);
-        if (msg.type == MSG_WIN_CREATED)
-            break;
-    }
-    win_id = (int)msg.data1;
+    uint32_t flags = WIN_CLIENT_HEADER | (picker_mode ? 0 : WIN_PLACE_LEFT);
+    win_id = qk_win_create_with_flags(comp_pid, WIN_W, WIN_H, win_title, flags);
+    if (win_id < 0) return 1;
     gfx = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
+    if (!gfx) return 1;
     qk_set_proc_name(-1, "filemgr");
-    dir_depth = 0;
+    dir_depth = forward_depth = 0;
     dir_stack[0] = 0;
     cur_cluster = 0;
     rebuild_path();
+    if (initial_nav_path[0])
+        navigate_to_path(initial_nav_path);
+    else if (!picker_mode && !navigate_to_path(DOCUMENTS_PATH))
+        navigate_to_path("/USR/DEFAULT");
     load_dir();
-    if (initial_nav_path[0] && navigate_to_path(initial_nav_path))
-        load_dir();
     render();
     while (1) {
         if (stash_count > 0) {
@@ -1247,69 +1432,71 @@ int main(void) {
         }
         int needs_render = 0;
         do {
-            if (msg.type == MSG_DISK_CHANGED) {
+            qk_reap_child_exit(&msg);
+            if (msg.sender_pid == comp_pid && msg.type == MSG_WIN_CLOSE) {
+                if (picker_mode)
+                    picker_send_cancel();
+                return 0;
+            }
+            if (msg.sender_pid == storage_pid && msg.type == MSG_DISK_CHANGED) {
                 int di = (int)msg.data1;
                 int mounted = (int)msg.data2;
                 if (di >= 0 && di < SB_MAX_DISKS) {
                     disk_ejected[di] = mounted ? 0 : 1;
                     if (!mounted && fm_disk_idx == di) {
                         fm_disk_idx = 0;
-                        dir_depth = 0;
+                        dir_depth = forward_depth = 0;
                         cur_cluster = 0;
                         rebuild_path();
                         load_dir();
                     }
                     needs_render = 1;
                 }
-            } else if (msg.type == MSG_WIN_RESIZED) {
+            } else if (msg.sender_pid == comp_pid && msg.type == MSG_WIN_RESIZED) {
+                int first_entry = grid_scroll * grid_layout().columns;
                 uint32_t *ng = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
-                if (ng)
+                if (ng) {
                     gfx = ng;
-                needs_render = 1;
-            } else if (msg.type == MSG_MOUSE_EVENT) {
+                    Grid grid = grid_layout();
+                    grid_scroll = first_entry / grid.columns;
+                    int limit = grid_scroll_limit(grid);
+                    if (grid_scroll > limit)
+                        grid_scroll = limit;
+                    hover_grid = hover_sb = -1;
+                    needs_render = 1;
+                }
+            } else if (msg.sender_pid == comp_pid && msg.type == MSG_MOUSE_EVENT) {
                 Event *ev = (Event *)msg.payload;
                 if (ev->type == EVENT_MOUSE_SCROLL) {
-                    grid_scroll += ev->scroll;
+                    int my = ev->y;
+                    if (my < HEADER_H)
+                        continue;
+                    if (in_sidebar(ev->x, my)) {
+                        int limit = sidebar_content_height() - (sidebar_bottom() - HEADER_H);
+                        sidebar_scroll = clamp_scroll(sidebar_scroll - (int64_t)ev->scroll * SB_ITEM_H,
+                                                      limit);
+                        hover_sb = sidebar_item_at(ev->x, my);
+                        if (drag_active)
+                            drop_hover_sb = can_drop_on_shortcut(hover_sb) ? hover_sb : -1;
+                    } else {
+                        Grid grid = grid_layout();
+                        grid_scroll = clamp_scroll(grid_scroll - (int64_t)ev->scroll,
+                                                   grid_scroll_limit(grid));
+                        hover_grid = grid_entry_at(grid, ev->x, my);
+                    }
                     needs_render = 1;
                 } else if (ev->type == EVENT_MOUSE_MOVE) {
                     int mx = ev->x;
-                    int my = ev->y - TITLE_BAR_HEIGHT;
-                    int new_hsb = -1, new_hg = -1;
-                    int sb_extra_h = search_active ? SB_SEARCH_H : 0;
-                    if (mx >= 0 && mx < SIDEBAR_W && my >= HEADER_H) {
-                        int sy2 = HEADER_H + 8 + sb_extra_h;
-                        for (int i = 0; i < sb_count; i++) {
-                            if (sb[i].kind == 1) {
-                                sy2 += 12;
-                                continue;
-                            }
-                            if (!sb[i].label)
-                                continue;
-                            if (sb[i].kind == 2 && sb[i].disk_idx > 0 &&
-                                sb[i].disk_idx < SB_MAX_DISKS && disk_ejected[sb[i].disk_idx])
-                                continue;
-                            if (my >= sy2 && my < sy2 + SB_ITEM_H)
-                                new_hsb = i;
-                            sy2 += SB_ITEM_H;
-                        }
-                    }
-                    if (mx >= CONTENT_X && mx < CONTENT_X + GCOLS * GITEM_W && my >= CONTENT_Y) {
-                        int col2 = (mx - CONTENT_X) / GITEM_W;
-                        int rows_vis2 = (gfx_h - HEADER_H) / GITEM_H;
-                        int row2 = (my - CONTENT_Y) / GITEM_H;
-                        if (row2 >= 0 && row2 <= rows_vis2) {
-                            int idx2 = (row2 + grid_scroll) * GCOLS + col2;
-                            if (idx2 >= 0 && idx2 < entry_count)
-                                new_hg = idx2;
-                        }
-                    }
+                    int my = ev->y;
+                    int new_hsb = sidebar_item_at(mx, my);
+                    int new_hg = grid_entry_at(grid_layout(), mx, my);
                     if (pfn_mouse_sel && picker_fn_editing) {
                         int col = pfn_x_to_col(mx);
                         pfn_sel_end = col;
                         pfn_cursor = col;
                         needs_render = 1;
                     }
-                    if (mouse_held && mouse_held_idx >= 0) {
+                    if (mouse_held && mouse_held_idx >= 0 && mouse_held_idx < entry_count) {
                         drag_cur_x = ev->x;
                         drag_cur_y = ev->y;
                         if (!drag_active) {
@@ -1323,39 +1510,22 @@ int main(void) {
                                 if (!entries[mouse_held_idx].is_dir) {
                                     uint8_t dpayload[4 + 4 + 64];
                                     uint32_t d = (uint32_t)fm_disk_idx;
-                                    uint32_t c = cur_cluster;
+                                    uint32_t c = entry_parent(mouse_held_idx);
                                     memcpy(dpayload, &d, 4);
                                     memcpy(dpayload + 4, &c, 4);
                                     const char *fn = entries[mouse_held_idx].name;
                                     int fnl = strlen(fn);
                                     if (fnl > 63) fnl = 63;
-                                    memcpy(dpayload + 8, fn, fnl + 1);
+                                    memcpy(dpayload + 8, fn, fnl);
+                                    dpayload[8 + fnl] = 0;
                                     drag_start(1, dpayload, 8 + fnl + 1);
                                     comp_drag_started = 1;
                                 }
                             }
                         }
                         if (drag_active) {
-                            int new_dsb = -1;
-                            if (mx >= 0 && mx < SIDEBAR_W && my >= HEADER_H) {
-                                int sy2 = HEADER_H + 8 + sb_extra_h;
-                                for (int i = 0; i < sb_count; i++) {
-                                    if (sb[i].kind == 1) { sy2 += 12; continue; }
-                                    if (!sb[i].label) continue;
-                                    if (sb[i].kind == 2 && sb[i].disk_idx > 0 &&
-                                        sb[i].disk_idx < SB_MAX_DISKS && disk_ejected[sb[i].disk_idx])
-                                        continue;
-                                    if (my >= sy2 && my < sy2 + SB_ITEM_H && sb[i].kind == 0)
-                                        new_dsb = i;
-                                    sy2 += SB_ITEM_H;
-                                }
-                            }
-                            if (new_dsb != drop_hover_sb) {
-                                drop_hover_sb = new_dsb;
-                                needs_render = 1;
-                            } else {
-                                needs_render = 1;
-                            }
+                            drop_hover_sb = can_drop_on_shortcut(new_hsb) ? new_hsb : -1;
+                            needs_render = 1;
                         }
                     }
                     if (new_hsb != hover_sb || new_hg != hover_grid)
@@ -1364,96 +1534,83 @@ int main(void) {
                     hover_grid = new_hg;
                 } else if (ev->type == EVENT_MOUSE_DOWN && ev->button == MOUSE_BTN_LEFT) {
                     int cx = ev->x;
-                    int cy = ev->y - TITLE_BAR_HEIGHT;
-                    if (cy >= 0 && cy < HEADER_H && cx >= CONTENT_X + 4 && cx < CONTENT_X + 38 &&
-                        dir_depth > 0) {
-                        dir_depth--;
+                    int cy = ev->y;
+                    FilesHeader header = files_header(gfx_w);
+                    if (path_editing && cy >= HEADER_H) {
+                        path_editing = 0;
+                        needs_render = 1;
+                    }
+                    if (cy >= 0 && cy < HEADER_H && header.navigation &&
+                        cx >= NAV_LEFT && cx < NAV_LEFT + 3 * NAV_WIDTH) {
+                        int action = (cx - NAV_LEFT) / NAV_WIDTH;
+                        if (action == 0 && dir_depth > 0)
+                            dir_depth--;
+                        else if (action == 1 && dir_depth < forward_depth)
+                            dir_depth++;
+                        else if (action != 2)
+                            continue;
+                        path_editing = 0;
+                        search_active = 0;
                         cur_cluster = dir_stack[dir_depth];
                         rebuild_path();
                         load_dir();
                         needs_render = 1;
-                    } else if (cy >= 0 && cy < HEADER_H && cx >= CONTENT_X + 48 &&
-                               cx < CONTENT_X + 70) {
-                        load_dir();
+                    } else if (cy >= 0 && cy < HEADER_H && header.views &&
+                               cx >= header.widgets.right_start && cx < header.search_left - 1) {
+                        int first = grid_scroll * grid_layout().columns;
+                        list_view = cx >= header.widgets.right_start + VIEW_WIDTH;
+                        grid_scroll = first / grid_layout().columns;
+                        hover_grid = -1;
                         needs_render = 1;
-                    } else if (cy >= 5 && cy < HEADER_H - 5 && cx >= CONTENT_X + 76 &&
-                               cx < gfx_w - 8) {
-                        if (!path_editing) {
-                            path_editing = 1;
-                            strncpy(edit_buf, cur_path, 127);
-                            edit_buf[127] = 0;
-                            edit_len = strlen(edit_buf);
+                    } else if (cy >= 5 && cy < HEADER_H - 5 && cx >= header.path_left &&
+                               cx < header.widgets.left_end) {
+                        if (search_active)
+                            continue;
+                        int depth = breadcrumbs(header, 0, cx);
+                        if (!path_editing && depth >= 0 && depth < dir_depth) {
+                            search_active = 0;
+                            dir_depth = depth;
+                            cur_cluster = dir_stack[depth];
+                            rebuild_path();
+                            load_dir();
+                            needs_render = 1;
+                        } else if (!path_editing) {
+                            edit_path();
                             needs_render = 1;
                         }
-                    } else if (cx >= 0 && cx < SIDEBAR_W && cy >= 0 && cy < HEADER_H) {
-                        search_active = !search_active;
-                        if (!search_active) {
-                            search_buf[0] = 0;
-                            search_len = 0;
+                    } else if (cx >= header.search_left && cx < gfx_w &&
+                               cy >= 0 && cy < HEADER_H) {
+                        path_editing = 0;
+                        picker_fn_editing = 0;
+                        if (search_active) {
                             load_dir();
                         } else {
-                            search_buf[0] = 0;
-                            search_len = 0;
+                            search_active = true;
                             build_search_cache();
                             do_global_search();
                         }
                         needs_render = 1;
-                    } else if (cx >= 0 && cx < SIDEBAR_W && cy >= HEADER_H) {
-                        int sb_extra_c = search_active ? SB_SEARCH_H : 0;
-                        int sy = HEADER_H + 8 + sb_extra_c;
-                        for (int i = 0; i < sb_count; i++) {
-                            if (sb[i].kind == 1) {
-                                sy += 12;
-                                continue;
-                            }
-                            if (!sb[i].label)
-                                continue;
-                            if (sb[i].kind == 2 && sb[i].disk_idx > 0 &&
-                                sb[i].disk_idx < SB_MAX_DISKS && disk_ejected[sb[i].disk_idx])
-                                continue;
-                            if (cy >= sy && cy < sy + SB_ITEM_H) {
-                                if (sb[i].kind == 2 && sb[i].disk_idx >= 0) {
-                                    int di = sb[i].disk_idx;
-
-                                    fm_disk_idx = di;
-                                    dir_depth = 0;
-                                    cur_cluster = 0;
-                                    rebuild_path();
-                                    load_dir();
-                                    needs_render = 1;
-                                } else if (sb[i].path) {
-                                    int prev_disk = fm_disk_idx;
-                                    fm_disk_idx = 0;
-                                    if (navigate_to_path(sb[i].path)) {
-                                        load_dir();
-                                        needs_render = 1;
-                                    } else {
-                                        fm_disk_idx = prev_disk;
-                                    }
-                                }
-                                break;
-                            }
-                            sy += SB_ITEM_H;
-                        }
+                    } else if (in_sidebar(cx, cy)) {
+                        needs_render |= open_sidebar_item(sidebar_item_at(cx, cy));
                     } else if (picker_mode && cy >= (int)(gfx_h - PICKER_BAR_H)) {
                         int bar_y = gfx_h - PICKER_BAR_H;
-                        int cancel_x = gfx_w - 170;
-                        int action_x = gfx_w - 90;
-                        if (cx >= cancel_x && cx < cancel_x + 70 && cy >= bar_y + 6 &&
+                        int cancel_x = picker_cancel_x();
+                        int action_x = picker_action_x();
+                        int button_w = picker_button_width();
+                        if (cx >= cancel_x && cx < cancel_x + button_w && cy >= bar_y + 6 &&
                             cy < bar_y + 30) {
                             picker_send_cancel();
-                        } else if (cx >= action_x && cx < action_x + 70 && cy >= bar_y + 6 &&
+                        } else if (cx >= action_x && cx < action_x + button_w && cy >= bar_y + 6 &&
                                    cy < bar_y + 30) {
-                            if (picker_mode == 1 && selected >= 0 && !entries[selected].is_dir) {
-                                char fp[128];
-                                picker_build_path(fp, sizeof(fp), entries[selected].name);
-                                picker_send_result(fp);
+                            if (search_active || picker_mode == 1) {
+                                launch_entry(selected);
                             } else if (picker_mode == 2 && picker_filename[0]) {
                                 char fp[128];
                                 picker_build_path(fp, sizeof(fp), picker_filename);
                                 picker_send_result(fp);
                             }
-                        } else if (picker_mode == 2 && cx >= SIDEBAR_W + 10 && cx < cancel_x - 10) {
+                        } else if (picker_mode == 2 && !search_active && cx >= picker_field_x() &&
+                                   cx < cancel_x - 10) {
                             picker_fn_editing = 1;
                             int pcol = pfn_x_to_col(cx);
                             pfn_cursor = pcol;
@@ -1462,12 +1619,9 @@ int main(void) {
                             pfn_mouse_sel = true;
                             needs_render = 1;
                         }
-                    } else if (cx >= CONTENT_X && cx < CONTENT_X + GCOLS * GITEM_W &&
-                               cy >= CONTENT_Y) {
-                        int col = (cx - CONTENT_X) / GITEM_W;
-                        int row_s = (cy - CONTENT_Y) / GITEM_H;
-                        int idx = (row_s + grid_scroll) * GCOLS + col;
-                        if (idx >= 0 && idx < entry_count) {
+                    } else {
+                        int idx = grid_entry_at(grid_layout(), cx, cy);
+                        if (idx >= 0) {
                             mouse_held = 1;
                             mouse_held_x = ev->x;
                             mouse_held_y = ev->y;
@@ -1489,14 +1643,13 @@ int main(void) {
                     }
                 } else if (ev->type == EVENT_MOUSE_UP) {
                     pfn_mouse_sel = false;
-                    if (drag_active && mouse_held_idx >= 0 && drop_hover_sb >= 0 &&
-                        drop_hover_sb < sb_count && sb[drop_hover_sb].kind == 0 &&
-                        sb[drop_hover_sb].path && !entries[mouse_held_idx].is_dir) {
+                    if (drag_active && mouse_held_idx >= 0 && mouse_held_idx < entry_count &&
+                        can_drop_on_shortcut(drop_hover_sb) && !entries[mouse_held_idx].is_dir) {
                         message_t mv;
                         memset(&mv, 0, sizeof(mv));
                         mv.type = MSG_FILE_MOVE;
                         mv.data1 = (uint32_t)fm_disk_idx;
-                        mv.data2 = cur_cluster;
+                        mv.data2 = entry_parent(mouse_held_idx);
                         const char *fname = entries[mouse_held_idx].name;
                         int fnl = strlen(fname);
                         memcpy(mv.payload, fname, fnl + 1);
@@ -1507,6 +1660,7 @@ int main(void) {
                         qk_sys_ipc_send(storage_pid, &mv);
                         message_t reply;
                         qk_ipc_recv(&reply);
+                        qk_reap_child_exit(&reply);
                         load_dir();
                         needs_render = 1;
                     }
@@ -1517,84 +1671,21 @@ int main(void) {
                     cross_drop_active = 0;
                     comp_drag_started = 0;
                 }
-            } else if (msg.type == MSG_KEY_EVENT) {
-                uint8_t sc = (uint8_t)(msg.data1 & 0x7F);
-                bool released = (msg.data1 & 0x80) != 0;
-                static bool lshift = false, rshift = false, lctrl = false;
-                if (sc == 0x2A) {
-                    lshift = !released;
-                    continue;
-                }
-                if (sc == 0x36) {
-                    rshift = !released;
-                    continue;
-                }
-                if (sc == 0x1D) {
-                    lctrl = !released;
-                    continue;
-                }
-                int shifted = lshift || rshift;
-                if (!released) {
+            } else if (msg.sender_pid == comp_pid && msg.type == MSG_KEY_EVENT) {
+                uint32_t sc = msg.data1;
+                if (((Event *)msg.payload)->type == EVENT_KEY_PRESS) {
                     if (picker_fn_editing) {
-                        if (lctrl && sc == 0x1E) {
-                            pfn_sel_start = 0;
-                            pfn_sel_end = picker_fn_len;
-                            pfn_cursor = picker_fn_len;
-                            needs_render = 1;
-                        } else if (lctrl && sc == 0x2E) {
-                            if (pfn_sel_start >= 0 && pfn_sel_start != pfn_sel_end) {
-                                int cs0 = pfn_sel_start < pfn_sel_end ? pfn_sel_start : pfn_sel_end;
-                                int cs1 = pfn_sel_start < pfn_sel_end ? pfn_sel_end : pfn_sel_start;
-                                clip_set_fm(picker_filename + cs0, cs1 - cs0);
-                            }
-                        } else if (lctrl && sc == 0x2D) {
-                            if (pfn_sel_start >= 0 && pfn_sel_start != pfn_sel_end) {
-                                int cs0 = pfn_sel_start < pfn_sel_end ? pfn_sel_start : pfn_sel_end;
-                                int cs1 = pfn_sel_start < pfn_sel_end ? pfn_sel_end : pfn_sel_start;
-                                clip_set_fm(picker_filename + cs0, cs1 - cs0);
-                                memmove(picker_filename + cs0, picker_filename + cs1,
-                                        picker_fn_len - cs1 + 1);
-                                picker_fn_len -= (cs1 - cs0);
-                                pfn_cursor = cs0;
-                                pfn_sel_start = pfn_sel_end = -1;
-                                needs_render = 1;
-                            }
-                        } else if (lctrl && sc == 0x2F) {
-                            char cb[64];
-                            int cl = clip_get_fm(cb, sizeof(cb));
-                            if (cl > 0) {
-                                if (pfn_sel_start >= 0 && pfn_sel_start != pfn_sel_end) {
-                                    int cs0 =
-                                        pfn_sel_start < pfn_sel_end ? pfn_sel_start : pfn_sel_end;
-                                    int cs1 =
-                                        pfn_sel_start < pfn_sel_end ? pfn_sel_end : pfn_sel_start;
-                                    memmove(picker_filename + cs0, picker_filename + cs1,
-                                            picker_fn_len - cs1 + 1);
-                                    picker_fn_len -= (cs1 - cs0);
-                                    pfn_cursor = cs0;
-                                    pfn_sel_start = pfn_sel_end = -1;
-                                }
-                                if (picker_fn_len + cl < 63) {
-                                    memmove(picker_filename + pfn_cursor + cl,
-                                            picker_filename + pfn_cursor,
-                                            picker_fn_len - pfn_cursor + 1);
-                                    memcpy(picker_filename + pfn_cursor, cb, cl);
-                                    pfn_cursor += cl;
-                                    picker_fn_len += cl;
-                                    needs_render = 1;
-                                }
-                            }
-                        } else if (sc == 0x01) {
+                        if (sc == KEY_ESC) {
                             picker_fn_editing = 0;
                             pfn_sel_start = pfn_sel_end = -1;
                             needs_render = 1;
-                        } else if (sc == 0x1C) {
+                        } else if (sc == KEY_ENTER) {
                             if (picker_filename[0]) {
                                 char fp[128];
                                 picker_build_path(fp, sizeof(fp), picker_filename);
                                 picker_send_result(fp);
                             }
-                        } else if (sc == 0x0E) {
+                        } else if (sc == KEY_BACKSPACE) {
                             if (pfn_sel_start >= 0 && pfn_sel_start != pfn_sel_end) {
                                 int ps0 = pfn_sel_start < pfn_sel_end ? pfn_sel_start : pfn_sel_end;
                                 int ps1 = pfn_sel_start < pfn_sel_end ? pfn_sel_end : pfn_sel_start;
@@ -1613,7 +1704,7 @@ int main(void) {
                                 needs_render = 1;
                             }
                         } else {
-                            char ch = shifted ? sc_to_upper(sc) : sc_to_char(sc);
+                            char ch = qk_key_to_char(sc, msg.data2);
                             if (ch) {
                                 if (pfn_sel_start >= 0 && pfn_sel_start != pfn_sel_end) {
                                     int ps0 =
@@ -1637,22 +1728,23 @@ int main(void) {
                             }
                         }
                     } else if (path_editing) {
-                        if (sc == 0x01) {
+                        if (sc == KEY_ESC) {
                             path_editing = 0;
                             needs_render = 1;
-                        } else if (sc == 0x1C) {
+                        } else if (sc == KEY_ENTER) {
                             path_editing = 0;
                             if (navigate_to_path(edit_buf)) {
+                                search_active = 0;
                                 load_dir();
                             }
                             needs_render = 1;
-                        } else if (sc == 0x0E) {
+                        } else if (sc == KEY_BACKSPACE) {
                             if (edit_len > 0) {
                                 edit_buf[--edit_len] = 0;
                                 needs_render = 1;
                             }
                         } else {
-                            char ch = sc_to_char(sc);
+                            char ch = qk_key_to_char(sc, msg.data2);
                             if (ch && edit_len < 126) {
                                 edit_buf[edit_len++] = ch;
                                 edit_buf[edit_len] = 0;
@@ -1660,19 +1752,16 @@ int main(void) {
                             }
                         }
                     } else if (search_active) {
-                        if (sc == 0x01) {
-                            search_active = 0;
-                            search_buf[0] = 0;
-                            search_len = 0;
+                        if (sc == KEY_ESC) {
                             load_dir();
                             needs_render = 1;
-                        } else if (sc == 0x0E) {
+                        } else if (sc == KEY_BACKSPACE) {
                             if (search_len > 0) {
                                 search_buf[--search_len] = 0;
                                 do_global_search();
                                 needs_render = 1;
                             }
-                        } else if (sc == 0x1C) {
+                        } else if (sc == KEY_ENTER) {
                             if (selected >= 0 && selected < entry_count) {
                                 if (needs_render)
                                     render();
@@ -1680,7 +1769,7 @@ int main(void) {
                                 launch_entry(selected);
                             }
                         } else {
-                            char ch = sc_to_char(sc);
+                            char ch = qk_key_to_char(sc, msg.data2);
                             if (ch && search_len < 63) {
                                 search_buf[search_len++] = ch;
                                 search_buf[search_len] = 0;
@@ -1689,35 +1778,32 @@ int main(void) {
                             }
                         }
                     } else {
-                        int rows_total_k = (entry_count + GCOLS - 1) / GCOLS;
-                        int rows_vis_k = (gfx_h - HEADER_H) / GITEM_H;
-                        int max_s = rows_total_k - rows_vis_k;
-                        if (max_s < 0)
-                            max_s = 0;
-                        if (sc == 0x4B) {
+                        Grid grid = grid_layout();
+                        int max_s = grid_scroll_limit(grid);
+                        if (sc == KEY_LEFT) {
                             if (selected > 0)
                                 selected--;
                             needs_render = 1;
-                        } else if (sc == 0x4D) {
+                        } else if (sc == KEY_RIGHT) {
                             if (selected < entry_count - 1)
                                 selected++;
                             needs_render = 1;
-                        } else if (sc == 0x48) {
-                            if (selected >= GCOLS)
-                                selected -= GCOLS;
+                        } else if (sc == KEY_UP) {
+                            if (selected >= grid.columns)
+                                selected -= grid.columns;
                             needs_render = 1;
-                        } else if (sc == 0x50) {
-                            if (selected + GCOLS < entry_count)
-                                selected += GCOLS;
+                        } else if (sc == KEY_DOWN) {
+                            if (selected + grid.columns < entry_count)
+                                selected += grid.columns;
                             needs_render = 1;
-                        } else if (sc == 0x1C) {
+                        } else if (sc == KEY_ENTER) {
                             if (selected >= 0) {
                                 if (needs_render)
                                     render();
                                 needs_render = 0;
                                 launch_entry(selected);
                             }
-                        } else if (sc == 0x0E) {
+                        } else if (sc == KEY_BACKSPACE) {
                             if (dir_depth > 0) {
                                 dir_depth--;
                                 cur_cluster = dir_stack[dir_depth];
@@ -1725,16 +1811,13 @@ int main(void) {
                                 load_dir();
                                 needs_render = 1;
                             }
-                        } else if (sc == 0x3F) {
-                            load_dir();
-                            needs_render = 1;
                         }
                         if (needs_render && selected >= 0) {
-                            int sel_row = selected / GCOLS;
+                            int sel_row = selected / grid.columns;
                             if (sel_row < grid_scroll)
                                 grid_scroll = sel_row;
-                            if (sel_row >= grid_scroll + rows_vis_k)
-                                grid_scroll = sel_row - rows_vis_k + 1;
+                            if (sel_row >= grid_scroll + grid.visible_rows)
+                                grid_scroll = sel_row - grid.visible_rows + 1;
                             if (grid_scroll > max_s)
                                 grid_scroll = max_s;
                             if (grid_scroll < 0)
@@ -1763,7 +1846,7 @@ int main(void) {
                 cross_drop_active = 0;
                 comp_drag_started = 0;
                 needs_render = 1;
-            } else if (msg.type == MSG_DROP && msg.data1 == 1) {
+            } else if (msg.type == MSG_DROP && msg.sender_pid == comp_pid && msg.data1 == 1) {
                 cross_drop_active = 0;
 
                 uint32_t src_disk, src_cluster2;
@@ -1781,13 +1864,15 @@ int main(void) {
                         mv.data2 = src_cluster2;
                         int fnl = strlen(drop_fn);
                         if (fnl > 63) fnl = 63;
-                        memcpy(mv.payload, drop_fn, fnl + 1);
+                        memcpy(mv.payload, drop_fn, fnl);
+                        mv.payload[fnl] = 0;
                         int dpl = strlen(cur_path);
                         if (fnl + 1 + dpl + 1 <= 4096)
                             memcpy(mv.payload + fnl + 1, cur_path, dpl + 1);
                         qk_sys_ipc_send(storage_pid, &mv);
                         message_t reply;
                         qk_ipc_recv(&reply);
+                        qk_reap_child_exit(&reply);
                     } else {
 
                         message_t req, resp;
@@ -1797,7 +1882,8 @@ int main(void) {
                         req.data3 = src_disk;
                         int fnl2 = strlen(drop_fn);
                         if (fnl2 > 63) fnl2 = 63;
-                        memcpy(req.payload, drop_fn, fnl2 + 1);
+                        memcpy(req.payload, drop_fn, fnl2);
+                        req.payload[fnl2] = 0;
                         qk_ipc_send_recv(storage_pid, &req, &resp);
                         if (resp.type == MSG_FILE_SIZE && resp.data1 > 0) {
                             uint32_t fsz = resp.data1;
@@ -1817,17 +1903,16 @@ int main(void) {
                                     memcpy(fbuf + off, resp.payload, got);
                                     off += got;
                                 }
-                                if (off == fsz) {
-
+                                if (off == fsz &&
                                     storage_send_file(storage_pid, cur_cluster, drop_fn,
-                                                      fbuf, fsz, fm_disk_idx);
-
+                                                      fbuf, fsz, fm_disk_idx) == 0) {
                                     message_t del;
                                     memset(&del, 0, sizeof(del));
                                     del.type = MSG_FILE_DELETE;
                                     del.data1 = src_disk;
                                     del.data2 = src_cluster2;
-                                    memcpy(del.payload, drop_fn, fnl2 + 1);
+                                    memcpy(del.payload, drop_fn, fnl2);
+                                    del.payload[fnl2] = 0;
                                     qk_ipc_send_recv(storage_pid, &del, &resp);
                                 }
                                 free(fbuf);

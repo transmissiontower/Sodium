@@ -5,8 +5,7 @@
 
 _start:
     bl      main
-    mov     x1, x0
-    mov     x0, #0
+    mov     x8, #0
     svc     #0
 1:
     b       1b

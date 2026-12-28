@@ -1,4 +1,3 @@
-.extern k_syscall_entry
 .extern k_syscall_dispatch_aarch64
 .extern arm_irq_dispatch
 .extern arm_dabt_handler_c
@@ -77,9 +76,46 @@ arm_install_vectors:
     isb
     ret
 
+.equ EXCEPTION_FRAME_SIZE, 0x320
+
+.macro transfer_vectors op
+    \op     q0,  q1,  [sp, #0x120]
+    \op     q2,  q3,  [sp, #0x140]
+    \op     q4,  q5,  [sp, #0x160]
+    \op     q6,  q7,  [sp, #0x180]
+    \op     q8,  q9,  [sp, #0x1A0]
+    \op     q10, q11, [sp, #0x1C0]
+    \op     q12, q13, [sp, #0x1E0]
+    \op     q14, q15, [sp, #0x200]
+    \op     q16, q17, [sp, #0x220]
+    \op     q18, q19, [sp, #0x240]
+    \op     q20, q21, [sp, #0x260]
+    \op     q22, q23, [sp, #0x280]
+    \op     q24, q25, [sp, #0x2A0]
+    \op     q26, q27, [sp, #0x2C0]
+    \op     q28, q29, [sp, #0x2E0]
+    \op     q30, q31, [sp, #0x300]
+.endm
+
+.macro save_fp_context
+    transfer_vectors stp
+    mrs     x10, fpcr
+    mrs     x11, fpsr
+    stp     x10, x11, [sp, #0x110]
+    msr     fpcr, xzr
+    msr     fpsr, xzr
+.endm
+
+.macro restore_fp_context
+    ldp     x10, x11, [sp, #0x110]
+    msr     fpcr, x10
+    msr     fpsr, x11
+    transfer_vectors ldp
+.endm
+
 .macro save_el0_context
 
-    sub     sp, sp, #0x120
+    sub     sp, sp, #EXCEPTION_FRAME_SIZE
 
     stp     x0,  x1,  [sp, #0x000]
     stp     x2,  x3,  [sp, #0x010]
@@ -107,10 +143,12 @@ arm_install_vectors:
 
     mrs     x10, SPSR_EL1
     str     x10,       [sp, #0x108]
+    save_fp_context
 
 .endm
 
 .macro restore_el0_context
+    restore_fp_context
 
     ldr     x10,       [sp, #0x108]
     msr     SPSR_EL1, x10
@@ -139,11 +177,11 @@ arm_install_vectors:
     ldp     x2,  x3,  [sp, #0x010]
     ldp     x0,  x1,  [sp, #0x000]
 
-    add     sp, sp, #0x120
+    add     sp, sp, #EXCEPTION_FRAME_SIZE
 .endm
 
 .macro save_el1_context
-    sub     sp, sp, #0x110
+    sub     sp, sp, #EXCEPTION_FRAME_SIZE
 
     stp     x0,  x1,  [sp, #0x000]
     stp     x2,  x3,  [sp, #0x010]
@@ -167,9 +205,11 @@ arm_install_vectors:
 
     mrs     x10, SPSR_EL1
     str     x10,       [sp, #0x100]
+    save_fp_context
 .endm
 
 .macro restore_el1_context
+    restore_fp_context
     ldr     x10,       [sp, #0x100]
     msr     SPSR_EL1, x10
 
@@ -193,7 +233,7 @@ arm_install_vectors:
     ldp     x2,  x3,  [sp, #0x010]
     ldp     x0,  x1,  [sp, #0x000]
 
-    add     sp, sp, #0x110
+    add     sp, sp, #EXCEPTION_FRAME_SIZE
 .endm
 
 .equ EC_SVC64,     0x15
@@ -222,44 +262,10 @@ _el0_sync_handler:
     eret
 
 _el0_svc_dispatch:
-
-    ldr     x4, [sp, #0x000]
-    ldr     x5, [sp, #0x008]
-    ldr     x6, [sp, #0x010]
-    ldr     x7, [sp, #0x018]
-
-    sub     sp, sp, #80
-
-    mov     x8, #0
-    str     w8, [sp, #0]
-    str     w8, [sp, #4]
-    str     w8, [sp, #8]
-    str     w8, [sp, #12]
-    str     w8, [sp, #16]
-    str     w8, [sp, #20]
-
-    str     w5, [sp, #24]
-    str     w7, [sp, #28]
-    str     w6, [sp, #32]
-    str     w4, [sp, #36]
-
-    mov     w8, #128
-    str     w8, [sp, #40]
-    mov     w8, #0
-    str     w8, [sp, #44]
-    str     w8, [sp, #48]
-    str     w8, [sp, #52]
-    str     w8, [sp, #56]
-    str     w8, [sp, #60]
-    str     w8, [sp, #64]
-
-    mov     x0, sp
-    bl      k_syscall_entry
-
-    ldr     w0, [sp, #36]
-
-    add     sp, sp, #80
-
+    ldr     x0, [sp, #0x040]
+    ldp     x1, x2, [sp, #0x000]
+    ldr     x3, [sp, #0x010]
+    bl      k_syscall_dispatch_aarch64
     str     x0, [sp, #0x000]
 
     bl      hvf_sync_pagetables

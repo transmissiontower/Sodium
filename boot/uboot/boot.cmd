@@ -1,9 +1,5 @@
-echo Sodium: loading kernel from virtio FAT disk
-virtio scan
-setenv kernel_load_addr 0x42000000
-if fatload virtio 0:1 ${kernel_load_addr} SODIUM.BIN; then
-    cp.b ${kernel_load_addr} 0x40010000 ${filesize}
-    echo Sodium: starting kernel at 0x40010000
-    go 0x40010000
+echo Sodium: loading kernel from ${devtype} ${devnum}:${distro_bootpart}
+if fatload ${devtype} ${devnum}:${distro_bootpart} 0x40400000 SODIUM.BIN; then
+    booti 0x40400000 - ${fdtcontroladdr}
 fi
-echo Sodium: kernel load failed
+echo Sodium: kernel boot failed

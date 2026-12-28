@@ -8,18 +8,13 @@ void command_main(const char *args) {
             disk_info_t info;
             if (qk_disk_info(i, &info) != 0)
                 continue;
-            const char *ts = info.type == 1   ? "hdd"
-                             : info.type == 2 ? "cdrom"
-                             : info.type == 3 ? "floppy"
-                             : info.type == 4 ? "usb"
-                                              : "disk";
             tty_print("  " C_CYAN "d" C_RESET "  sd");
             char idx_c[4];
             idx_c[0] = '0' + (char)i;
             idx_c[1] = 0;
             tty_print(idx_c);
             tty_print("  " C_DIM);
-            tty_print(ts);
+            tty_print(info.read_only ? "read-only" : "disk");
             uint32_t mb = info.capacity_lo / 2048;
             char num[16];
             int ni = 0;

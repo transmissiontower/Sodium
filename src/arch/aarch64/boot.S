@@ -1,3 +1,5 @@
+#include "arch/aarch64/layout.h"
+
 .section .boot, "ax"
 .global _start
 .global aarch64_kernel_l1
@@ -7,12 +9,6 @@
 .extern _bss_start
 .extern _bss_end
 
-#define PHYS_OFFSET     0x40000000
-#define KERN_VIRT       0xC0000000
-#define PERIPH_PHYS     0x08000000
-#define PERIPH_VIRT     0xF4000000
-#define VECTORS_VIRT    0xFFF00000
-#define VECTORS_PHYS    0x5FF00000
 
 #define DESC_TABLE      0x3
 #define DESC_BLOCK      0x1
@@ -32,6 +28,18 @@
                           TCR_SH0_INNER | TCR_TG0_4K)
 
 _start:
+    // AArch64 Image header: QEMU and U-Boot pass the device tree in x0.
+    b       .Lboot
+    .long   0
+    .quad   KERNEL_LOAD_OFFSET
+    .quad   _image_mem_size
+    .quad   2                       // Little endian, 4 KiB pages
+    .quad   0, 0, 0
+    .ascii  "ARM\x64"
+    .long   0
+.Lboot:
+
+    mov     x19, x0
 
     // U-Boot enters at EL2. Drop to EL1.
     mrs     x0, CurrentEL
@@ -46,7 +54,7 @@ _start:
     msr     cntvoff_el2, xzr
     msr     cptr_el2, xzr
     ldr     x0, =7f
-    ldr     x1, =(KERN_VIRT - PHYS_OFFSET)
+    ldr     x1, =(KERNEL_START - ARM_PHYS_OFFSET)
     sub     x0, x0, x1           // in case MMU is disabled
     msr     elr_el2, x0
     mov     x0, #0x3C5           // EL1h, mask debug/SError/IRQ/FIQ
@@ -81,7 +89,7 @@ _start:
     msr     daifset, #0xF
 
     ldr     x4, =aarch64_kernel_l1
-    ldr     x5, =(KERN_VIRT - PHYS_OFFSET)
+    ldr     x5, =(KERNEL_START - ARM_PHYS_OFFSET)
     sub     x4, x4, x5
 
     ldr     x20, =l2_identity
@@ -95,49 +103,48 @@ _start:
     bl      _zero_mem
 
     orr     x0, x20, #DESC_TABLE
-    str     x0, [x4, #(1 * 8)]
+    str     x0, [x4, #((ARM_PHYS_OFFSET >> ARM_L1_SHIFT) * 8)]
+
+    // Reuse the unchanged RAM descriptors for the EL1-only direct map.
+    // PXNTable and UXNTable forbid instruction fetches through this alias.
+    orr     x0, x0, #(3 << 59)
+    str     x0, [x4, #(ARM_DIRECT_L1_INDEX * 8)]
 
     orr     x0, x21, #DESC_TABLE
-    str     x0, [x4, #(3 * 8)]
+    str     x0, [x4, #(ARM_KERNEL_L1_INDEX * 8)]
 
     mov     x0, x20
-    ldr     x1, =PHYS_OFFSET
+    ldr     x1, =ARM_PHYS_OFFSET
     ldr     x2, =BLOCK_RAM
     orr     x1, x1, x2
-    mov     x3, #256
+    mov     x3, #(ARM_RAM_SIZE / ARM_L2_BLOCK_SIZE)
 1:
     str     x1, [x0], #8
-    add     x1, x1, #(2 * 1024 * 1024)
+    add     x1, x1, #ARM_L2_BLOCK_SIZE
     subs    x3, x3, #1
     b.ne    1b
 
     mov     x0, x21
-    ldr     x1, =PHYS_OFFSET
+    ldr     x1, =ARM_PHYS_OFFSET
     ldr     x2, =BLOCK_RAM
     orr     x1, x1, x2
-    mov     x3, #256
+    mov     x3, #(ARM_RAM_SIZE / ARM_L2_BLOCK_SIZE)
 2:
     str     x1, [x0], #8
-    add     x1, x1, #(2 * 1024 * 1024)
+    add     x1, x1, #ARM_L2_BLOCK_SIZE
     subs    x3, x3, #1
     b.ne    2b
 
-    add     x0, x21, #(416 * 8)
-    ldr     x1, =PERIPH_PHYS
+    add     x0, x21, #(((ARM_PERIPH_VIRT - KERNEL_START) >> ARM_L2_SHIFT) * 8)
+    ldr     x1, =ARM_PERIPH_PHYS
     ldr     x2, =BLOCK_DEV
     orr     x1, x1, x2
-    mov     x3, #24
+    mov     x3, #(ARM_PERIPH_SIZE / ARM_L2_BLOCK_SIZE)
 3:
     str     x1, [x0], #8
-    add     x1, x1, #(2 * 1024 * 1024)
+    add     x1, x1, #ARM_L2_BLOCK_SIZE
     subs    x3, x3, #1
     b.ne    3b
-
-    add     x0, x21, #(511 * 8)
-    ldr     x1, =VECTORS_PHYS
-    ldr     x2, =BLOCK_RAM
-    orr     x1, x1, x2
-    str     x1, [x0]
 
     ldr     x0, =MAIR_VALUE
     msr     mair_el1, x0
@@ -200,6 +207,7 @@ _high_entry:
     b       4b
 5:
 
+    mov     x0, x19
     bl      platform_init
 
 6:
@@ -208,11 +216,6 @@ _high_entry:
 
 .section .bss
 .balign 16
-
-irq_stack_bottom:
-    .space  8192
-    .balign 16
-irq_stack_top:
 
 svc_stack_bottom:
     .space  131072

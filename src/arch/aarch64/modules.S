@@ -18,11 +18,23 @@ _mod_time_server_start:
 .incbin "build_aarch64_user/time_server.elf"
 _mod_time_server_end:
 
-.global _mod_comp_start
-.global _mod_comp_end
-_mod_comp_start:
-.incbin "build_aarch64_user/compositor.elf"
-_mod_comp_end:
+.global _mod_display_start
+.global _mod_display_end
+_mod_display_start:
+.incbin "build_aarch64_user/display_server.elf"
+_mod_display_end:
+
+.global _mod_wm_start
+.global _mod_wm_end
+_mod_wm_start:
+.incbin "build_aarch64_user/desktop_wm.elf"
+_mod_wm_end:
+
+.global _mod_shell_start
+.global _mod_shell_end
+_mod_shell_start:
+.incbin "build_aarch64_user/session_shell.elf"
+_mod_shell_end:
 
 .global _mod_terminal_start
 .global _mod_terminal_end
@@ -41,9 +53,3 @@ _mod_ttysh_end:
 _mod_init_start:
 .incbin "build_aarch64_user/init.elf"
 _mod_init_end:
-
-.global _mod_logo_start
-.global _mod_logo_end
-_mod_logo_start:
-.incbin "build/logo.bmp"
-_mod_logo_end:

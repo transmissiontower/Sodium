@@ -1,6 +1,34 @@
 #include "user/clients/storage_client.h"
 #include "stdlib.h"
 #include "user/libc/libapi.h"
+
+const void *storage_map_file_pages(int storage_pid, const char *path, uint32_t *size_out) {
+    if (!size_out || !path || storage_pid < 0)
+        return 0;
+    *size_out = 0;
+
+    message_t request = {.type = MSG_FILE_OPEN, .data1 = 0xFFFFu};
+    message_t reply = {.type = MSG_FILE_SIZE};
+    strncpy((char *)request.payload, path, sizeof(request.payload) - 1);
+    if (qk_ipc_send_recv_type(storage_pid, &request, &reply) != 0 || reply.type != MSG_FILE_SIZE)
+        return 0;
+
+    uint32_t pages[FILE_PAGE_BATCH_COUNT];
+    uint32_t length = reply.data1;
+    uint32_t count = reply.data2;
+    uint32_t offset = reply.data3;
+    uint64_t extent = (uint64_t)length + offset;
+    if (!length || !count || count > sizeof(pages) / sizeof(pages[0]) || offset >= 4096 ||
+        extent > count * 4096 || extent <= (count - 1) * 4096)
+        return 0;
+    memcpy(pages, reply.payload, count * sizeof(pages[0]));
+    uint32_t base = qk_map_phys_list(pages, count);
+    if (!base)
+        return 0;
+    *size_out = length;
+    return (const void *)(uintptr_t)(base + offset);
+}
+
 void *storage_read_file(int storage_pid, const char *path, uint32_t *size_out) {
     if (size_out)
         *size_out = 0;

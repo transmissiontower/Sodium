@@ -1,6 +1,7 @@
 #ifndef IPC_H
 #define IPC_H
 #include "stdint.h"
+#define IPC_ERR_QUEUE_FULL (-2)
 typedef struct {
     int sender_pid;
     int type;
@@ -13,6 +14,10 @@ typedef struct {
 #define MSG_WIN_PRINT 51
 #define MSG_WIN_CLEAR 52
 #define MSG_WIN_CREATED 53
+#define MSG_WIN_CLOSE 54
+#define WIN_CLIENT_HEADER 1u
+#define WIN_PLACE_LEFT 2u
+#define WIN_PLACE_RIGHT 4u
 #define MSG_KEY_EVENT 200
 #define MSG_MOUSE_EVENT 201
 #define MSG_FILE_OPEN 300
@@ -29,6 +34,7 @@ typedef struct {
 #define MSG_FILE_READ 311
 #define MSG_FILE_PEEK 312
 #define MSG_FILE_GET_PAGES 313
+#define FILE_PAGE_BATCH_COUNT 128u
 #define MSG_WIN_SET_PIXEL 55
 #define MSG_WIN_DRAW_LINE 56
 #define MSG_WIN_DRAW_RECT 57
@@ -42,12 +48,36 @@ typedef struct {
 #define MSG_WIN_DIRTY 65
 #define MSG_WIN_RESIZED 66
 #define MSG_WIN_RESIZE  67
+#define MSG_WIN_DRAW_ICON 68
+#define MSG_WIN_SET_CAPTION 69
 #define MSG_COMPOSITOR_SUSPEND 70
 #define MSG_COMPOSITOR_RESUME 71
 #define MSG_INPUT_REDIRECT 72
 #define MSG_INPUT_RESTORE 73
 #define MSG_INPUT_INJECT 74
-#define MSG_WAV_PLAY 400
+#define MSG_WM_DRAG_BEGIN 75
+#define MSG_WM_DRAG_UPDATE 76
+#define MSG_WM_MOVE 77
+#define MSG_WM_RESIZE 78
+#define MSG_DESKTOP_GET_STATE 79
+#define MSG_DESKTOP_STATE 80
+#define MSG_DESKTOP_SWITCH_WORKSPACE 81
+#define MSG_DESKTOP_FOCUS_WINDOW 82
+#define MSG_DESKTOP_PANEL_UPDATE 83
+#define MSG_WM_RESIZE_BEGIN 84
+#define DESKTOP_PANEL_HEIGHT 46
+#define DESKTOP_WORKSPACES 4
+#define DESKTOP_WINDOW_LIMIT 4
+#define DESKTOP_PANEL_HIT_LIMIT 16
+typedef struct {
+    uint32_t start, end;
+} desktop_panel_hit_t;
+typedef struct {
+    uint32_t id;
+    uint32_t owner_pid;
+    uint32_t workspace;
+    char title[48];
+} desktop_window_info_t;
 #define MSG_ALARM 500
 #define MSG_SIGNAL 501
 #define MSG_TERM_ATTACH 600

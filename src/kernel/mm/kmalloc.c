@@ -3,9 +3,9 @@
 #include "kernel/mm/memory.h"
 #include "kernel/lib/util.h"
 static Header *head = 0;
-static uint32_t heap_end_virt = HEAP_START;
+static uint32_t heap_end_virt = KERNEL_HEAP_START;
 void mm_heap_init(uint32_t initialHeapSize) {
-    heap_end_virt = HEAP_START;
+    heap_end_virt = KERNEL_HEAP_START;
     head = 0;
     mm_heap_expand(initialHeapSize);
 }
@@ -14,6 +14,8 @@ void mm_heap_expand(int new_bytes) {
         new_bytes = (new_bytes & ~0xFFF) + 0x1000;
     }
     uint32_t old_end = heap_end_virt;
+    if (new_bytes <= 0 || (uint32_t)new_bytes > KERNEL_HEAP_LIMIT - old_end)
+        kernel_panic("Kernel heap address space exhausted");
     uint32_t pages = new_bytes / 4096;
     for (uint32_t i = 0; i < pages; i++) {
         uint32_t phys = mm_pmm_alloc_frame();
@@ -21,7 +23,7 @@ void mm_heap_expand(int new_bytes) {
             kernel_panic("OOM in mm_heap_expand");
             return;
         }
-        mm_vmm_map_page(old_end + i * 4096, phys, PAGE_FLAG_WRITE | PAGE_FLAG_PRESENT);
+        mm_vmm_map_page(old_end + i * 4096, phys, PAGE_FLAG_WRITE);
     }
     heap_end_virt += new_bytes;
     Header *new_block = (Header *)(uintptr_t)old_end;

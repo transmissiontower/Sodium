@@ -44,6 +44,7 @@ static int tcursor = 0;
 static int scroll_ln = 0;
 static char tfile[64] = "untitled.txt";
 static bool tmod = false;
+static bool confirm_close;
 static uint32_t *gfx = 0;
 static int gfx_w = 0;
 static int gfx_h = 0;
@@ -55,34 +56,6 @@ static int sel_start = -1;
 static int sel_end = -1;
 static bool mouse_sel = false;
 
-static void clip_set(const char *text, int len) {
-    message_t m;
-    memset(&m, 0, sizeof(m));
-    m.type = MSG_CLIP_SET;
-    if (len > 4095)
-        len = 4095;
-    m.data1 = (uint32_t)len;
-    memcpy(m.payload, text, len);
-    qk_sys_ipc_send(comp_pid, &m);
-}
-static int clip_get(char *out, int max) {
-    message_t m, r;
-    memset(&m, 0, sizeof(m));
-    m.type = MSG_CLIP_GET;
-    qk_sys_ipc_send(comp_pid, &m);
-    while (1) {
-        qk_ipc_recv(&r);
-        if (r.type == MSG_CLIP_DATA)
-            break;
-    }
-    int len = (int)r.data1;
-    if (len > max - 1)
-        len = max - 1;
-    if (len > 0)
-        memcpy(out, r.payload, len);
-    out[len] = 0;
-    return len;
-}
 static void fill(int x, int y, int w, int h, uint32_t c) {
     if (w <= 0 || h <= 0)
         return;
@@ -107,15 +80,15 @@ static void fill(int x, int y, int w, int h, uint32_t c) {
     }
 }
 static void fill_rd(int x, int y, int w, int h, int r, uint32_t c) {
-    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
     gfx_rect_rounded_fill(&ctx, x, y, w, h, r, c);
 }
 static void dstr(int x, int y, const char *s, uint32_t c) {
-    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
     draw_string_vector(&ctx, x, y + 15, s, c);
 }
 static int dch(int x, int y, char ch, uint32_t c) {
-    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
     return draw_char_vector(&ctx, x, y + 15, ch, c);
 }
 static int slen(const char *s) {
@@ -410,42 +383,12 @@ static void render(void) {
         scat(sb, " lines");
         int sb_text_y = sy + (STATUS_H - fh) / 2;
         dstr(8, sb_text_y, sb, COL_DIM);
-        const char *hint = "Ctrl+S Save  Ctrl+O Open  ";
-        int hx = gfx_w;
-        for (int i = slen(hint) - 1; i >= 0; i--)
-            hx -= get_char_width(hint[i]);
-        dstr(hx, sb_text_y, hint, COL_DIM);
+    }
+    if (confirm_close) {
+        gfx_context_t ctx = {gfx, gfx_w, gfx_h, gfx_w * sizeof(*gfx)};
+        draw_discard_prompt(&ctx);
     }
     qk_win_dirty(comp_pid);
-}
-static char scancode_to_char(uint8_t code, bool shift) {
-    if (code == 0x39)
-        return ' ';
-    if (code == 0x1C)
-        return '\n';
-    if (code == 0x0E)
-        return '\b';
-    if (code == 0x0F)
-        return '\t';
-    const char *r1 = "1234567890-=";
-    const char *r1s = "!@#$%^&*()_+";
-    if (code >= 0x02 && code <= 0x0D)
-        return shift ? r1s[code - 0x02] : r1[code - 0x02];
-    const char *r2 = "qwertyuiop[]";
-    const char *r2s = "QWERTYUIOP{}";
-    if (code >= 0x10 && code <= 0x1B)
-        return shift ? r2s[code - 0x10] : r2[code - 0x10];
-    if (code == 0x2B)
-        return shift ? '|' : '\\';
-    const char *r3 = "asdfghjkl;'`";
-    const char *r3s = "ASDFGHJKL:\"~";
-    if (code >= 0x1E && code <= 0x29)
-        return shift ? r3s[code - 0x1E] : r3[code - 0x1E];
-    const char *r4 = "zxcvbnm,./";
-    const char *r4s = "ZXCVBNM<>?";
-    if (code >= 0x2C && code <= 0x35)
-        return shift ? r4s[code - 0x2C] : r4[code - 0x2C];
-    return 0;
 }
 static void render(void);
 
@@ -466,6 +409,7 @@ static void load_file(const char *path) {
     qk_sys_ipc_send(storage_pid, &req);
     while (1) {
         qk_ipc_recv(&resp);
+        qk_reap_child_exit(&resp);
         if (resp.sender_pid == storage_pid)
             break;
     }
@@ -482,6 +426,7 @@ static void load_file(const char *path) {
             qk_sys_ipc_send(storage_pid, &req);
             while (1) {
                 qk_ipc_recv(&resp);
+                qk_reap_child_exit(&resp);
                 if (resp.sender_pid == storage_pid && resp.type == MSG_FILE_DATA)
                     break;
             }
@@ -507,11 +452,13 @@ static void save_file_to(const char *path) {
         for (const char *p = path; *p; p++)
             if (*p == '/')
                 slash = p + 1;
-        storage_send_file(storage_pid, 0, slash, (const uint8_t *)tbuf, (uint32_t)strlen(tbuf),
-                          file_disk);
+        if (storage_send_file(storage_pid, 0, slash, (const uint8_t *)tbuf,
+                              (uint32_t)strlen(tbuf), file_disk) != 0)
+            return;
     } else {
-        storage_send_file(storage_pid, dir_cluster, fname, (const uint8_t *)tbuf,
-                          (uint32_t)strlen(tbuf), file_disk);
+        if (storage_send_file(storage_pid, dir_cluster, fname, (const uint8_t *)tbuf,
+                              (uint32_t)strlen(tbuf), file_disk) != 0)
+            return;
     }
     strncpy(tfile, path, 63);
     tfile[63] = 0;
@@ -569,29 +516,16 @@ int main(void) {
     storage_pid = qk_get_server_pid(QK_SERVER_STORAGE);
     if (comp_pid < 0 || storage_pid < 0)
         return 1;
-    void *font_addr = 0;
-    font_atlas_load_from_disk("/SYS/DAT/INTER.TTF");
+    font_atlas_load_from_disk("/SYS/DAT/PLEX.TTF");
     message_t msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.type = MSG_WIN_CREATE;
-    msg.data1 = WIN_W;
-    msg.data2 = WIN_H;
-    strncpy((char *)msg.payload, "Notepad", 63);
-    qk_sys_ipc_send(comp_pid, &msg);
-    while (1) {
-        qk_ipc_recv(&msg);
-        if (msg.type == MSG_WIN_CREATED)
-            break;
-        if (msg.type == MSG_FILE_OPEN && msg.payload[0] != '\0') {
-            strncpy(tfile, (char *)msg.payload, 63);
-            file_disk = (int)msg.data3;
-        }
-    }
-    win_id = (int)msg.data1;
+    win_id = qk_win_create(comp_pid, WIN_W, WIN_H, "Notepad");
+    if (win_id < 0) return 1;
     gfx = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
+    if (!gfx) return 1;
     {
         message_t probe;
         while (qk_ipc_recv_nb(&probe) == 0) {
+            qk_reap_child_exit(&probe);
             if (probe.type == MSG_FILE_OPEN && probe.payload[0] != '\0') {
                 strncpy(tfile, (char *)probe.payload, 63);
                 tfile[63] = 0;
@@ -611,6 +545,7 @@ int main(void) {
         qk_sys_ipc_send(storage_pid, &req);
         while (1) {
             qk_ipc_recv(&resp);
+            qk_reap_child_exit(&resp);
             if (resp.sender_pid == storage_pid)
                 break;
         }
@@ -627,6 +562,7 @@ int main(void) {
                 qk_sys_ipc_send(storage_pid, &req);
                 while (1) {
                     qk_ipc_recv(&resp);
+                    qk_reap_child_exit(&resp);
                     if (resp.sender_pid == storage_pid && resp.type == MSG_FILE_DATA)
                         break;
                 }
@@ -642,15 +578,15 @@ int main(void) {
             tcursor = (int)off;
         }
     } else {
-        const char *init = "# Welcome to Notepad\n# Ctrl+S Save  Ctrl+O Open\n\n";
+        const char *init = "# Welcome to Notepad\n\n";
         strncpy(tbuf, init, BUF_SIZE - 1);
         tcursor = slen(tbuf);
         strncpy(tfile, "untitled.txt", 63);
     }
     render();
-    bool lshift = false, rshift = false, lctrl = false;
     while (1) {
         qk_ipc_recv(&msg);
+        qk_reap_child_exit(&msg);
 
         if (msg.type == MSG_PICKER_RESULT && msg.sender_pid == picker_pid) {
             if (msg.data1 == 1 && msg.payload[0]) {
@@ -664,6 +600,25 @@ int main(void) {
             render();
             continue;
         }
+        if (msg.sender_pid == comp_pid && msg.type == MSG_WIN_CLOSE) {
+            if (!tmod)
+                return 0;
+            confirm_close = true;
+            render();
+            continue;
+        }
+        if (msg.sender_pid != comp_pid)
+            continue;
+        if (confirm_close && (msg.type == MSG_KEY_EVENT || msg.type == MSG_MOUSE_EVENT)) {
+            DiscardAction action = discard_prompt_event((Event *)msg.payload, gfx_w, gfx_h);
+            if (action == DISCARD_CONFIRM)
+                return 0;
+            if (action != DISCARD_CANCEL)
+                continue;
+            confirm_close = false;
+            render();
+            continue;
+        }
         if (msg.type == MSG_WIN_RESIZED) {
             uint32_t *ng = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
             if (ng)
@@ -672,137 +627,65 @@ int main(void) {
             continue;
         }
         if (msg.type == MSG_KEY_EVENT) {
-            uint32_t raw = msg.data1;
-            uint8_t sc = (uint8_t)(raw & 0x7F);
-            bool released = (raw & 0x80) != 0;
-            int ext = (raw & 0x100) != 0;
-            if (sc == 0x2A) {
-                lshift = !released;
+            if (((Event *)msg.payload)->type != EVENT_KEY_PRESS)
                 continue;
-            }
-            if (sc == 0x36) {
-                rshift = !released;
-                continue;
-            }
-            if (sc == 0x1D) {
-                lctrl = !released;
-                continue;
-            }
-            if (released)
-                continue;
-
-            if (ext) {
-                if (sc == 0x4B) {
-                    if (sel_start >= 0 && sel_start != sel_end) {
-                        tcursor = sel_start < sel_end ? sel_start : sel_end;
-                        sel_start = sel_end = -1;
-                    } else if (tcursor > 0)
-                        tcursor--;
-                    render();
-                    continue;
-                }
-                if (sc == 0x4D) {
-                    if (sel_start >= 0 && sel_start != sel_end) {
-                        tcursor = sel_start < sel_end ? sel_end : sel_start;
-                        sel_start = sel_end = -1;
-                    } else if (tcursor < slen(tbuf))
-                        tcursor++;
-                    render();
-                    continue;
-                }
-                if (sc == 0x48) {
+            uint32_t sc = msg.data1;
+            if (sc == KEY_LEFT) {
+                if (sel_start >= 0 && sel_start != sel_end) {
+                    tcursor = sel_start < sel_end ? sel_start : sel_end;
                     sel_start = sel_end = -1;
-                    int line_start = tcursor;
-                    while (line_start > 0 && tbuf[line_start - 1] != '\n')
-                        line_start--;
-                    if (line_start > 0) {
-                        int col = tcursor - line_start;
-                        int prev_end = line_start - 1;
-                        int prev_start = prev_end;
-                        while (prev_start > 0 && tbuf[prev_start - 1] != '\n')
-                            prev_start--;
-                        int prev_len = prev_end - prev_start;
-                        tcursor = prev_start + (col < prev_len ? col : prev_len);
-                    }
-                    render();
-                    continue;
-                }
-                if (sc == 0x50) {
+                } else if (tcursor > 0)
+                    tcursor--;
+                render();
+                continue;
+            }
+            if (sc == KEY_RIGHT) {
+                if (sel_start >= 0 && sel_start != sel_end) {
+                    tcursor = sel_start < sel_end ? sel_end : sel_start;
                     sel_start = sel_end = -1;
-                    int line_start = tcursor;
-                    while (line_start > 0 && tbuf[line_start - 1] != '\n')
-                        line_start--;
+                } else if (tcursor < slen(tbuf))
+                    tcursor++;
+                render();
+                continue;
+            }
+            if (sc == KEY_UP) {
+                sel_start = sel_end = -1;
+                int line_start = tcursor;
+                while (line_start > 0 && tbuf[line_start - 1] != '\n')
+                    line_start--;
+                if (line_start > 0) {
                     int col = tcursor - line_start;
-                    int next_start = tcursor;
-                    while (tbuf[next_start] && tbuf[next_start] != '\n')
-                        next_start++;
-                    if (tbuf[next_start] == '\n') {
-                        next_start++;
-                        int next_end = next_start;
-                        while (tbuf[next_end] && tbuf[next_end] != '\n')
-                            next_end++;
-                        int next_len = next_end - next_start;
-                        tcursor = next_start + (col < next_len ? col : next_len);
-                    }
-                    render();
-                    continue;
+                    int prev_end = line_start - 1;
+                    int prev_start = prev_end;
+                    while (prev_start > 0 && tbuf[prev_start - 1] != '\n')
+                        prev_start--;
+                    int prev_len = prev_end - prev_start;
+                    tcursor = prev_start + (col < prev_len ? col : prev_len);
                 }
-                continue;
-            }
-            if (lctrl && sc == 0x1F) {
-                save_file();
                 render();
                 continue;
             }
-            if (lctrl && sc == 0x18) {
-                spawn_picker(0);
-                continue;
-            }
-            if (lctrl && sc == 0x1E) {
-                sel_start = 0;
-                sel_end = slen(tbuf);
-                tcursor = sel_end;
+            if (sc == KEY_DOWN) {
+                sel_start = sel_end = -1;
+                int line_start = tcursor;
+                while (line_start > 0 && tbuf[line_start - 1] != '\n')
+                    line_start--;
+                int col = tcursor - line_start;
+                int next_start = tcursor;
+                while (tbuf[next_start] && tbuf[next_start] != '\n')
+                    next_start++;
+                if (tbuf[next_start] == '\n') {
+                    next_start++;
+                    int next_end = next_start;
+                    while (tbuf[next_end] && tbuf[next_end] != '\n')
+                        next_end++;
+                    int next_len = next_end - next_start;
+                    tcursor = next_start + (col < next_len ? col : next_len);
+                }
                 render();
                 continue;
             }
-            if (lctrl && sc == 0x2E) {
-                if (sel_start >= 0 && sel_start != sel_end) {
-                    int cs0 = sel_start < sel_end ? sel_start : sel_end;
-                    int cs1 = sel_start < sel_end ? sel_end : sel_start;
-                    clip_set(tbuf + cs0, cs1 - cs0);
-                }
-                continue;
-            }
-            if (lctrl && sc == 0x2D) {
-                if (sel_start >= 0 && sel_start != sel_end) {
-                    int cs0 = sel_start < sel_end ? sel_start : sel_end;
-                    int cs1 = sel_start < sel_end ? sel_end : sel_start;
-                    clip_set(tbuf + cs0, cs1 - cs0);
-                    delete_selection();
-                    tmod = true;
-                    render();
-                }
-                continue;
-            }
-            if (lctrl && sc == 0x2F) {
-                char cbuf[4096];
-                int clen = clip_get(cbuf, sizeof(cbuf));
-                if (clen > 0) {
-                    if (sel_start >= 0 && sel_start != sel_end)
-                        delete_selection();
-                    int len = slen(tbuf);
-                    if (len + clen < BUF_SIZE - 1) {
-                        memmove(tbuf + tcursor + clen, tbuf + tcursor, len - tcursor + 1);
-                        memcpy(tbuf + tcursor, cbuf, clen);
-                        tcursor += clen;
-                    }
-                    sel_start = sel_end = -1;
-                    tmod = true;
-                    render();
-                }
-                continue;
-            }
-            if (sc == 0x49) {
+            if (sc == KEY_PAGEUP) {
                 int fh = get_font_height();
                 int v = (fh > 0) ? (gfx_h - TOOLBAR_H - STATUS_H) / fh : 10;
                 scroll_ln -= v;
@@ -811,7 +694,7 @@ int main(void) {
                 render();
                 continue;
             }
-            if (sc == 0x51) {
+            if (sc == KEY_PAGEDOWN) {
                 int fh = get_font_height();
                 int v = (fh > 0) ? (gfx_h - TOOLBAR_H - STATUS_H) / fh : 10;
                 int tot = total_lines();
@@ -821,8 +704,7 @@ int main(void) {
                 render();
                 continue;
             }
-            bool shift_active = lshift || rshift || ((msg.data2 & 0x08) != 0);
-            char c = scancode_to_char(sc, shift_active);
+            char c = qk_key_to_char(sc, msg.data2);
             if (c) {
                 bool had_sel = (sel_start >= 0 && sel_start != sel_end);
                 if (c == '\b') {

@@ -9,20 +9,23 @@ void command_main(const char *args) {
     for (int i = 0; i < count; i++) {
         const char *st = "unknown ";
         const char *sc = C_RESET;
-        if (info[i].state == 0) {
+        if (info[i].state == PROCESS_READY) {
             st = "ready   ";
             sc = C_RESET;
-        } else if (info[i].state == 1) {
+        } else if (info[i].state == PROCESS_RUNNING) {
             st = "running ";
             sc = C_GREEN;
-        } else if (info[i].state == 2) {
+        } else if (info[i].state == PROCESS_BLOCKED) {
             st = "blocked ";
             sc = C_YELLOW;
-        } else if (info[i].state == 3) {
+        } else if (info[i].state == PROCESS_ZOMBIE) {
             st = "zombie  ";
             sc = C_RED;
-        } else if (info[i].state == 4) {
-            st = "wait_irq";
+        } else if (info[i].state == PROCESS_IPC_WAIT) {
+            st = "wait_ipc";
+            sc = C_DIM;
+        } else if (info[i].state == PROCESS_WAIT_PID) {
+            st = "wait_pid";
             sc = C_DIM;
         }
         char ps[8];

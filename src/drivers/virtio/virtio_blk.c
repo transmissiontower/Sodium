@@ -12,8 +12,6 @@
 #define VIRTIO_MMIO_GUEST_PAGE_SZ 0x028
 
 #define VIRTIO_BLK_F_RO (1u << 5)
-#define VIRTIO_BLK_F_BLK_SIZE (1u << 6)
-#define VIRTIO_BLK_F_GEOMETRY (1u << 4)
 
 struct virtq_desc {
     uint64_t addr;
@@ -58,11 +56,8 @@ struct virtio_blk_req {
 typedef struct {
     int active;
     uint32_t base;
-    uint32_t version;
-    uint32_t irq;
     uint64_t capacity;
     int read_only;
-    disk_type_t type;
 
     struct virtq_desc desc[BLK_QUEUE_SIZE] __attribute__((aligned(4096)));
     uint8_t avail_buf[4096] __attribute__((aligned(4096)));
@@ -79,10 +74,6 @@ typedef struct {
 static blk_device_t blk_devs[MAX_BLK_DEVS];
 static int blk_dev_count = 0;
 
-static inline uint32_t blk_va_to_pa(void *va) {
-    return (uint32_t)(uintptr_t)va - 0xC0000000 + 0x40000000;
-}
-
 static void blk_clean_range(void *addr, uint32_t size) {
     uint64_t base = (uint64_t)(uintptr_t)addr;
     for (uint64_t off = 0; off < size; off += 64)
@@ -95,31 +86,6 @@ static void blk_inval_range(void *addr, uint32_t size) {
     for (uint64_t off = 0; off < size; off += 64)
         asm volatile("dc ivac, %0" ::"r"(base + off) : "memory");
     arm_dsb();
-}
-
-static disk_type_t classify_disk(uint64_t capacity, int read_only) {
-    if (capacity <= 5760)
-        return DISK_TYPE_FLOPPY;
-
-    if (read_only)
-        return DISK_TYPE_CDROM;
-
-    return DISK_TYPE_HDD;
-}
-
-static const char *disk_type_name(disk_type_t t) {
-    switch (t) {
-    case DISK_TYPE_HDD:
-        return "HDD";
-    case DISK_TYPE_CDROM:
-        return "CD-ROM";
-    case DISK_TYPE_FLOPPY:
-        return "Floppy";
-    case DISK_TYPE_USB:
-        return "USB";
-    default:
-        return "Unknown";
-    }
 }
 
 static int blk_init_one(uint32_t slot) {
@@ -146,8 +112,6 @@ static int blk_init_one(uint32_t slot) {
     KLOG_BLK(LOG_INFO, "disk %d: found virtio-blk at slot %u, version %u", idx, slot, version);
 
     dev->base = base;
-    dev->version = version;
-    dev->irq = ARM_IRQ_VIRTIO_BASE + slot;
 
     mmio_write32(base + VIRTIO_MMIO_STATUS, 0);
 
@@ -176,15 +140,13 @@ static int blk_init_one(uint32_t slot) {
     uint32_t cap_hi = mmio_read32(base + VIRTIO_BLK_CFG_CAPACITY + 4);
     dev->capacity = ((uint64_t)cap_hi << 32) | cap_lo;
 
-    dev->type = classify_disk(dev->capacity, dev->read_only);
-
     {
         uint32_t mb = (uint32_t)(dev->capacity / 2048);
         if (mb >= 1024)
-            KLOG_BLK(LOG_INFO, "sd%d: %s, %u sectors (%u GB)%s", idx, disk_type_name(dev->type),
+            KLOG_BLK(LOG_INFO, "sd%d: %u sectors (%u GB)%s", idx,
                      (uint32_t)dev->capacity, mb / 1024, dev->read_only ? " [read-only]" : "");
         else
-            KLOG_BLK(LOG_INFO, "sd%d: %s, %u sectors (%u MB)%s", idx, disk_type_name(dev->type),
+            KLOG_BLK(LOG_INFO, "sd%d: %u sectors (%u MB)%s", idx,
                      (uint32_t)dev->capacity, mb, dev->read_only ? " [read-only]" : "");
     }
 
@@ -207,9 +169,9 @@ static int blk_init_one(uint32_t slot) {
         dev->desc[j].next = 0;
     }
 
-    uint32_t desc_pa = blk_va_to_pa((void *)dev->desc);
-    uint32_t avail_pa = blk_va_to_pa((void *)dev->avail_buf);
-    uint32_t used_pa = blk_va_to_pa((void *)dev->used_buf);
+    uint32_t desc_pa = arm_kernel_image_phys((void *)dev->desc);
+    uint32_t avail_pa = arm_kernel_image_phys((void *)dev->avail_buf);
+    uint32_t used_pa = arm_kernel_image_phys((void *)dev->used_buf);
 
     if (version == 2) {
         dev->avail = (volatile struct virtq_avail *)dev->avail_buf;
@@ -302,17 +264,17 @@ int virtio_blk_transfer_disk(int idx, uint64_t sector, uint32_t count, void *buf
     dev->req_hdr.sector = sector;
     dev->req_status = 0xFF;
 
-    dev->desc[0].addr = (uint64_t)blk_va_to_pa(&dev->req_hdr);
+    dev->desc[0].addr = (uint64_t)arm_kernel_image_phys(&dev->req_hdr);
     dev->desc[0].len = sizeof(struct virtio_blk_req);
     dev->desc[0].flags = VIRTQ_DESC_F_NEXT;
     dev->desc[0].next = 1;
 
-    dev->desc[1].addr = (uint64_t)blk_va_to_pa(buf);
+    dev->desc[1].addr = (uint64_t)arm_kernel_image_phys(buf);
     dev->desc[1].len = data_len;
     dev->desc[1].flags = VIRTQ_DESC_F_NEXT | (write ? 0 : VIRTQ_DESC_F_WRITE);
     dev->desc[1].next = 2;
 
-    dev->desc[2].addr = (uint64_t)blk_va_to_pa(&dev->req_status);
+    dev->desc[2].addr = (uint64_t)arm_kernel_image_phys(&dev->req_status);
     dev->desc[2].len = 1;
     dev->desc[2].flags = VIRTQ_DESC_F_WRITE;
     dev->desc[2].next = 0;
@@ -372,28 +334,10 @@ int virtio_blk_get_disk_info(int idx, disk_info_t *out) {
         return -1;
 
     blk_device_t *dev = &blk_devs[idx];
-    out->type = (uint32_t)dev->type;
+    out->reserved = 0;
     out->capacity_lo = (uint32_t)(dev->capacity & 0xFFFFFFFF);
     out->capacity_hi = (uint32_t)(dev->capacity >> 32);
     out->read_only = (uint32_t)dev->read_only;
     out->sector_size = 512;
-    return 0;
-}
-
-int virtio_blk_read_sectors(uint64_t sector, uint32_t count, void *buf) {
-    return virtio_blk_transfer_disk(0, sector, count, buf, 0);
-}
-
-int virtio_blk_write_sectors(uint64_t sector, uint32_t count, const void *buf) {
-    return virtio_blk_transfer_disk(0, sector, count, (void *)buf, 1);
-}
-
-int virtio_blk_is_active(void) {
-    return (blk_dev_count > 0 && blk_devs[0].active);
-}
-
-uint64_t virtio_blk_get_capacity(void) {
-    if (blk_dev_count > 0)
-        return blk_devs[0].capacity;
     return 0;
 }

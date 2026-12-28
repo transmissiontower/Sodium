@@ -1,16 +1,91 @@
 #include "user/libui/window.h"
+#include "abi/input.h"
 #include "kernel/lib/math.h"
 #include "stdbool.h"
 #include "stdlib.h"
 #include "user/libui/font_atlas.h"
 #include "user/libui/icons_def.h"
 #include "user/libc/libapi.h"
+#include <string.h>
+
+WindowHeader window_header_reserve(int width, uint32_t left, uint32_t right) {
+    if (width < WINDOW_CONTROLS_WIDTH + WINDOW_BUTTON_SIZE)
+        return (WindowHeader){0};
+    uint32_t available = width - WINDOW_CONTROLS_WIDTH - WINDOW_BUTTON_SIZE;
+    if (right > available)
+        right = available;
+    if (left > available - right)
+        left = available - right;
+    return (WindowHeader){width, WINDOW_CONTROLS_WIDTH + (int)left, width - (int)right};
+}
+
+bool window_header_widget_at(WindowHeader header, int x) {
+    return x >= WINDOW_CONTROLS_WIDTH && x < header.width &&
+           (x < header.left_end || x >= header.right_start);
+}
+
+void window_present_with_header(int display, WindowHeader header) {
+    message_t message = {.type = MSG_WIN_DIRTY,
+                         .data1 = header.width,
+                         .data2 = header.left_end - WINDOW_CONTROLS_WIDTH,
+                         .data3 = header.width - header.right_start};
+    qk_sys_ipc_send(display, &message);
+}
+
+#define PROMPT_WIDTH 210
+#define PROMPT_HEIGHT 88
+#define PROMPT_BUTTON_WIDTH 88
+#define PROMPT_BUTTON_HEIGHT 28
+#define PROMPT_BUTTON_TOP 46
+
+static int prompt_button_x(int width, bool discard) {
+    return width / 2 + (discard ? 5 : -5 - PROMPT_BUTTON_WIDTH);
+}
+
+void draw_discard_prompt(gfx_context_t *ctx) {
+    int x = (ctx->width - PROMPT_WIDTH) / 2;
+    int y = (ctx->height - PROMPT_HEIGHT) / 2;
+    gfx_rect_rounded_fill(ctx, x, y, PROMPT_WIDTH, PROMPT_HEIGHT, 5, 0xFF666666);
+    gfx_rect_rounded_fill(ctx, x + 1, y + 1, PROMPT_WIDTH - 2, PROMPT_HEIGHT - 2, 4,
+                          WINDOW_HEADER_COLOR);
+    const char *question = "Discard changes?";
+    draw_string_vector(ctx, x + (PROMPT_WIDTH - get_string_width(question)) / 2,
+                       y + 27, question, 0xFFE0E0E0);
+    const char *labels[] = {"Cancel", "Discard"};
+    for (int i = 0; i < 2; ++i) {
+        int left = prompt_button_x(ctx->width, i);
+        int top = y + PROMPT_BUTTON_TOP;
+        gfx_rect_rounded_fill(ctx, left, top, PROMPT_BUTTON_WIDTH, PROMPT_BUTTON_HEIGHT,
+                              4, i ? 0xFF303030 : 0xFF494949);
+        draw_string_vector(ctx, left + (PROMPT_BUTTON_WIDTH - get_string_width(labels[i])) / 2,
+                           top + 19, labels[i], 0xFFE0E0E0);
+    }
+}
+
+DiscardAction discard_prompt_event(const Event *event, int width, int height) {
+    if (event->type == EVENT_KEY_PRESS && event->key == KEY_ESC)
+        return DISCARD_CANCEL;
+    if (event->type != EVENT_MOUSE_DOWN || event->button != MOUSE_BTN_LEFT)
+        return DISCARD_WAIT;
+    int top = TITLE_BAR_HEIGHT + (height - PROMPT_HEIGHT) / 2 + PROMPT_BUTTON_TOP;
+    if (event->y < top || event->y >= top + PROMPT_BUTTON_HEIGHT)
+        return DISCARD_WAIT;
+    for (int i = 0; i < 2; ++i) {
+        int left = prompt_button_x(width, i);
+        if (event->x >= left && event->x < left + PROMPT_BUTTON_WIDTH)
+            return i ? DISCARD_CONFIRM : DISCARD_CANCEL;
+    }
+    return DISCARD_WAIT;
+}
+
 #define RESIZE_HANDLE_SIZE 22
 Window windows[MAX_WINDOWS];
+static char window_text_buffers[MAX_WINDOWS][4096];
 Window *window_stack[MAX_WINDOWS];
 int window_count = 0;
 Window *dragging_window = 0;
 static Window *resizing_window = 0;
+static int decoration_pointer_grab;
 static int wm_screen_w = 1920;
 static int wm_screen_h = 1080;
 static uint8_t *corner_mask;
@@ -19,46 +94,44 @@ typedef struct wm_gfx_block {
     uint32_t size;
 } wm_gfx_block_t;
 static wm_gfx_block_t *wm_gfx_free_list = 0;
-static uint32_t wm_align16(uint32_t value) {
-    return (value + 15) & ~((uint32_t)15);
-}
 static uint32_t *wm_gfx_alloc(uint32_t size_bytes) {
-    if (size_bytes == 0)
-        size_bytes = 16;
-    size_bytes = wm_align16(size_bytes);
+    if (!size_bytes || size_bytes > 16u * 1024 * 1024)
+        return 0;
+    size_bytes = (size_bytes + 4095u) & ~4095u;
     wm_gfx_block_t **prev = &wm_gfx_free_list;
     wm_gfx_block_t *node = wm_gfx_free_list;
     while (node) {
-        if (node->size >= size_bytes) {
+        uint32_t *pixels = (uint32_t *)(node + 1);
+        if (node->size >= size_bytes &&
+            qk_retire_shared_buffer((uint32_t)(uintptr_t)pixels) == 0) {
             *prev = node->next;
             node->next = 0;
-            return (uint32_t *)(node + 1);
+            memset(pixels, 0, node->size);
+            return pixels;
         }
         prev = &node->next;
         node = node->next;
     }
-    wm_gfx_block_t *fresh = malloc(sizeof(wm_gfx_block_t) + size_bytes);
-    if (!fresh)
+    void *allocation = malloc(size_bytes + 4095u + sizeof(wm_gfx_block_t));
+    if (!allocation)
         return 0;
-    fresh->size = size_bytes;
-    fresh->next = 0;
-    return (uint32_t *)(fresh + 1);
+    uintptr_t pixels = ((uintptr_t)allocation + sizeof(wm_gfx_block_t) + 4095u) & ~(uintptr_t)4095u;
+    wm_gfx_block_t *header = (wm_gfx_block_t *)pixels - 1;
+    header->size = size_bytes;
+    header->next = 0;
+    memset((void *)pixels, 0, size_bytes);
+    return (uint32_t *)pixels;
 }
 static void wm_gfx_free(uint32_t *ptr) {
     if (!ptr)
         return;
+    qk_retire_shared_buffer((uint32_t)(uintptr_t)ptr);
     wm_gfx_block_t *hdr = ((wm_gfx_block_t *)ptr) - 1;
     hdr->next = wm_gfx_free_list;
     wm_gfx_free_list = hdr;
 }
-static Texture *tex_close;
-static Texture *tex_max;
-static Texture *tex_min;
 void window_manager_init(void) {
     corner_mask = corner_mask_texture(WIN_RADIUS);
-    tex_close = rhombus_rounded(13, 13, 4, COLOR_WHITE);
-    tex_max = rhombus_rounded(13, 13, 4, COLOR_WHITE);
-    tex_min = rhombus_rounded(13, 13, 4, COLOR_WHITE);
     window_count = 0;
     dragging_window = 0;
     resizing_window = 0;
@@ -88,15 +161,33 @@ void to_front(Window *win) {
     window_stack[window_count - 1] = win;
 }
 Window *window_create(int owner_pid, int x, int y, int w, int h, const char *title) {
-    if (w < WINDOW_MIN_WIDTH || h < WINDOW_MIN_HEIGHT || w > wm_screen_w ||
-        h > wm_screen_h || !title)
+    if (w <= 0 || h <= 0 || !title || wm_screen_w < WINDOW_MIN_WIDTH ||
+        wm_screen_h < WINDOW_MIN_HEIGHT)
         return 0;
+    if (w < WINDOW_MIN_WIDTH)
+        w = WINDOW_MIN_WIDTH;
+    if (h < WINDOW_MIN_HEIGHT)
+        h = WINDOW_MIN_HEIGHT;
+    if (w > wm_screen_w)
+        w = wm_screen_w;
+    if (h > wm_screen_h)
+        h = wm_screen_h;
+    if (x > wm_screen_w - w)
+        x = wm_screen_w - w;
+    if (y > wm_screen_h - h)
+        y = wm_screen_h - h;
+    if (x < 0)
+        x = 0;
+    if (y < 0)
+        y = 0;
     for (int i = 0; i < MAX_WINDOWS; i++) {
         if (windows[i].id)
             continue;
         Window *win = &windows[i];
         win->id = i + 1;
         win->owner_pid = owner_pid;
+        win->gfx_map_requested = false;
+        win->gfx_map_pending = false;
         win->x = x;
         win->y = y;
         win->w = w;
@@ -112,11 +203,7 @@ Window *window_create(int owner_pid, int x, int y, int w, int h, const char *tit
         strncpy(win->title, title, 63);
         win->title[63] = 0;
         win->max_len = 4096;
-        win->text_buffer = malloc(win->max_len);
-        if (!win->text_buffer) {
-            win->id = 0;
-            return 0;
-        }
+        win->text_buffer = window_text_buffers[i];
         win->text_cursor = 0;
         win->text_buffer[0] = 0;
         int content_h = h - TITLE_BAR_HEIGHT;
@@ -125,7 +212,6 @@ Window *window_create(int owner_pid, int x, int y, int w, int h, const char *tit
         uint32_t bytes = (uint32_t)w * (uint32_t)content_h * 4;
         win->gfx_buffer = wm_gfx_alloc(bytes);
         if (!win->gfx_buffer) {
-            free(win->text_buffer);
             win->text_buffer = 0;
             win->id = 0;
             return 0;
@@ -152,10 +238,9 @@ void close_window(Window *win) {
             break;
         }
     }
-    free(win->text_buffer);
     wm_gfx_free(win->gfx_buffer);
     if (win->owner_pid > 0) {
-        sys_window_close(win->owner_pid);
+        qk_sys_kill(win->owner_pid);
     }
     win->id = 0;
     if (dragging_window == win)
@@ -201,6 +286,23 @@ static void window_ensure_in_bounds(Window *win) {
     if (win->y < 0)
         win->y = 0;
 }
+void window_retry_buffer_maps(uint32_t now) {
+    for (int i = 0; i < window_count; i++) {
+        Window *win = window_stack[i];
+        if (!win->gfx_map_pending)
+            continue;
+        if (qk_shared_buffer_installed(win->owner_pid, (uint32_t)win->id,
+                                      (uint32_t)(uintptr_t)win->gfx_buffer) == 1) {
+            win->gfx_map_pending = false;
+        } else if ((int32_t)(now - win->gfx_map_retry_at) >= 0) {
+            message_t note = {.type = MSG_WIN_RESIZED, .data1 = (uint32_t)win->w,
+                              .data2 = (uint32_t)(win->h - TITLE_BAR_HEIGHT)};
+            qk_sys_ipc_send(win->owner_pid, &note);
+            win->gfx_map_retry_at = now + 100;
+        }
+    }
+}
+
 static int window_resize_to(Window *win, int new_w, int new_h) {
     if (!win)
         return 0;
@@ -208,6 +310,12 @@ static int window_resize_to(Window *win, int new_w, int new_h) {
         new_w = WINDOW_MIN_WIDTH;
     if (new_h < WINDOW_MIN_HEIGHT)
         new_h = WINDOW_MIN_HEIGHT;
+    if (new_w > wm_screen_w)
+        new_w = wm_screen_w;
+    if (new_h > wm_screen_h)
+        new_h = wm_screen_h;
+    if (new_w < WINDOW_MIN_WIDTH || new_h < WINDOW_MIN_HEIGHT)
+        return 0;
     if (new_w == win->w && new_h == win->h)
         return 1;
     int new_content_h = new_h - TITLE_BAR_HEIGHT;
@@ -232,7 +340,10 @@ static int window_resize_to(Window *win, int new_w, int new_h) {
     win->gfx_buffer = new_buffer;
     win->w = new_w;
     win->h = new_h;
+    window_ensure_in_bounds(win);
     if (win->owner_pid > 0) {
+        win->gfx_map_pending = win->gfx_map_requested;
+        win->gfx_map_retry_at = qk_get_uptime() + 100;
         message_t note;
         memset(&note, 0, sizeof(note));
         note.type = MSG_WIN_RESIZED;
@@ -351,14 +462,13 @@ static void draw_window_body(gfx_context_t *ctx, Window *win) {
     int w = win->w;
     int h = win->is_collapsed ? WINDOW_COLLAPSED_HEIGHT : win->h;
     uint32_t color = win->bg_color;
-    int r = WIN_RADIUS;
-    gfx_rect_fill(ctx, x, y + r, w, h - 2 * r, color);
-    gfx_rect_fill(ctx, x + r, y, w - 2 * r, r, color);
-    gfx_rect_fill(ctx, x + r, y + h - r, w - 2 * r, r, color);
-    draw_corner_mask(ctx, x, y, r, color, corner_mask, 0);
-    draw_corner_mask(ctx, x + w - r, y, r, color, corner_mask, 1);
-    draw_corner_mask(ctx, x, y + h - r, r, color, corner_mask, 2);
-    draw_corner_mask(ctx, x + w - r, y + h - r, r, color, corner_mask, 3);
+    int r = corner_mask ? WIN_RADIUS : 0;
+    gfx_rect_fill(ctx, x, y + TITLE_BAR_HEIGHT, w, h - TITLE_BAR_HEIGHT - r, color);
+    if (win->is_collapsed || !win->gfx_buffer) {
+        gfx_rect_fill(ctx, x + r, y + h - r, w - 2 * r, r, color);
+        draw_corner_mask(ctx, x, y + h - r, r, color, corner_mask, 2);
+        draw_corner_mask(ctx, x + w - r, y + h - r, r, color, corner_mask, 3);
+    }
 }
 static void draw_window_content(gfx_context_t *ctx, Window *win) {
     if (win->is_collapsed)
@@ -366,7 +476,7 @@ static void draw_window_content(gfx_context_t *ctx, Window *win) {
     if (win->gfx_buffer) {
         int w = win->w;
         int h = win->h - TITLE_BAR_HEIGHT;
-        int r = WIN_RADIUS;
+        int r = corner_mask ? WIN_RADIUS : 0;
         int main_body_h = h - r - WIN_CONTENT_GAP;
         int draw_w = w;
         if (win->x + draw_w > (int)ctx->width)
@@ -383,30 +493,27 @@ static void draw_window_content(gfx_context_t *ctx, Window *win) {
         if (main_body_h + radius_rows > avail_rows)
             radius_rows = avail_rows - main_body_h;
         uint32_t *src = win->gfx_buffer;
-        uint32_t *dst = &ctx->buffer[start_y * ctx->width + win->x];
+        uint32_t *dst = (uint32_t *)((uint8_t *)ctx->buffer + (uint32_t)start_y * ctx->pitch) + win->x;
         for (int i = 0; i < main_body_h; i++) {
             memcpy(dst, src, (uint32_t)draw_w * 4);
-            dst += ctx->width;
+            dst = (uint32_t *)((uint8_t *)dst + ctx->pitch);
             src += w;
         }
         for (int i = 0; i < radius_rows; i++) {
-            int dy = i;
+            const uint8_t *mask_row = corner_mask + (r - 1 - i) * r;
             for (int j = 0; j < draw_w; j++) {
-                bool draw = true;
+                uint8_t coverage = 255;
                 if (j < r) {
-                    int dx = r - 1 - j;
-                    if (dx * dx + dy * dy >= r * r)
-                        draw = false;
+                    coverage = mask_row[j];
                 } else if (j >= w - r) {
-                    int dx = j - (w - r);
-                    if (dx * dx + dy * dy >= r * r)
-                        draw = false;
+                    coverage = mask_row[w - 1 - j];
                 }
-                if (draw) {
+                if (coverage == 255)
                     dst[j] = src[j];
-                }
+                else if (coverage)
+                    dst[j] = gfx_blend_colors(src[j], dst[j], coverage);
             }
-            dst += ctx->width;
+            dst = (uint32_t *)((uint8_t *)dst + ctx->pitch);
             src += w;
         }
     }
@@ -486,7 +593,7 @@ void draw_window_head(gfx_context_t *ctx, Window *win, bool active) {
     int x = win->x;
     int y = win->y;
     int w = win->w;
-    int r = WIN_RADIUS;
+    int r = corner_mask ? WIN_RADIUS : 0;
     uint32_t title_color = COLOR_WIN_ACTIVE;
     uint32_t head_bg = COLOR_WIN_HEADER;
     gfx_rect_fill(ctx, x, y + r, w, TITLE_BAR_HEIGHT - r, head_bg);
@@ -514,18 +621,28 @@ void draw_windows(gfx_context_t *ctx) {
         draw_window_head(ctx, win, active);
     }
 }
-void window_event_handle(Event e) {
+int window_event_handle(Event e) {
     if (e.type == EVENT_MOUSE_MOVE) {
+        if (decoration_pointer_grab && !(e.button & MOUSE_BTN_LEFT)) {
+            decoration_pointer_grab = 0;
+            dragging_window = 0;
+            if (resizing_window) {
+                resizing_window->is_resizing = false;
+                resizing_window = 0;
+            }
+        }
         if (resizing_window && resizing_window->is_resizing) {
             window_handle_resize_motion(e.x, e.y);
-            return;
+            return 1;
         }
         if (dragging_window) {
             dragging_window->x = e.x - dragging_window->drag_offset_x;
             dragging_window->y = e.y - dragging_window->drag_offset_y;
             window_ensure_in_bounds(dragging_window);
-            return;
+            return 1;
         }
+        if (decoration_pointer_grab)
+            return 1;
     }
     if (e.type == EVENT_MOUSE_DOWN && e.button == MOUSE_BTN_LEFT) {
         for (int i = window_count - 1; i >= 0; i--) {
@@ -543,16 +660,19 @@ void window_event_handle(Event e) {
             int min_x1 = min_x0 + 16;
             if (e.y >= button_top && e.y <= button_bottom) {
                 if (e.x >= close_x0 && e.x <= close_x1) {
+                    decoration_pointer_grab = 1;
                     close_window(win);
-                    return;
+                    return 1;
                 }
                 if (e.x >= max_x0 && e.x <= max_x1) {
+                    decoration_pointer_grab = 1;
                     window_toggle_maximize(win);
-                    return;
+                    return 1;
                 }
                 if (e.x >= min_x0 && e.x <= min_x1) {
+                    decoration_pointer_grab = 1;
                     window_toggle_collapse(win);
-                    return;
+                    return 1;
                 }
             }
             int visible_h = window_visible_height(win);
@@ -561,7 +681,8 @@ void window_event_handle(Event e) {
                 int resize_y0 = win->y + visible_h - RESIZE_HANDLE_SIZE;
                 if (e.x >= resize_x0 && e.y >= resize_y0) {
                     window_start_resize(win, e.x, e.y);
-                    return;
+                    decoration_pointer_grab = 1;
+                    return 1;
                 }
             }
             if (e.y <= win->y + TITLE_BAR_HEIGHT) {
@@ -584,7 +705,8 @@ void window_event_handle(Event e) {
                     drag_py = TITLE_BAR_HEIGHT / 2;
                 win->drag_offset_y = drag_py;
                 dragging_window = win;
-                return;
+                decoration_pointer_grab = 1;
+                return 1;
             }
             if (win->max_scroll_y > 0) {
                 int track_x = win->x + win->w - 12;
@@ -594,19 +716,24 @@ void window_event_handle(Event e) {
                     int relative_y = e.y - track_y;
                     if (relative_y >= 0 && relative_y <= track_h) {
                         win->scroll_y = (relative_y * win->max_scroll_y) / track_h;
-                        return;
+                        decoration_pointer_grab = 1;
+                        return 1;
                     }
                 }
             }
-            return;
+            return 0;
         }
     }
     if (e.type == EVENT_MOUSE_UP && e.button == MOUSE_BTN_LEFT) {
+        int consumed = decoration_pointer_grab;
+        decoration_pointer_grab = 0;
         dragging_window = 0;
         if (resizing_window) {
             resizing_window->is_resizing = false;
             resizing_window = 0;
         }
+        if (consumed)
+            return 1;
     }
     if (e.type == EVENT_MOUSE_SCROLL) {
         for (int i = window_count - 1; i >= 0; i--) {
@@ -625,6 +752,7 @@ void window_event_handle(Event e) {
             break;
         }
     }
+    return 0;
 }
 void window_print(Window *win, const char *str) {
     while (*str) {

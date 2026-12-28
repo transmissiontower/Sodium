@@ -1,6 +1,7 @@
 #include "kernel/net/tcp_socket.h"
 #include "kernel/net/lwip_port.h"
 #include "kernel/core/process.h"
+#include "kernel/mm/memory.h"
 #include "kernel/core/tick.h"
 #include "arch/aarch64/platform.h"
 #include "lwip/tcp.h"
@@ -10,7 +11,6 @@
 #include "string.h"
 
 #define SOCKET_COUNT 8
-#define SOCKET_FD_BASE 32
 #define CONNECT_TIMEOUT_MS 15000
 #define RECEIVE_TIMEOUT_MS 60000
 #define SEND_TIMEOUT_MS 10000
@@ -193,8 +193,16 @@ int tcp_socket_send(int fd, const void *buffer, uint32_t length) {
            get_uptime_ms() - start < s->send_timeout_ms)) {
         uint32_t chunk = length - sent;
         if (chunk > sizeof(copy_buffer)) chunk = sizeof(copy_buffer);
-        memcpy(copy_buffer, (const uint8_t *)buffer + sent, chunk);
+        /* A shared mapping may have been revoked while this process slept. */
+        const uint8_t *src = (const uint8_t *)buffer + sent;
+        if (!mm_user_range_ok((uint32_t)(uintptr_t)src, chunk))
+            return sent ? (int)sent : -14;
+        memcpy(copy_buffer, src, chunk);
         uint64_t flags = arm_irq_save();
+        if (!s->pcb || (s->state != SOCK_ESTABLISHED && s->state != SOCK_PEER_CLOSED)) {
+            arm_irq_restore(flags);
+            return sent ? (int)sent : SODIUM_TCP_ENOTCONN;
+        }
         u16_t available = tcp_sndbuf(s->pcb);
         if (chunk > available) chunk = available;
         err_t err = chunk ? tcp_write(s->pcb, copy_buffer, (u16_t)chunk, TCP_WRITE_FLAG_COPY) : ERR_MEM;
@@ -243,6 +251,7 @@ int tcp_socket_recv(int fd, void *buffer, uint32_t capacity) {
     }
     uint32_t count = s->rx_bytes < capacity ? s->rx_bytes : capacity;
     uint16_t n = (uint16_t)count;
+    if (!mm_user_writable_range((uint32_t)(uintptr_t)buffer, n)) return -14;
     if (pbuf_copy_partial(s->rx, buffer, n, 0) != n) return -1;
     s->rx = pbuf_free_header(s->rx, n);
     s->rx_bytes -= n;

@@ -1,11 +1,14 @@
 CROSS ?= aarch64-elf-
+HOSTCC ?= cc
 CC      = $(CROSS)gcc
 LD      = $(CROSS)ld
 OBJCOPY = $(CROSS)objcopy
+ELFEDIT = $(CROSS)elfedit
 MCOPY   = mcopy
 KERNEL  = sodium.elf
 KERNEL_BIN = build/sodium.bin
 DISK    = sodium.img
+DISK_FORMATTER = build/format_disk
 DISK_FAT_OFFSET_SECTORS ?= 2048
 DISK_FAT_OFFSET = $(shell expr $(DISK_FAT_OFFSET_SECTORS) \* 512)
 UBOOT   ?= boot/uboot/u-boot.bin
@@ -25,16 +28,18 @@ BOOT_SCRIPT = build/boot.scr
 MKFS_FAT ?= $(shell command -v mkfs.fat 2>/dev/null || { prefix=$$(brew --prefix dosfstools 2>/dev/null); if [ -n "$$prefix" ] && [ -x "$$prefix/sbin/mkfs.fat" ]; then printf '%s' "$$prefix/sbin/mkfs.fat"; else printf '%s' mkfs.fat; fi; })
 
 COMMON_CFLAGS = -mno-outline-atomics -ffreestanding -Wall -Wextra -O2 \
-                -mcpu=cortex-a57 -Isrc -Isrc/include -MMD -MP -fno-stack-protector
+                -mcpu=cortex-a57 -Isrc -Isrc/include -ffunction-sections -fdata-sections -MMD -MP -fno-stack-protector
 CFLAGS = $(COMMON_CFLAGS) -g -Isrc/third_party/lwip/include \
          -Isrc/kernel/net -Isrc/kernel/net/lwip_port
 USER_CFLAGS = $(COMMON_CFLAGS) -mstrict-align
 LIBGCC  = $(shell $(CC) -mcpu=cortex-a57 -print-libgcc-file-name)
-LDFLAGS = -T src/arch/aarch64/kernel.ld -nostdlib
-USER_LDFLAGS = -T src/user/linker.ld -nostdlib
+KERNEL_LINKER_SCRIPT = build/kernel.ld
+USER_LINKER_SCRIPT = build/user.ld
+LDFLAGS = -T $(KERNEL_LINKER_SCRIPT) --gc-sections -nostdlib
+USER_LDFLAGS = -T $(USER_LINKER_SCRIPT) --gc-sections -nostdlib
 
 ASSETS_DESK := $(wildcard assets/desk/*)
-ASSETS_SYS  := $(filter-out assets/images/wallpaper.bmp,$(wildcard assets/images/*)) $(wildcard assets/apps/*)
+ASSETS_SYS  := $(filter-out assets/images/wallpaper.png,$(wildcard assets/images/*)) $(wildcard assets/apps/*)
 
 LWIP_CORE_C = src/third_party/lwip/core/init.c src/third_party/lwip/core/def.c \
  src/third_party/lwip/core/dns.c \
@@ -50,20 +55,21 @@ LWIP_CORE_C = src/third_party/lwip/core/init.c src/third_party/lwip/core/def.c \
  src/third_party/lwip/core/ipv4/ip4_frag.c src/third_party/lwip/core/ipv4/ip4.c \
  src/third_party/lwip/core/ipv4/ip4_addr.c src/third_party/lwip/netif/ethernet.c \
  src/kernel/net/lwip_port.c src/kernel/net/tcp_socket.c
-KERNEL_C = src/kernel/core/kernel.c src/kernel/core/tick.c src/drivers/video/bootsplash.c src/kernel/lib/util.c \
- src/drivers/timer.c src/kernel/mm/kmalloc.c src/drivers/video/framebuffer.c \
- src/drivers/video/console_font.c src/kernel/lib/kstdlib.c src/kernel/lib/div64.c \
+KERNEL_C = src/kernel/core/kernel.c src/kernel/core/tick.c src/kernel/lib/util.c \
+ src/drivers/timer.c src/kernel/mm/kmalloc.c src/kernel/mm/shared_buffer.c src/drivers/video/framebuffer.c \
+ src/kernel/lib/kstdlib.c \
  src/kernel/lib/math.c src/kernel/core/scheduler.c src/kernel/core/syscalls.c \
- src/drivers/video/bmp.c src/arch/aarch64/gic.c src/arch/aarch64/mmu.c \
+ src/arch/aarch64/gic.c src/arch/aarch64/mmu.c \
  src/arch/aarch64/arch_timer.c src/drivers/virtio/virtio_gpu.c src/drivers/virtio/virtio_input.c \
  src/drivers/virtio/virtio_blk.c src/drivers/virtio/virtio_net.c src/drivers/virtio/virtio_rng.c \
  src/drivers/uart/uart_pl011.c src/drivers/rtc/rtc_pl031.c \
  src/arch/aarch64/platform.c src/kernel/core/klog.c src/kernel/net/net_raw.c $(LWIP_CORE_C)
 KERNEL_OBJ = $(KERNEL_C:.c=.o) src/arch/aarch64/boot.o src/arch/aarch64/vectors.o src/arch/aarch64/context.o src/arch/aarch64/modules.o
 AARCH64_USER_DIR = build_aarch64_user
-DEPS := $(patsubst %.c,%.d,$(KERNEL_C))
+DEPS := $(KERNEL_OBJ:.o=.d)
 -include $(DEPS) $(wildcard $(AARCH64_USER_DIR)/*.d)
 
+.DEFAULT_GOAL := all
 all: image
 
 $(UBOOT):
@@ -75,7 +81,7 @@ $(UBOOT):
 	cp $(UBOOT_SRC)/u-boot.bin $@
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
-src/arch/aarch64/boot.o: src/arch/aarch64/boot.S
+src/arch/aarch64/boot.o: src/arch/aarch64/boot.S src/arch/aarch64/layout.h
 	$(CC) $(CFLAGS) -c $< -o $@
 src/arch/aarch64/vectors.o: src/arch/aarch64/vectors.S
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -98,7 +104,7 @@ COMMAND_IMPL_purge := clear
 COMMAND_IMPL_nano := quill
 COMMAND_IMPL_mnt := mount
 COMMAND_IMPL_unmnt := unmount
-USER_SERVICE_NAMES := compositor input_server time_server storage_server
+USER_SERVICE_NAMES := display_server desktop_wm session_shell input_server time_server storage_server
 USER_COMMAND_ELFS := $(foreach n,$(USER_COMMAND_NAMES),$(AARCH64_USER_DIR)/command_$(n).elf)
 USER_APP_ELFS := $(foreach n,$(USER_APP_NAMES) $(USER_SERVICE_NAMES),$(AARCH64_USER_DIR)/$(n).elf)
 AARCH64_USER_LIBGCC = $(shell $(CC) -mcpu=cortex-a57 -print-libgcc-file-name)
@@ -112,16 +118,18 @@ $(AARCH64_USER_START_OBJ): src/user/libc/start.S
 $(AARCH64_USER_DIR)/init.o: src/user/init/init.c
 	@mkdir -p $(AARCH64_USER_DIR)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
-$(AARCH64_USER_DIR)/compositor.o: src/user/servers/compositor/compositor.c
+USER_EXTRA_OBJS_display_server = $(AARCH64_USER_DIR)/frame.o
+$(AARCH64_USER_DIR)/frame.o: src/user/servers/display/frame.c
+$(AARCH64_USER_DIR)/display_server.o: src/user/servers/display/display_server.c
+$(AARCH64_USER_DIR)/frame.o $(AARCH64_USER_DIR)/display_server.o:
 	@mkdir -p $(AARCH64_USER_DIR)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
-$(AARCH64_USER_DIR)/output.o: src/user/servers/compositor/output.c
+$(AARCH64_USER_DIR)/desktop_wm.o: src/user/desktop/window_manager.c
 	@mkdir -p $(AARCH64_USER_DIR)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
-$(AARCH64_USER_DIR)/desktop_shell.o: src/user/servers/compositor/desktop_shell.c
+$(AARCH64_USER_DIR)/session_shell.o: src/user/desktop/shell.c
 	@mkdir -p $(AARCH64_USER_DIR)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
-USER_EXTRA_OBJS_compositor = $(AARCH64_USER_DIR)/output.o $(AARCH64_USER_DIR)/desktop_shell.o
 $(AARCH64_USER_DIR)/input_server.o: src/user/servers/input/input_server.c
 	@mkdir -p $(AARCH64_USER_DIR)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
@@ -151,8 +159,9 @@ $(AARCH64_USER_LIB_OBJ):
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
 define USER_APP_template
-$(AARCH64_USER_DIR)/$(1).elf: $(AARCH64_USER_START_OBJ) $(AARCH64_USER_LIB_OBJ) $(AARCH64_USER_DIR)/$(1).o $$(USER_EXTRA_OBJS_$(1)) src/user/linker.ld
+$(AARCH64_USER_DIR)/$(1).elf: $(AARCH64_USER_START_OBJ) $(AARCH64_USER_LIB_OBJ) $(AARCH64_USER_DIR)/$(1).o $$(USER_EXTRA_OBJS_$(1)) $(USER_LINKER_SCRIPT)
 	$$(LD) $$(USER_LDFLAGS) -o $$@ $$(AARCH64_USER_START_OBJ) $$(AARCH64_USER_LIB_OBJ) $$(AARCH64_USER_DIR)/$(1).o $$(USER_EXTRA_OBJS_$(1)) $$(AARCH64_USER_LIBGCC)
+	$$(ELFEDIT) --output-abiversion 1 $$@
 endef
 $(foreach app,$(USER_APP_NAMES),$(eval $(call USER_APP_template,$(app))))
 $(foreach service,$(USER_SERVICE_NAMES),$(eval $(call USER_APP_template,$(service))))
@@ -165,8 +174,9 @@ define USER_COMMAND_template
 $(AARCH64_USER_DIR)/command_$(1).o: src/user/bin/$(if $(COMMAND_IMPL_$(1)),$(COMMAND_IMPL_$(1)),$(1)).c src/user/bin/command.h
 	@mkdir -p $(AARCH64_USER_DIR)
 	$$(CC) $$(USER_CFLAGS) -c $$< -o $$@
-$(AARCH64_USER_DIR)/command_$(1).elf: $(AARCH64_USER_START_OBJ) $(AARCH64_USER_LIB_OBJ) $(AARCH64_USER_DIR)/command_runtime.o $(AARCH64_USER_DIR)/command_$(1).o src/user/linker.ld
+$(AARCH64_USER_DIR)/command_$(1).elf: $(AARCH64_USER_START_OBJ) $(AARCH64_USER_LIB_OBJ) $(AARCH64_USER_DIR)/command_runtime.o $(AARCH64_USER_DIR)/command_$(1).o $(USER_LINKER_SCRIPT)
 	$$(LD) $$(USER_LDFLAGS) -o $$@ $$(AARCH64_USER_START_OBJ) $$(AARCH64_USER_LIB_OBJ) $$(AARCH64_USER_DIR)/command_runtime.o $$(AARCH64_USER_DIR)/command_$(1).o $$(AARCH64_USER_LIBGCC)
+	$$(ELFEDIT) --output-abiversion 1 $$@
 endef
 $(foreach command,$(USER_COMMAND_NAMES),$(eval $(call USER_COMMAND_template,$(command))))
 
@@ -175,14 +185,16 @@ user_bin: $(USER_APP_ELFS) $(USER_COMMAND_ELFS)
 curl:
 	CROSS="$(CROSS)" CURL_SOURCE_DIR="$(CURL_SOURCE_DIR)" CURL_BUILD_DIR="$(CURL_BUILD_DIR)" JOBS="$(JOBS)" ./scripts/build-curl-sodium.sh
 
-build/logo.bmp: assets/images/logo.bmp
-	@mkdir -p build
-	cp $< $@
-
-src/arch/aarch64/modules.o: src/arch/aarch64/modules.S user_bin build/logo.bmp
+src/arch/aarch64/modules.o: src/arch/aarch64/modules.S user_bin
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(KERNEL): $(KERNEL_OBJ) src/arch/aarch64/kernel.ld
+$(USER_LINKER_SCRIPT): src/user/linker.ld
+$(KERNEL_LINKER_SCRIPT): src/arch/aarch64/kernel.ld
+$(KERNEL_LINKER_SCRIPT) $(USER_LINKER_SCRIPT): src/arch/aarch64/layout.h
+	@mkdir -p $(dir $@)
+	$(CC) -E -P -x assembler-with-cpp -Isrc $(filter %.ld,$^) -o $@
+
+$(KERNEL): $(KERNEL_OBJ) $(KERNEL_LINKER_SCRIPT)
 	$(LD) $(LDFLAGS) -o $@ $(KERNEL_OBJ) $(LIBGCC)
 
 $(KERNEL_BIN): $(KERNEL)
@@ -193,11 +205,12 @@ $(BOOT_SCRIPT): boot/uboot/boot.cmd
 	@mkdir -p build
 	$(MKIMAGE) -A arm64 -T script -C none -n "Sodium U-Boot boot" -d $< $@
 
-disk: $(KERNEL_BIN) $(BOOT_SCRIPT) user_bin
-	mkdir -p build
-	dd if=/dev/zero of=$(DISK) bs=1M count=64
-	python3 tools/mbr_partition.py $(DISK) $(DISK_FAT_OFFSET_SECTORS)
-	$(MKFS_FAT) -F 32 --offset=$(DISK_FAT_OFFSET_SECTORS) $(DISK)
+$(DISK_FORMATTER): tools/format_disk.c
+	@mkdir -p build
+	$(HOSTCC) -std=c11 -O2 -Wall -Wextra $< -o $@
+
+disk: $(KERNEL_BIN) $(BOOT_SCRIPT) user_bin $(DISK_FORMATTER)
+	$(DISK_FORMATTER) "$(MKFS_FAT)" "$(DISK)" 32 64 --partition-start $(DISK_FAT_OFFSET_SECTORS)
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(KERNEL_BIN) ::SODIUM.BIN
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(BOOT_SCRIPT) ::BOOT.SCR
 	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::PRG
@@ -210,17 +223,28 @@ disk: $(KERNEL_BIN) $(BOOT_SCRIPT) user_bin
 	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::USR
 	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::USR/DEFAULT
 	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::USR/DEFAULT/DESK
-	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::USR/DEFAULT/DOCS
+	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::USR/DEFAULT/DOCS ::USR/DEFAULT/DOWNLOAD ::USR/DEFAULT/PICTURES
 	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::TMP
 	$(foreach n,$(USER_APP_NAMES),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/$(n).elf ::PRG/$(shell echo $(n) | tr '[:lower:]' '[:upper:]').ELF ;)
 	$(foreach n,$(filter-out init,$(USER_APP_NAMES)),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/$(n).elf ::BIN/$(shell echo $(n) | tr '[:lower:]' '[:upper:]').ELF ;)
 	$(foreach n,$(USER_COMMAND_NAMES),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/command_$(n).elf ::BIN/$(shell echo $(n) | tr '[:lower:]' '[:upper:]').ELF ;)
-	@if [ -f $(AARCH64_USER_DIR)/command_curl.elf ]; then $(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/command_curl.elf ::BIN/CURL.ELF; fi
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/images/wallpaper.bmp ::SYS/DAT/BG.BMP
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/inter.ttf ::SYS/DAT/INTER.TTF
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/jetbrainsmono.ttf ::SYS/DAT/JETBRAI.TTF
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/lucide.ttf ::SYS/DAT/LUCIDE.TTF
+	@if [ -f $(AARCH64_USER_DIR)/command_curl.elf ]; then \
+		if [ $(AARCH64_USER_DIR)/command_curl.elf -nt $(AARCH64_USER_DIR)/libapi.o ] && \
+		   [ $(AARCH64_USER_DIR)/command_curl.elf -nt $(USER_LINKER_SCRIPT) ]; then \
+			$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/command_curl.elf ::BIN/CURL.ELF; \
+		else echo "Skipping outdated curl. Rebuild it with make curl CURL_SOURCE_DIR=..."; fi; \
+	fi
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/config/RESOLV.CFG ::SYS/ETC/RESOLV.CFG
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/images/wallpaper.png ::SYS/DAT/BG.PNG
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/IBMPlexMono-Regular.ttf ::SYS/DAT/PLEX.TTF
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/IBMPlexMono-Medium.ttf ::SYS/DAT/PLEXMED.TTF
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/IBMPlexMono-Bold.ttf ::SYS/DAT/PLEXBOLD.TTF
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/JetBrainsMono-Regular.ttf ::SYS/DAT/JETBRAI.TTF
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/MaterialSymbolsSharp.ttf ::SYS/DAT/ICONS.TTF
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/IBM-Plex-OFL.txt ::SYS/DAT/PLEX-OFL.TXT
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/JetBrains-Mono-OFL.txt ::SYS/DAT/JET-OFL.TXT
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/Material-Symbols-Apache-2.0.txt ::SYS/DAT/ICONS.TXT
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/NOTICE.txt ::SYS/DAT/NOTICE.TXT
 	$(foreach f,$(ASSETS_SYS),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(f) ::SYS/DAT/$(shell echo $(notdir $(f)) | tr '[:lower:]' '[:upper:]') ;)
 	$(foreach f,$(ASSETS_DESK),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(f) ::USR/DEFAULT/DESK/$(shell echo $(notdir $(f)) | tr '[:lower:]' '[:upper:]') ;)
 	touch empty.tmp && $(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) empty.tmp ::TMP/.KEEP
@@ -267,16 +291,16 @@ run-gui: $(UBOOT) disk
 		-display cocoa \
 		-accel tcg,thread=multi
 
-data-disks:
-	dd if=/dev/zero of=floppy.img bs=512 count=2880 2>/dev/null
-	dd if=/dev/zero of=cdrom.img bs=1M count=50 2>/dev/null
-	dd if=/dev/zero of=usb.img bs=1M count=8 2>/dev/null
-	$(MKFS_FAT) -F 12 floppy.img >/dev/null
-	$(MKFS_FAT) -F 16 cdrom.img >/dev/null
-	$(MKFS_FAT) -F 12 usb.img >/dev/null
+DATA_DISKS = build/data-small.img build/data-readonly.img build/data-large.img
 
-# QEMU 11.1's HVF backend asserts on a data abort during the U-Boot path.
-# Boot the ELF directly for HVF runs; the kernel embeds its user modules.
+build/data-small.img: DATA_SIZE_MIB = 12
+build/data-readonly.img: DATA_SIZE_MIB = 16
+build/data-large.img: DATA_SIZE_MIB = 50
+$(DATA_DISKS): $(DISK_FORMATTER)
+	@mkdir -p build
+	$(DISK_FORMATTER) "$(MKFS_FAT)" "$@.tmp" 16 $(DATA_SIZE_MIB)
+	mv "$@.tmp" "$@"
+
 run-hvf: disk
 	qemu-system-aarch64 \
 		-M virt,gic-version=3 \
@@ -284,7 +308,7 @@ run-hvf: disk
 		-accel hvf \
 		-m 512M \
 		-rtc base=localtime \
-		-kernel $(KERNEL) \
+		-kernel $(KERNEL_BIN) \
 		-drive if=none,file=$(DISK),format=raw,id=vd0 \
 		-device virtio-blk-device,drive=vd0 \
 		-device virtio-gpu-device \
@@ -296,23 +320,23 @@ run-hvf: disk
 		-device virtio-rng-device,rng=rng0 \
 		-global virtio-mmio.force-legacy=off \
 		-serial stdio \
-		-display cocoa,zoom-to-fit=on
+		-display cocoa,zoom-to-fit=on,zoom-interpolation=on
 
-run-hvf-multi: disk data-disks
+run-hvf-multi: disk $(DATA_DISKS)
 	qemu-system-aarch64 \
 		-M virt,gic-version=3 \
 		-cpu host \
 		-accel hvf \
 		-m 128M \
 		-rtc base=localtime \
-		-kernel $(KERNEL) \
+		-kernel $(KERNEL_BIN) \
 		-drive if=none,file=$(DISK),format=raw,id=vd0 \
 		-device virtio-blk-device,drive=vd0 \
-		-drive if=none,file=floppy.img,format=raw,id=vd1 \
+		-drive if=none,file=build/data-small.img,format=raw,id=vd1 \
 		-device virtio-blk-device,drive=vd1 \
-		-drive if=none,file=cdrom.img,format=raw,readonly=on,id=vd2 \
+		-drive if=none,file=build/data-readonly.img,format=raw,readonly=on,id=vd2 \
 		-device virtio-blk-device,drive=vd2 \
-		-drive if=none,file=usb.img,format=raw,id=vd3 \
+		-drive if=none,file=build/data-large.img,format=raw,id=vd3 \
 		-device virtio-blk-device,drive=vd3 \
 		-device virtio-gpu-device \
 		-device virtio-keyboard-device \
@@ -323,7 +347,7 @@ run-hvf-multi: disk data-disks
 		-device virtio-rng-device,rng=rng0 \
 		-global virtio-mmio.force-legacy=off \
 		-serial stdio \
-		-display cocoa,zoom-to-fit=on
+		-display cocoa,zoom-to-fit=on,zoom-interpolation=on
 
 run-tcg: $(UBOOT) disk
 	qemu-system-aarch64 \
@@ -344,15 +368,16 @@ run-tcg: $(UBOOT) disk
 		-device virtio-rng-device,rng=rng0 \
 		-global virtio-mmio.force-legacy=off \
 		-serial stdio \
-		-display cocoa,zoom-to-fit=on
+		-display cocoa,zoom-to-fit=on,zoom-interpolation=on
 
 clean:
 	find src -name "*.d" -delete
 	find src -name "*.o" -delete
-	rm -f $(KERNEL) $(DISK) $(UBOOT)
+	rm -f $(KERNEL) $(DISK)
 	rm -f boot.log empty.tmp
-	rm -f floppy.img cdrom.img usb.img
+	rm -f $(DATA_DISKS)
+	rm -f $(DISK_FORMATTER)
 	rm -rf build_aarch64_user
-	rm -f build/*.bin build/*.elf build/*.qex build/boot.scr build/mkinitrd build/logo.bmp
+	rm -f build/*.bin build/*.elf build/logo.bmp $(KERNEL_LINKER_SCRIPT) $(USER_LINKER_SCRIPT)
 
-.PHONY: all clean image disk run run-gui run-hvf run-hvf-multi run-tcg user_bin curl data-disks
+.PHONY: all clean image disk run run-gui run-hvf run-hvf-multi run-tcg user_bin curl

@@ -33,8 +33,6 @@
 #define C_CURSOR   0xFFBBBBBBu
 #define C_ICON_BG  0xFF333333u
 
-#define KEY_MOD_SHIFT 0x01u
-#define KEY_MOD_CAPS  0x08u
 
 typedef struct {
     char name[64];
@@ -51,6 +49,17 @@ static int      storage_pid = -1;
 static int      win_id      = -1;
 static uint32_t *gfx        = 0;
 static int      gfx_w       = 0, gfx_h = 0;
+
+static bool remap_window_buffer(void) {
+    int width, height;
+    uint32_t *replacement = qk_win_map_buffer(comp_pid, win_id, &width, &height);
+    if (!replacement)
+        return false;
+    gfx = replacement;
+    gfx_w = width;
+    gfx_h = height;
+    return true;
+}
 
 static char query[QUERY_MAX] = {0};
 static int  qlen = 0;
@@ -90,7 +99,7 @@ static int find_directory(uint32_t parent, const char *name, uint32_t *cluster) 
     if (qk_sys_ipc_send(storage_pid, &req) != 0)
         return -1;
     do {
-        if (qk_ipc_recv(&resp) != 0 || resp.sender_pid != storage_pid ||
+        if (qk_ipc_recv(&resp) != 0 || qk_reap_child_exit(&resp) || resp.sender_pid != storage_pid ||
             resp.type != MSG_DIR_REPLY)
             continue;
         char *p = (char *)resp.payload;
@@ -127,7 +136,7 @@ static void load_installed_apps(void) {
     if (qk_sys_ipc_send(storage_pid, &req) != 0)
         return;
     do {
-        if (qk_ipc_recv(&resp) != 0 || resp.sender_pid != storage_pid ||
+        if (qk_ipc_recv(&resp) != 0 || qk_reap_child_exit(&resp) || resp.sender_pid != storage_pid ||
             resp.type != MSG_DIR_REPLY)
             continue;
         char *p = (char *)resp.payload;
@@ -236,62 +245,6 @@ static bool try_calc(void) {
     else        int_to_str((int)r, calc_result, 10);
     return true;
 }
-static int      current_win_h  = SEARCH_H;
-static int      anim_from_h    = SEARCH_H;
-static int      anim_to_h      = SEARCH_H;
-static uint32_t anim_start_ms  = 0;
-static bool     animating      = false;
-#define ANIM_MS 120u
-
-static int desired_win_h(void) {
-    int n = file_mode ? nfile_results : calc_mode ? 1 : nresults;
-    if (qlen == 0 || n == 0) return SEARCH_H;
-    int h = SEARCH_H + 12 + n * ITEM_H;
-    if (h > WIN_H) h = WIN_H;
-    return h;
-}
-
-static void maybe_resize(void) {
-    int want = desired_win_h();
-    if (want == anim_to_h) return;
-    anim_from_h   = current_win_h;
-    anim_to_h     = want;
-    anim_start_ms = qk_get_uptime();
-    animating     = true;
-}
-
-static void render(void);
-
-static bool anim_tick(void) {
-    if (!animating) return false;
-    uint32_t elapsed = qk_get_uptime() - anim_start_ms;
-    if (elapsed > ANIM_MS) elapsed = ANIM_MS;
-
-
-    uint32_t t    = elapsed * 256u / ANIM_MS;
-    uint32_t ease = t * (512u - t) / 256u;
-    int new_h = anim_from_h + (int)((anim_to_h - anim_from_h) * (int)ease / 256);
-
-    if (elapsed >= ANIM_MS) {
-        new_h     = anim_to_h;
-        animating = false;
-    }
-
-    if (new_h == current_win_h) return false;
-
-    message_t rm; memset(&rm, 0, sizeof(rm));
-    rm.type  = MSG_WIN_RESIZE;
-    rm.data1 = (uint32_t)win_id;
-    rm.data2 = WIN_W;
-    rm.data3 = (uint32_t)new_h;
-    qk_sys_ipc_send(comp_pid, &rm);
-    while (1) { qk_ipc_recv(&rm); if (rm.type == MSG_WIN_RESIZED) break; }
-    gfx = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
-    current_win_h = new_h;
-    render();
-    return false;
-}
-
 static bool icontains(const char *hay, const char *needle) {
     if (!needle[0]) return true;
     for (int i = 0; hay[i]; i++) {
@@ -355,6 +308,7 @@ static void file_filter(void) {
 
         while (1) {
             qk_ipc_recv(&resp);
+            qk_reap_child_exit(&resp);
             if (resp.type != MSG_DIR_REPLY) continue;
             char *ptr = (char *)resp.payload;
             while (*ptr) {
@@ -415,18 +369,18 @@ static void fill(int x, int y, int w, int h, uint32_t c) {
 }
 
 static void fill_rd(int x, int y, int w, int h, int r, uint32_t c) {
-    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
     gfx_rect_rounded_fill(&ctx, x, y, w, h, r, c);
 }
 
 static void dstr(int x, int y, const char *s, uint32_t c) {
-    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
     draw_string_vector(&ctx, x, y + 15, s, c);
 }
 
 static void dicon(int x, int y, uint32_t id, uint32_t c) {
     if (!gui_icons) return;
-    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
     draw_icon_sized(&ctx, gui_icons, x, y, id, c, ICON_SZ);
 }
 
@@ -445,7 +399,7 @@ static void render(void) {
     int ic_cy = SEARCH_H / 2;
     fill_rd(ic_cx - ic_r, ic_cy - ic_r, ic_r * 2, ic_r * 2, ic_r, 0xFF383838u);
     {
-        gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+        gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
         draw_icon_sized(&ctx, gui_icons, ic_cx - 7, ic_cy - 7,
                         ICON_SEARCH, 0xFFD7D7D7u, 14);
     }
@@ -653,26 +607,6 @@ static void launch(int app_idx) {
     spawn_app(apps[app_idx].path);
 }
 
-static char sc_to_char(uint8_t code, uint32_t mods) {
-    bool shift = (mods & KEY_MOD_SHIFT) != 0;
-    bool caps = (mods & KEY_MOD_CAPS) != 0;
-    const char *digits = "1234567890-=", *shift_digits = "!@#$%^&*()_+";
-    const char *row_q = "qwertyuiop[]", *shift_q = "QWERTYUIOP{}";
-    const char *row_a = "asdfghjkl;'`", *shift_a = "ASDFGHJKL:\"~";
-    const char *row_z = "zxcvbnm,./", *shift_z = "ZXCVBNM<>?";
-    bool upper = shift ^ caps;
-    if (code >= 0x02 && code <= 0x0D)
-        return shift ? shift_digits[code - 0x02] : digits[code - 0x02];
-    if (code >= 0x10 && code <= 0x1B)
-        return upper ? shift_q[code - 0x10] : row_q[code - 0x10];
-    if (code == 0x2B)
-        return shift ? '|' : '\\';
-    if (code >= 0x1E && code <= 0x29)
-        return (code <= 0x26 ? upper : shift) ? shift_a[code - 0x1E] : row_a[code - 0x1E];
-    if (code >= 0x2C && code <= 0x35)
-        return (code <= 0x32 ? upper : shift) ? shift_z[code - 0x2C] : row_z[code - 0x2C];
-    return code == 0x39 ? ' ' : 0;
-}
 
 static bool ext_is(const char *name, int nl, const char *ext) {
 
@@ -728,33 +662,20 @@ int main(void) {
 
     load_installed_apps();
 
-    font_atlas_load_from_disk("/SYS/DAT/INTER.TTF");
+    font_atlas_load_from_disk("/SYS/DAT/PLEX.TTF");
 
-    icon_font_load_from_disk("/SYS/DAT/LUCIDE.TTF");
+    icon_font_load_from_disk(ICON_FONT_PATH);
 
 
-    message_t msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.type  = MSG_WIN_CREATE;
-    msg.data1 = WIN_W;
-    msg.data2 = SEARCH_H;
-    msg.data3 = WIN_FLAG_NO_DECOR;
-    strncpy((char *)msg.payload, "Launcher", 63);
-    qk_sys_ipc_send(comp_pid, &msg);
-    while (1) {
-        qk_ipc_recv(&msg);
-        if (msg.type == MSG_WIN_CREATED) break;
-    }
-    win_id = (int)msg.data1;
+    win_id = qk_win_create(comp_pid, WIN_W, WIN_H + TITLE_BAR_HEIGHT, "Launcher");
+    if (win_id < 0) return 1;
 
     gfx = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
     if (!gfx) return 1;
 
     filter();
-    maybe_resize();
     render();
 
-    uint32_t mods        = 0;
     bool     last_cursor = false;
     uint32_t last_frame  = 0;
 #define FRAME_MS 30u
@@ -764,58 +685,53 @@ int main(void) {
         bool dirty = false;
 
         while (qk_ipc_recv_nb(&ev) == 0) {
+            qk_reap_child_exit(&ev);
+            if (ev.sender_pid == comp_pid && ev.type == MSG_WIN_CLOSE)
+                return 0;
             if (ev.type == MSG_WIN_RESIZED) {
-                gfx   = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
-                dirty = true;
+                dirty = remap_window_buffer() || dirty;
             } else if (ev.type == MSG_KEY_EVENT) {
                 Event *e   = (Event *)ev.payload;
-                uint8_t sc = (uint8_t)(e->key & 0x7Fu);
+                uint32_t sc = e->key;
                 if (e->type == EVENT_KEY_PRESS) {
-                    if (sc == 0x2A || sc == 0x36) mods |=  KEY_MOD_SHIFT;
-                    if (sc == 0x3A)                mods ^=  KEY_MOD_CAPS;
-
                     int cur_n = file_mode ? nfile_results : calc_mode ? 0 : nresults;
-                    if (sc == 0x01) {
+                    if (sc == KEY_ESC) {
                         if (qlen > 0) {
                             qlen = 0; query[0] = 0;
                             file_mode = false; calc_mode = false;
-                            filter(); maybe_resize(); dirty = true;
+                            filter(); dirty = true;
                         } else {
                             qk_sys_exit(0);
                         }
-                    } else if (sc == 0x1C) {
+                    } else if (sc == KEY_ENTER) {
                         if (cur_n > 0) {
                             if (file_mode) launch_file(sel);
                             else           launch(results[sel]);
                             qk_sys_exit(0);
                         }
-                    } else if (sc == 0x48) {
+                    } else if (sc == KEY_UP) {
                         if (sel > 0) { sel--; dirty = true; }
-                    } else if (sc == 0x50) {
+                    } else if (sc == KEY_DOWN) {
                         if (sel < cur_n - 1) { sel++; dirty = true; }
-                    } else if (sc == 0x0E) {
+                    } else if (sc == KEY_BACKSPACE) {
                         if (qlen > 0) {
                             query[--qlen] = 0;
                             bool new_fm = (qlen > 0 && query[0] == '!');
                             if (new_fm != file_mode) { file_mode = new_fm; sel = 0; scroll = 0; }
                             if (file_mode) file_filter(); else filter();
-                            maybe_resize();
                             dirty = true;
                         }
                     } else {
-                        char c = sc_to_char(sc, mods);
+                        char c = qk_key_to_char(sc, ev.data2);
                         if (c && qlen < QUERY_MAX - 1) {
                             query[qlen++] = c;
                             query[qlen]   = 0;
                             bool new_fm = (query[0] == '!');
                             if (new_fm != file_mode) { file_mode = new_fm; sel = 0; scroll = 0; }
                             if (file_mode) file_filter(); else filter();
-                            maybe_resize();
                             dirty = true;
                         }
                     }
-                } else if (e->type == EVENT_KEY_RELEASE) {
-                    if (sc == 0x2A || sc == 0x36) mods &= ~KEY_MOD_SHIFT;
                 }
             } else if (ev.type == MSG_MOUSE_EVENT) {
                 Event *e = (Event *)ev.payload;
@@ -824,7 +740,10 @@ int main(void) {
                     int list_y  = SEARCH_H + 6;
                     int avail_h = gfx_h - list_y - 6;
                     int max_vis = avail_h / ITEM_H;
-                    int vy      = (e->y - list_y) / ITEM_H;
+                    int local_y = e->y - TITLE_BAR_HEIGHT - list_y;
+                    if (local_y < 0)
+                        continue;
+                    int vy = local_y / ITEM_H;
                     if (vy >= 0 && vy < max_vis && (scroll + vy) < cur_n) {
                         if ((scroll + vy) == sel) {
                             if (file_mode) launch_file(sel);
@@ -845,12 +764,6 @@ int main(void) {
         bool     frame_due = (now - last_frame) >= FRAME_MS;
 
 
-        if (animating && frame_due) {
-            anim_tick();
-            last_frame = now;
-        }
-
-
         bool cursor_on = (now % 1000u) < 500u;
         if (cursor_on != last_cursor) {
             last_cursor = cursor_on;
@@ -860,7 +773,7 @@ int main(void) {
         if (dirty && frame_due) {
             render();
             last_frame = now;
-        } else if (!dirty && !animating) {
+        } else if (!dirty) {
             qk_yield();
         }
     }

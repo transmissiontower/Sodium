@@ -29,13 +29,12 @@ void render_ui() {
     qk_get_stats(&used_mem, &total_mem, &cpu_load);
     uint32_t uptime = qk_get_uptime() / 1000;
     draw_rect_rpc(0, 0, WIN_W, 50, 0xFF242424);
-    uint32_t icon_color = 0xFF9A9A9A;
-    draw_rect_rpc(15, 20, 18, 1, icon_color);
-    draw_rect_rpc(15, 31, 18, 1, icon_color);
-    draw_rect_rpc(15, 20, 1, 12, icon_color);
-    draw_rect_rpc(32, 20, 1, 12, icon_color);
-    draw_rect_rpc(23, 32, 3, 3, icon_color);
-    draw_rect_rpc(19, 35, 11, 1, icon_color);
+    message_t icon = {.type = MSG_WIN_DRAW_ICON, .data1 = 15, .data2 = 18,
+                      .data3 = 0xFF9A9A9A};
+    uint32_t icon_id = ICON_MONITOR, icon_size = 20;
+    memcpy(icon.payload, &icon_id, sizeof(icon_id));
+    memcpy(icon.payload + sizeof(icon_id), &icon_size, sizeof(icon_size));
+    qk_sys_ipc_send(comp_pid, &icon);
     qk_print_at(42, 32, 0xFFFFFFFF, "System Activity");
     char up_s[32], t_s[16];
     int_to_str(uptime, t_s, 10);
@@ -86,16 +85,26 @@ void render_ui() {
         const char *st_s = "WAIT";
         uint32_t st_clr = 0xFF666666;
         switch (procs[i].state) {
-        case 0:
+        case PROCESS_READY:
             st_s = "READY";
             st_clr = 0xFFCCCCCC;
             break;
-        case 1:
+        case PROCESS_RUNNING:
             st_s = "RUN";
             st_clr = 0xFFFFFFFF;
             break;
-        case 4:
-            st_s = "IRQ";
+        case PROCESS_BLOCKED:
+            st_s = "BLOCK";
+            break;
+        case PROCESS_ZOMBIE:
+            st_s = "ZOMBIE";
+            break;
+        case PROCESS_IPC_WAIT:
+            st_s = "IPC";
+            st_clr = 0xFF888888;
+            break;
+        case PROCESS_WAIT_PID:
+            st_s = "CHILD";
             st_clr = 0xFF888888;
             break;
         }
@@ -116,16 +125,8 @@ int main() {
         return 1;
     qk_set_proc_name(-1, "procman");
     message_t msg;
-    msg.type = MSG_WIN_CREATE;
-    msg.data1 = WIN_W;
-    msg.data2 = WIN_H;
-    strncpy((char *)msg.payload, "Task Manager", 64);
-    qk_sys_ipc_send(comp_pid, &msg);
-    while (1) {
-        qk_ipc_recv(&msg);
-        if (msg.type == MSG_WIN_CREATED)
-            break;
-    }
+    if (qk_win_create(comp_pid, WIN_W, WIN_H, "Task Manager") < 0)
+        return 1;
     while (1) {
         while (qk_ipc_recv_nb(&msg) == 0) {
             if (msg.type == MSG_MOUSE_EVENT && msg.data1 == EVENT_MOUSE_DOWN) {

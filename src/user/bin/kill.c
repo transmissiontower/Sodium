@@ -17,8 +17,9 @@ void command_main(const char *args) {
     }
     while (*p >= '0' && *p <= '9')
         pid = pid * 10 + (*p++ - '0');
-    if (pid > 0)
-        qk_signal_send(pid, sig);
-    else
+    if (pid > 0) {
+        if (qk_signal_send(pid, sig) != 0)
+            tty_print("kill: unsupported signal or target cannot be killed.\n");
+    } else
         tty_print("kill: invalid pid.\n");
 }

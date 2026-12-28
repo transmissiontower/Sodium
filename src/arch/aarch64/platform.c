@@ -6,14 +6,16 @@
 #include "kernel/mm/memory.h"
 #include "kernel/lib/util.h"
 #include "drivers/virtio/virtio_rng.h"
+#include "arch/aarch64/fdt_mem.h"
 
 extern uint32_t _kernel_end;
 
 extern uint8_t _mod_storage_server_start[], _mod_storage_server_end[];
 extern uint8_t _mod_input_server_start[], _mod_input_server_end[];
 extern uint8_t _mod_time_server_start[], _mod_time_server_end[];
-extern uint8_t _mod_comp_start[], _mod_comp_end[];
-extern uint8_t _mod_logo_start[], _mod_logo_end[];
+extern uint8_t _mod_display_start[], _mod_display_end[];
+extern uint8_t _mod_wm_start[], _mod_wm_end[];
+extern uint8_t _mod_shell_start[], _mod_shell_end[];
 extern uint8_t _mod_terminal_start[], _mod_terminal_end[];
 extern uint8_t _mod_ttysh_start[], _mod_ttysh_end[];
 extern uint8_t _mod_init_start[], _mod_init_end[];
@@ -24,30 +26,40 @@ void arm_install_vectors(void);
 
 #define FB_SIZE (ARM_FB_WIDTH * ARM_FB_HEIGHT * (ARM_FB_BPP / 8))
 
-static boot_info_t boot_info;
-#define MAX_BOOT_MODULES 12
-static boot_module_t boot_modules[MAX_BOOT_MODULES];
-static char module_command_lines[MAX_BOOT_MODULES][128];
+uint32_t arm_ram_size = ARM_RAM_SIZE;
 
-static int add_module(int idx, uint8_t *start, uint8_t *end, const char *cmdline) {
-    if (start == end)
-        return idx;
-    uint32_t phys_start = (uint32_t)(uintptr_t)start - 0xC0000000 + ARM_PHYS_OFFSET;
-    uint32_t phys_end = (uint32_t)(uintptr_t)end - 0xC0000000 + ARM_PHYS_OFFSET;
-    boot_modules[idx].start = phys_start;
-    boot_modules[idx].end = phys_end;
-    int len = 0;
-    while (cmdline[len] && len < 126) {
-        module_command_lines[idx][len] = cmdline[len];
-        len++;
+static boot_info_t boot_info;
+static const boot_module_t boot_modules[] = {
+    {"storage_server", _mod_storage_server_start, _mod_storage_server_end, 0},
+    {"input_server", _mod_input_server_start, _mod_input_server_end, 2},
+    {"time_server", _mod_time_server_start, _mod_time_server_end, -1},
+    {"display_server", _mod_display_start, _mod_display_end, 1},
+    {"window_manager", _mod_wm_start, _mod_wm_end, 5},
+    {"desktop_shell", _mod_shell_start, _mod_shell_end, 6},
+    {"ttysh", _mod_ttysh_start, _mod_ttysh_end, 3},
+    {"terminal", _mod_terminal_start, _mod_terminal_end, 4},
+    {"init", _mod_init_start, _mod_init_end, -1},
+};
+
+static void detect_ram_size(uint64_t dtb_phys) {
+    uint64_t map_end = (uint64_t)ARM_PHYS_OFFSET + ARM_RAM_SIZE;
+    if (dtb_phys >= ARM_PHYS_OFFSET && dtb_phys <= map_end - 64) {
+        const uint8_t *fdt = (const uint8_t *)arm_ram_virt(dtb_phys);
+        uint64_t size = fdt_find_ram_size(fdt, (uint32_t)(map_end - dtb_phys), ARM_PHYS_OFFSET);
+        if (size >= (16u << 20)) {
+            arm_ram_size = size < ARM_RAM_SIZE ? (uint32_t)size & ~0xFFFU : ARM_RAM_SIZE;
+            return;
+        }
     }
-    module_command_lines[idx][len] = 0;
-    boot_modules[idx].command_line = (uint32_t)(uintptr_t)module_command_lines[idx];
-    return idx + 1;
+    arm_uart_puts("FATAL: missing RAM description in boot device tree\n");
+    for (;;)
+        arm_wfi();
 }
 
-void platform_init(void) {
+void platform_init(uint64_t dtb_phys) {
     arm_uart_puts("Sodium ARM: platform_init (virt machine)\n");
+
+    detect_ram_size(dtb_phys);
 
     arm_install_vectors();
     arm_uart_puts("  Vectors installed\n");
@@ -55,34 +67,28 @@ void platform_init(void) {
     arm_gic_init();
     arm_uart_puts("  GIC initialized\n");
 
-    uint32_t kernel_end_phys = (uint32_t)(uintptr_t)&_kernel_end - 0xC0000000 + ARM_PHYS_OFFSET;
+    uint32_t kernel_end_phys = arm_kernel_image_phys(&_kernel_end);
     uint32_t fb_phys = (kernel_end_phys + 0xFFFFF) & ~0xFFFFF;
     uint32_t phys_alloc_start = fb_phys + ((FB_SIZE + 0xFFF) & ~0xFFF);
 
     memset(&boot_info, 0, sizeof(boot_info));
-    boot_info.ram_size = ARM_RAM_SIZE;
+    boot_info.ram_size = arm_ram_size;
     boot_info.framebuffer_addr = fb_phys;
     boot_info.framebuffer_width = ARM_FB_WIDTH;
     boot_info.framebuffer_height = ARM_FB_HEIGHT;
     boot_info.framebuffer_bpp = ARM_FB_BPP;
     boot_info.framebuffer_pitch = ARM_FB_WIDTH * (ARM_FB_BPP / 8);
 
-    int n = 0;
-    n = add_module(n, _mod_storage_server_start, _mod_storage_server_end,
-                   "storage_server role=service");
-    n = add_module(n, _mod_input_server_start, _mod_input_server_end,
-                   "input_server role=service");
-    n = add_module(n, _mod_time_server_start, _mod_time_server_end, "time_server role=service");
-    n = add_module(n, _mod_comp_start, _mod_comp_end, "comp role=service");
-    n = add_module(n, _mod_logo_start, _mod_logo_end, "type=logo");
-    n = add_module(n, _mod_ttysh_start, _mod_ttysh_end, "ttysh");
-    n = add_module(n, _mod_terminal_start, _mod_terminal_end, "terminal");
-    n = add_module(n, _mod_init_start, _mod_init_end, "init");
-
-    boot_info.module_count = n;
-    boot_info.modules_addr = (uint32_t)(uintptr_t)boot_modules;
+    boot_info.module_count = sizeof(boot_modules) / sizeof(boot_modules[0]);
+    boot_info.modules = boot_modules;
 
     phys_alloc_start = (phys_alloc_start + 0xFFF) & ~0xFFF;
+
+    if ((uint64_t)phys_alloc_start + ARM_MIN_FREE_AFTER_BOOT > (uint64_t)ARM_PHYS_OFFSET + arm_ram_size) {
+        arm_uart_puts("FATAL: not enough RAM for kernel + framebuffer + heap, increase -m\n");
+        for (;;)
+            arm_wfi();
+    }
 
     arm_uart_puts("  Initializing virtio-gpu\n");
     virtio_gpu_init(fb_phys);

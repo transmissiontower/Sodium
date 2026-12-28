@@ -15,15 +15,17 @@
 #define COL_SEL_BG 0xFF264F78u
 
 static const uint32_t ansi_pal[16] = {
-    0xFFAAAAAAu, 0xFF555555u, 0xFFCC6666u, 0xFF88AA88u, 0xFFCCAA66u, 0xFF7799AAu,
+    0xFFAAAAAAu, 0xFF969696u, 0xFFCC6666u, 0xFF88AA88u, 0xFFCCAA66u, 0xFF7799AAu,
     0xFF88AABBu, 0xFFCCCCCCu, 0xFFAA5555u, 0xFF99BB99u, 0xFFDDBB88u, 0xFF88AABBu,
     0xFF99BBCCu, 0xFFFFFFFFu, 0xFF666666u, 0xFFCCCCCCu,
 };
 
 #define MAX_COLS 256
 #define MAX_LINES 800
-#define PAD_X 10
-#define PAD_Y 4
+#define PAD_X 12
+#define PAD_Y 10
+#define ROW_HEIGHT 18
+static FontStyle terminal_font = {.size = 16};
 
 static char lbuf[MAX_LINES][MAX_COLS];
 static uint8_t lcol[MAX_LINES][MAX_COLS];
@@ -222,13 +224,13 @@ static uint32_t *gfx = 0;
 static int gfx_w = 0;
 static int gfx_h = 0;
 static int win_id = -1;
-static int cell_h = 16;
+
 static int vis_rows = 20;
 static int output_rows = 19;
 
 static int max_scroll_up(void) {
     int retained = ltotal < MAX_LINES ? ltotal : MAX_LINES;
-    return retained > 0 ? retained - 1 : 0;
+    return retained > output_rows ? retained - output_rows : 0;
 }
 
 static void clamp_scroll_up(void) {
@@ -240,37 +242,7 @@ static void clamp_scroll_up(void) {
 static int sel_line0 = -1, sel_col0 = 0;
 static int sel_line1 = -1, sel_col1 = 0;
 static bool term_sel = false;
-static int vis_map[128];
-static int vis_map_n = 0;
-
-static void clip_set(const char *text, int len) {
-    message_t m;
-    memset(&m, 0, sizeof(m));
-    m.type = MSG_CLIP_SET;
-    if (len > 4095)
-        len = 4095;
-    m.data1 = (uint32_t)len;
-    memcpy(m.payload, text, len);
-    qk_sys_ipc_send(comp_pid, &m);
-}
-static int clip_get(char *out, int max) {
-    message_t m, r;
-    memset(&m, 0, sizeof(m));
-    m.type = MSG_CLIP_GET;
-    qk_sys_ipc_send(comp_pid, &m);
-    while (1) {
-        qk_ipc_recv(&r);
-        if (r.type == MSG_CLIP_DATA)
-            break;
-    }
-    int len = (int)r.data1;
-    if (len > max - 1)
-        len = max - 1;
-    if (len > 0)
-        memcpy(out, r.payload, len);
-    out[len] = 0;
-    return len;
-}
+static int first_visible_line, visible_lines;
 
 static void sel_cols_for_line(int line, int len, int *c0, int *c1) {
     *c0 = -1;
@@ -307,21 +279,21 @@ static void sel_cols_for_line(int line, int len, int *c0, int *c1) {
 }
 
 static void term_xy_to_lc(int mx, int my, int *out_line, int *out_col) {
-    int step = 20, panel_h = 30;
-    int input_y = gfx_h - panel_h;
     *out_line = -1;
     *out_col = 0;
 
-    int row_from_bot = (input_y - my - 15) / step;
-    if (row_from_bot < 0 || row_from_bot >= vis_map_n)
+    if (my < PAD_Y)
         return;
-    int line = vis_map[row_from_bot];
+    int row = (my - PAD_Y) / ROW_HEIGHT;
+    if (row >= visible_lines)
+        return;
+    int line = first_visible_line + row;
     *out_line = line;
     int idx = lbuf_idx(line);
     int len = strlen(lbuf[idx]);
     int px = PAD_X;
     for (int c = 0; c < len; c++) {
-        int cw = get_char_width(lbuf[idx][c]);
+        int cw = get_codepoint_width_styled((uint8_t)lbuf[idx][c], terminal_font);
         if (mx < px + cw / 2) {
             *out_col = c;
             return;
@@ -356,10 +328,10 @@ static void fill_rect(int x, int y, int w, int h, uint32_t c) {
 }
 
 static int draw_colored_line(int x, int y, const char *str, const uint8_t *cols, int len) {
-    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
     for (int i = 0; i < len && str[i]; i++) {
         uint32_t color = ansi_pal[cols[i] & 0xF];
-        x = draw_codepoint_vector(&ctx, x, y, (uint8_t)str[i], color);
+        x = draw_codepoint_styled(&ctx, x, y, (uint8_t)str[i], color, terminal_font);
     }
     return x;
 }
@@ -370,63 +342,46 @@ static void term_render(void) {
 
     fill_rect(0, 0, gfx_w, gfx_h, COL_BG);
 
-    int step = 20;
-    int panel_h = 30;
-    int input_y = gfx_h - panel_h;
-    int max_out = (input_y - PAD_Y) / step;
+    int max_out = (gfx_h - 2 * PAD_Y) / ROW_HEIGHT - 1;
     if (max_out < 1)
         max_out = 1;
     output_rows = max_out;
+    clamp_scroll_up();
     vis_rows = max_out + 1;
 
-    fill_rect(0, input_y, gfx_w, panel_h, 0xFF252525u);
-    {
-        int ty = input_y + (panel_h - cell_h) / 2 + 14;
-        int x = draw_colored_line(PAD_X, ty, lcur, lcur_col, lcur_len);
-        int cw = get_char_width('M');
-        if (cw < 2)
-            cw = 8;
-        fill_rect(x, ty - 14, cw, cell_h, COL_CURSOR);
-    }
-
-    vis_map_n = 0;
-    int row = 0;
-    for (int i = ltotal - 1 - scroll_up; i >= 0 && row < max_out; i--) {
-        if (ltotal - i > MAX_LINES)
-            break;
+    int end = ltotal - scroll_up;
+    int retained = ltotal < MAX_LINES ? ltotal : MAX_LINES;
+    visible_lines = retained < max_out ? retained : max_out;
+    first_visible_line = end - visible_lines;
+    int y = PAD_Y + 14;
+    for (int i = first_visible_line; i < end; ++i) {
         int idx = lbuf_idx(i);
         int len = strlen(lbuf[idx]);
-        if (len == 0)
-            continue;
-        int y = input_y - (row + 1) * step;
-        if (y < PAD_Y)
-            break;
-        if (row < 128)
-            vis_map[row] = i;
         int c0, c1;
         sel_cols_for_line(i, len, &c0, &c1);
         if (c0 >= 0) {
-            gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w};
+            gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
             int x = PAD_X;
             for (int ci = 0; ci < len && lbuf[idx][ci]; ci++) {
-                int cw = get_char_width(lbuf[idx][ci]);
+                int cw = get_codepoint_width_styled((uint8_t)lbuf[idx][ci], terminal_font);
                 if (ci >= c0 && ci < c1)
-                    fill_rect(x, y - 14, cw, cell_h, COL_SEL_BG);
+                    fill_rect(x, y - 12, cw, terminal_font.size, COL_SEL_BG);
                 uint32_t color = ansi_pal[lcol[idx][ci] & 0xF];
-                x = draw_codepoint_vector(&ctx, x, y, (uint8_t)lbuf[idx][ci], color);
+                x = draw_codepoint_styled(&ctx, x, y, (uint8_t)lbuf[idx][ci], color, terminal_font);
             }
         } else {
             draw_colored_line(PAD_X, y, lbuf[idx], lcol[idx], len);
         }
-        row++;
+        y += ROW_HEIGHT;
     }
-    vis_map_n = row;
+    if (!scroll_up) {
+        int x = draw_colored_line(PAD_X, y, lcur, lcur_col, lcur_len);
+        fill_rect(x, y - 10, 1, 12, COL_CURSOR);
+    }
 
-    /* Keep the scroll position visible even when the wheel or Page keys are used. */
     int track_top = PAD_Y;
-    int track_bottom = input_y - 2;
+    int track_bottom = gfx_h - PAD_Y;
     int track_h = track_bottom - track_top;
-    int retained = ltotal < MAX_LINES ? ltotal : MAX_LINES;
     if (track_h > 8 && retained > max_out) {
         int thumb_h = track_h * max_out / retained;
         if (thumb_h < 8) thumb_h = 8;
@@ -448,154 +403,25 @@ static int attach_ttysh_service(void) {
     message_t attach;
     memset(&attach, 0, sizeof(attach));
     attach.type = MSG_TERM_ATTACH;
-    attach.data1 = (uint32_t)qk_getpid();
     return qk_sys_ipc_send(shell_pid, &attach) == 0 ? shell_pid : -1;
 }
 
-static void term_paste_to_ttysh(int tpid, const char *text, int len) {
-    static const uint8_t asc[26] = {0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17,
-                                    0x24, 0x25, 0x26, 0x32, 0x31, 0x18, 0x19, 0x10, 0x13,
-                                    0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C};
-
-    static const uint8_t dsc[10] = {0x0B, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A};
-    for (int i = 0; i < len; i++) {
-        char c = text[i];
-        uint8_t sc = 0;
-        uint32_t mods = 0;
-        if (c >= 'a' && c <= 'z') {
-            sc = asc[c - 'a'];
-        } else if (c >= 'A' && c <= 'Z') {
-            sc = asc[c - 'A'];
-            mods = 0x01;
-        } else if (c >= '0' && c <= '9') {
-            sc = dsc[c - '0'];
-        } else if (c == ' ')
-            sc = 0x39;
-        else if (c == '\n')
-            sc = 0x1C;
-        else if (c == '-')
-            sc = 0x0C;
-        else if (c == '=')
-            sc = 0x0D;
-        else if (c == '[')
-            sc = 0x1A;
-        else if (c == ']')
-            sc = 0x1B;
-        else if (c == ';')
-            sc = 0x27;
-        else if (c == '\'')
-            sc = 0x28;
-        else if (c == '`')
-            sc = 0x29;
-        else if (c == '\\')
-            sc = 0x2B;
-        else if (c == ',')
-            sc = 0x33;
-        else if (c == '.')
-            sc = 0x34;
-        else if (c == '/')
-            sc = 0x35;
-        else if (c == '\t')
-            sc = 0x0F;
-        else if (c == '_') {
-            sc = 0x0C;
-            mods = 0x01;
-        } else if (c == '+') {
-            sc = 0x0D;
-            mods = 0x01;
-        } else if (c == '{') {
-            sc = 0x1A;
-            mods = 0x01;
-        } else if (c == '}') {
-            sc = 0x1B;
-            mods = 0x01;
-        } else if (c == ':') {
-            sc = 0x27;
-            mods = 0x01;
-        } else if (c == '"') {
-            sc = 0x28;
-            mods = 0x01;
-        } else if (c == '~') {
-            sc = 0x29;
-            mods = 0x01;
-        } else if (c == '|') {
-            sc = 0x2B;
-            mods = 0x01;
-        } else if (c == '<') {
-            sc = 0x33;
-            mods = 0x01;
-        } else if (c == '>') {
-            sc = 0x34;
-            mods = 0x01;
-        } else if (c == '?') {
-            sc = 0x35;
-            mods = 0x01;
-        } else if (c == '!') {
-            sc = 0x02;
-            mods = 0x01;
-        } else if (c == '@') {
-            sc = 0x03;
-            mods = 0x01;
-        } else if (c == '#') {
-            sc = 0x04;
-            mods = 0x01;
-        } else if (c == '$') {
-            sc = 0x05;
-            mods = 0x01;
-        } else if (c == '%') {
-            sc = 0x06;
-            mods = 0x01;
-        } else if (c == '^') {
-            sc = 0x07;
-            mods = 0x01;
-        } else if (c == '&') {
-            sc = 0x08;
-            mods = 0x01;
-        } else if (c == '*') {
-            sc = 0x09;
-            mods = 0x01;
-        } else if (c == '(') {
-            sc = 0x0A;
-            mods = 0x01;
-        } else if (c == ')') {
-            sc = 0x0B;
-            mods = 0x01;
-        } else
-            continue;
-        message_t km;
-        memset(&km, 0, sizeof(km));
-        km.type = MSG_KEY_EVENT;
-        km.data1 = (uint32_t)sc;
-        km.data2 = mods;
-        qk_sys_ipc_send(tpid, &km);
-    }
-}
-
 int main(void) {
-    comp_pid = qk_get_server_pid(QK_SERVER_COMPOSITOR);
+    comp_pid = qk_get_server_pid(QK_SERVER_DISPLAY);
     if (comp_pid < 0)
         return 1;
 
-    font_atlas_load_from_disk("/SYS/DAT/JETBRAI.TTF");
-
-    cell_h = get_font_height();
-    if (cell_h < 8 || cell_h > 30)
-        cell_h = 18;
-
     message_t msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.type = MSG_WIN_CREATE;
-    msg.data1 = 800;
-    msg.data2 = 520;
-    strncpy((char *)msg.payload, "Terminal", 63);
-    qk_sys_ipc_send(comp_pid, &msg);
-    while (1) {
-        qk_ipc_recv(&msg);
-        if (msg.type == MSG_WIN_CREATED)
-            break;
-    }
-    win_id = (int)msg.data1;
+    win_id = qk_win_create_with_flags(comp_pid, 700, 450, "Entitty", WIN_PLACE_RIGHT);
+    if (win_id < 0)
+        return 1;
+
+    terminal_font.face = font_face_load("/SYS/DAT/JETBRAI.TTF");
+    if (!terminal_font.face)
+        return 1;
+
     gfx = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
+    if (!gfx) return 1;
 
     qk_set_proc_name(-1, "terminal");
 
@@ -613,13 +439,19 @@ int main(void) {
     while (1) {
         qk_ipc_recv(&msg);
 
+        if (msg.sender_pid == ttysh_pid && msg.type == MSG_WIN_SET_CAPTION) {
+            msg.data1 = win_id;
+            qk_sys_ipc_send(comp_pid, &msg);
+            continue;
+        }
         if (msg.sender_pid == ttysh_pid && msg.type == MSG_WIN_PRINT) {
             uint32_t len = msg.data1;
             if (len > sizeof(msg.payload)) len = sizeof(msg.payload);
             if (len) {
                 for (uint32_t i = 0; i < len; i++) term_put((char)msg.payload[i]);
             } else {
-                term_put_str((const char *)msg.payload);
+                for (uint32_t i = 0; i < sizeof(msg.payload) && msg.payload[i]; ++i)
+                    term_put((char)msg.payload[i]);
             }
             scroll_up = 0;
             sel_line0 = -1;
@@ -635,7 +467,7 @@ int main(void) {
             continue;
         }
 
-        if (msg.type == MSG_WIN_RESIZED) {
+        if (msg.sender_pid == comp_pid && msg.type == MSG_WIN_RESIZED) {
             uint32_t *ng = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
             if (ng)
                 gfx = ng;
@@ -643,7 +475,7 @@ int main(void) {
             continue;
         }
 
-        if (msg.type == MSG_MOUSE_EVENT) {
+        if (msg.sender_pid == comp_pid && msg.type == MSG_MOUSE_EVENT) {
             Event *ev = (Event *)msg.payload;
             int mx = ev->x, my = ev->y - TITLE_BAR_HEIGHT;
             if (ev->type == EVENT_MOUSE_SCROLL) {
@@ -674,97 +506,23 @@ int main(void) {
             continue;
         }
 
-        if (msg.type != MSG_KEY_EVENT)
+        if (msg.sender_pid != comp_pid || msg.type != MSG_KEY_EVENT)
             continue;
 
-        uint32_t raw = msg.data1;
-        bool is_rel = (raw & 0x80) != 0;
-        uint8_t code = (uint8_t)(raw & 0x7F);
-        bool ext = (raw & 0x100) != 0;
-
-        static int awaiting_ext = 0;
-        static bool ctrl_held = false;
-        if (code == 0x1D) {
-            ctrl_held = !is_rel;
-        }
-        if (!ext && code == 0x00) {
-            awaiting_ext = 1;
+        if (((Event *)msg.payload)->type != EVENT_KEY_PRESS)
             continue;
-        }
-        if (is_rel) {
-            awaiting_ext = 0;
-            continue;
-        }
+        uint32_t code = msg.data1;
 
-        if (awaiting_ext || ext) {
-            awaiting_ext = 0;
-            if (code == 0x49) {
-                scroll_up += vis_rows / 2;
-                clamp_scroll_up();
-                term_render();
-            } else if (code == 0x51) {
-                scroll_up -= vis_rows / 2;
-                clamp_scroll_up();
-                term_render();
-            } else if (ttysh_pid > 0) {
-                qk_sys_ipc_send(ttysh_pid, &msg);
-            }
-            continue;
-        }
-
-        if (code == 0x49) {
+        if (code == KEY_PAGEUP) {
             scroll_up += vis_rows / 2;
             clamp_scroll_up();
             term_render();
             continue;
         }
-        if (code == 0x51) {
+        if (code == KEY_PAGEDOWN) {
             scroll_up -= vis_rows / 2;
             clamp_scroll_up();
             term_render();
-            continue;
-        }
-
-        if (ctrl_held && code == 0x2E && sel_line0 >= 0 &&
-            !(sel_line0 == sel_line1 && sel_col0 == sel_col1)) {
-            int a_line, a_col, b_line, b_col;
-            if (sel_line0 < sel_line1 || (sel_line0 == sel_line1 && sel_col0 <= sel_col1)) {
-                a_line = sel_line0;
-                a_col = sel_col0;
-                b_line = sel_line1;
-                b_col = sel_col1;
-            } else {
-                a_line = sel_line1;
-                a_col = sel_col1;
-                b_line = sel_line0;
-                b_col = sel_col0;
-            }
-            char cbuf[4096];
-            int clen = 0;
-            for (int li = a_line; li <= b_line && clen < 4094; li++) {
-                int idx = lbuf_idx(li);
-                int len = strlen(lbuf[idx]);
-                int c0 = (li == a_line) ? a_col : 0;
-                int c1 = (li == b_line) ? b_col : len;
-                if (c1 > len)
-                    c1 = len;
-                for (int ci = c0; ci < c1 && clen < 4094; ci++)
-                    cbuf[clen++] = lbuf[idx][ci];
-                if (li < b_line && clen < 4094)
-                    cbuf[clen++] = '\n';
-            }
-            cbuf[clen] = 0;
-            clip_set(cbuf, clen);
-            sel_line0 = -1;
-            term_render();
-            continue;
-        }
-
-        if (ctrl_held && code == 0x2F && ttysh_pid > 0) {
-            char cbuf[4096];
-            int clen = clip_get(cbuf, sizeof(cbuf));
-            if (clen > 0)
-                term_paste_to_ttysh(ttysh_pid, cbuf, clen);
             continue;
         }
 

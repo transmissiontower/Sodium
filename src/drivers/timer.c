@@ -1,10 +1,8 @@
 #include "drivers/timer.h"
 #include "arch/aarch64/platform.h"
 #include "stdint.h"
-#include "kernel/lib/util.h"
 #include "kernel/core/tick.h"
-void on_arm_timer_irq(struct InterruptRegisters *regs) {
-    (void)regs;
+static void on_arm_timer_irq(void) {
     extern void arm_timer_clear_irq(void);
     arm_timer_clear_irq();
     tick_handler();

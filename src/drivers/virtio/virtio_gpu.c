@@ -135,11 +135,6 @@ static uint16_t vq_last_used;
 static uint32_t gpu_base;
 static uint32_t gpu_version;
 
-static uint32_t saved_fb_phys;
-
-static inline uint32_t va_to_pa(void *va) {
-    return (uint32_t)(uintptr_t)va - 0xC0000000 + 0x40000000;
-}
 
 static void vq_init(void) {
     for (int i = 0; i < QUEUE_SIZE; i++) {
@@ -170,14 +165,14 @@ static void free_desc(uint16_t idx) {
 
 static volatile int gpu_cmd_lock = 0;
 static int gpu_init_done = 0;
+static int gpu_failed = 0;
 
-static void gpu_poll_completion(void) {
+static int gpu_poll_completion(void) {
     for (volatile int j = 0; j < 10000000; j++) {
         asm volatile("dc ivac, %0" ::"r"((uint64_t)(uintptr_t)&vq_used->idx) : "memory");
         arm_dmb();
         if (vq_used->idx != vq_last_used) {
-            vq_last_used++;
-            return;
+            return 0;
         }
     }
     for (int i = 0; i < 60; i++) {
@@ -188,31 +183,26 @@ static void gpu_poll_completion(void) {
             asm volatile("dc ivac, %0" ::"r"((uint64_t)(uintptr_t)&vq_used->idx) : "memory");
             arm_dmb();
             if (vq_used->idx != vq_last_used) {
-                vq_last_used++;
-                return;
+                return 0;
             }
         }
     }
     arm_uart_puts("virtio-gpu: cmd timeout\n");
+    return -1;
 }
 
-static void virtio_gpu_send_cmd(void *req, uint32_t req_len, void *rsp, uint32_t rsp_len) {
-    uint64_t saved = arm_irq_save();
-
-    if (__atomic_exchange_n(&gpu_cmd_lock, 1, __ATOMIC_ACQUIRE)) {
-        arm_irq_restore(saved);
-        return;
-    }
-
+static int virtio_gpu_send_cmd(void *req, uint32_t req_len, void *rsp, uint32_t rsp_len,
+                               uint32_t expected) {
+    if (gpu_failed || !vq_avail || !vq_used) return -1;
     uint16_t d0 = alloc_desc();
     uint16_t d1 = alloc_desc();
 
-    vq_desc[d0].addr = (uint64_t)va_to_pa(req);
+    vq_desc[d0].addr = (uint64_t)arm_kernel_image_phys(req);
     vq_desc[d0].len = req_len;
     vq_desc[d0].flags = VIRTQ_DESC_F_NEXT;
     vq_desc[d0].next = d1;
 
-    vq_desc[d1].addr = (uint64_t)va_to_pa(rsp);
+    vq_desc[d1].addr = (uint64_t)arm_kernel_image_phys(rsp);
     vq_desc[d1].len = rsp_len;
     vq_desc[d1].flags = VIRTQ_DESC_F_WRITE;
     vq_desc[d1].next = 0;
@@ -220,12 +210,8 @@ static void virtio_gpu_send_cmd(void *req, uint32_t req_len, void *rsp, uint32_t
     for (uint32_t off = 0; off < req_len; off += 64)
         asm volatile("dc cvac, %0" ::"r"((uint64_t)(uintptr_t)req + off) : "memory");
 
-    if (!vq_avail || !vq_used) {
-        arm_uart_puts("virtio-gpu: BUG vq_avail/used NULL\n");
-        free_desc(d0);
-        free_desc(d1);
-        return;
-    }
+    for (uint32_t off = 0; off < rsp_len; off += 64)
+        asm volatile("dc civac, %0" ::"r"((uint64_t)(uintptr_t)rsp + off) : "memory");
     uint16_t avail_idx = vq_avail->idx;
     vq_avail->ring[avail_idx % QUEUE_SIZE] = d0;
 
@@ -243,17 +229,25 @@ static void virtio_gpu_send_cmd(void *req, uint32_t req_len, void *rsp, uint32_t
 
     mmio_write32(gpu_base + VIRTIO_MMIO_QUEUE_NOTIFY, 0);
 
-    if (!gpu_init_done) {
-        gpu_poll_completion();
-    } else {
-        gpu_poll_completion();
+    if (gpu_poll_completion() != 0) {
+        gpu_failed = 1;
+        return -1;
     }
-
+    volatile struct virtq_used_elem *used = &vq_used->ring[vq_last_used % QUEUE_SIZE];
+    asm volatile("dc ivac, %0" ::"r"((uint64_t)(uintptr_t)used) : "memory");
+    arm_dsb();
+    if (used->id != d0 || used->len < sizeof(struct virtio_gpu_ctrl_hdr) ||
+        used->len > rsp_len) {
+        gpu_failed = 1;
+        return -1;
+    }
+    vq_last_used++;
+    for (uint32_t off = 0; off < rsp_len; off += 64)
+        asm volatile("dc ivac, %0" ::"r"((uint64_t)(uintptr_t)rsp + off) : "memory");
+    arm_dsb();
     free_desc(d0);
     free_desc(d1);
-
-    __atomic_store_n(&gpu_cmd_lock, 0, __ATOMIC_RELEASE);
-    arm_irq_restore(saved);
+    return ((struct virtio_gpu_ctrl_hdr *)rsp)->type == expected ? 0 : -1;
 }
 
 static int virtio_dev_init(uint32_t base, uint32_t version) {
@@ -289,9 +283,9 @@ static int virtio_dev_init(uint32_t base, uint32_t version) {
 
     vq_init();
 
-    uint32_t desc_pa = va_to_pa((void *)vq_desc);
-    uint32_t avail_pa = va_to_pa((void *)vq_avail_buf);
-    uint32_t used_pa = va_to_pa((void *)vq_used_buf);
+    uint32_t desc_pa = arm_kernel_image_phys((void *)vq_desc);
+    uint32_t avail_pa = arm_kernel_image_phys((void *)vq_avail_buf);
+    uint32_t used_pa = arm_kernel_image_phys((void *)vq_used_buf);
 
     if (version == 2) {
         mmio_write32(base + VIRTIO_MMIO_QUEUE_DESC_LOW, desc_pa);
@@ -326,7 +320,7 @@ static int virtio_dev_init(uint32_t base, uint32_t version) {
     return 0;
 }
 
-static void gpu_get_display_info(void) {
+static int gpu_get_display_info(void) {
     struct virtio_gpu_ctrl_hdr *req = (struct virtio_gpu_ctrl_hdr *)cmd_buf;
     memset(req, 0, sizeof(*req));
     req->type = VIRTIO_GPU_CMD_GET_DISPLAY_INFO;
@@ -334,10 +328,10 @@ static void gpu_get_display_info(void) {
     struct virtio_gpu_resp_display_info *rsp = (struct virtio_gpu_resp_display_info *)rsp_buf;
     memset(rsp, 0, sizeof(*rsp));
 
-    virtio_gpu_send_cmd(req, sizeof(*req), rsp, sizeof(*rsp));
+    return virtio_gpu_send_cmd(req, sizeof(*req), rsp, sizeof(*rsp), VIRTIO_GPU_RESP_OK_DISPLAY_INFO);
 }
 
-static void gpu_resource_create_2d(void) {
+static int gpu_resource_create_2d(void) {
     struct virtio_gpu_resource_create_2d *req = (struct virtio_gpu_resource_create_2d *)cmd_buf;
     memset(req, 0, sizeof(*req));
     req->hdr.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_2D;
@@ -349,10 +343,10 @@ static void gpu_resource_create_2d(void) {
     struct virtio_gpu_ctrl_hdr *rsp = (struct virtio_gpu_ctrl_hdr *)rsp_buf;
     memset(rsp, 0, sizeof(*rsp));
 
-    virtio_gpu_send_cmd(req, sizeof(*req), rsp, sizeof(*rsp));
+    return virtio_gpu_send_cmd(req, sizeof(*req), rsp, sizeof(*rsp), VIRTIO_GPU_RESP_OK_NODATA);
 }
 
-static void gpu_resource_attach_backing(uint32_t fb_phys) {
+static int gpu_resource_attach_backing(uint32_t fb_phys) {
     memset(cmd_buf, 0, sizeof(cmd_buf));
     struct virtio_gpu_resource_attach_backing *req =
         (struct virtio_gpu_resource_attach_backing *)cmd_buf;
@@ -368,10 +362,11 @@ static void gpu_resource_attach_backing(uint32_t fb_phys) {
     struct virtio_gpu_ctrl_hdr *rsp = (struct virtio_gpu_ctrl_hdr *)rsp_buf;
     memset(rsp, 0, sizeof(*rsp));
 
-    virtio_gpu_send_cmd(req, sizeof(*req) + sizeof(*entry), rsp, sizeof(*rsp));
+    return virtio_gpu_send_cmd(req, sizeof(*req) + sizeof(*entry), rsp, sizeof(*rsp),
+                               VIRTIO_GPU_RESP_OK_NODATA);
 }
 
-static void gpu_set_scanout(void) {
+static int gpu_set_scanout(void) {
     struct virtio_gpu_set_scanout *req = (struct virtio_gpu_set_scanout *)cmd_buf;
     memset(req, 0, sizeof(*req));
     req->hdr.type = VIRTIO_GPU_CMD_SET_SCANOUT;
@@ -385,10 +380,10 @@ static void gpu_set_scanout(void) {
     struct virtio_gpu_ctrl_hdr *rsp = (struct virtio_gpu_ctrl_hdr *)rsp_buf;
     memset(rsp, 0, sizeof(*rsp));
 
-    virtio_gpu_send_cmd(req, sizeof(*req), rsp, sizeof(*rsp));
+    return virtio_gpu_send_cmd(req, sizeof(*req), rsp, sizeof(*rsp), VIRTIO_GPU_RESP_OK_NODATA);
 }
 
-static void gpu_transfer_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+static int gpu_transfer_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     struct virtio_gpu_transfer_to_host_2d *req = (struct virtio_gpu_transfer_to_host_2d *)cmd_buf;
     memset(req, 0, sizeof(*req));
     req->hdr.type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
@@ -402,10 +397,10 @@ static void gpu_transfer_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     struct virtio_gpu_ctrl_hdr *rsp = (struct virtio_gpu_ctrl_hdr *)rsp_buf;
     memset(rsp, 0, sizeof(*rsp));
 
-    virtio_gpu_send_cmd(req, sizeof(*req), rsp, sizeof(*rsp));
+    return virtio_gpu_send_cmd(req, sizeof(*req), rsp, sizeof(*rsp), VIRTIO_GPU_RESP_OK_NODATA);
 }
 
-static void gpu_flush_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+static int gpu_flush_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     struct virtio_gpu_resource_flush *req = (struct virtio_gpu_resource_flush *)cmd_buf;
     memset(req, 0, sizeof(*req));
     req->hdr.type = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
@@ -418,15 +413,15 @@ static void gpu_flush_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     struct virtio_gpu_ctrl_hdr *rsp = (struct virtio_gpu_ctrl_hdr *)rsp_buf;
     memset(rsp, 0, sizeof(*rsp));
 
-    virtio_gpu_send_cmd(req, sizeof(*req), rsp, sizeof(*rsp));
+    return virtio_gpu_send_cmd(req, sizeof(*req), rsp, sizeof(*rsp), VIRTIO_GPU_RESP_OK_NODATA);
 }
 
-static void gpu_transfer_to_host_2d(void) {
-    gpu_transfer_rect(0, 0, ARM_FB_WIDTH, ARM_FB_HEIGHT);
+static int gpu_transfer_to_host_2d(void) {
+    return gpu_transfer_rect(0, 0, ARM_FB_WIDTH, ARM_FB_HEIGHT);
 }
 
-static void gpu_resource_flush(void) {
-    gpu_flush_rect(0, 0, ARM_FB_WIDTH, ARM_FB_HEIGHT);
+static int gpu_resource_flush(void) {
+    return gpu_flush_rect(0, 0, ARM_FB_WIDTH, ARM_FB_HEIGHT);
 }
 
 extern uint32_t *fb_ptr;
@@ -446,7 +441,8 @@ static void gpu_clean_fb_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
 }
 
 void virtio_gpu_init(uint32_t fb_phys) {
-    saved_fb_phys = fb_phys;
+    if (gpu_failed) return;
+    gpu_init_done = 0;
     gpu_base = 0;
 
     for (uint32_t i = 0; i < VIRTIO_MMIO_COUNT; i++) {
@@ -485,43 +481,45 @@ void virtio_gpu_init(uint32_t fb_phys) {
 
     arm_uart_puts("virtio-gpu: device initialised\n");
 
-    gpu_get_display_info();
+    if (gpu_get_display_info() != 0) return;
     arm_uart_puts("virtio-gpu: display info ok\n");
 
-    gpu_resource_create_2d();
+    if (gpu_resource_create_2d() != 0) return;
     arm_uart_puts("virtio-gpu: resource created\n");
 
-    gpu_resource_attach_backing(fb_phys);
+    if (gpu_resource_attach_backing(fb_phys) != 0) return;
     arm_uart_puts("virtio-gpu: backing attached\n");
 
-    gpu_set_scanout();
+    if (gpu_set_scanout() != 0) return;
     arm_uart_puts("virtio-gpu: scanout set\n");
 
-    gpu_transfer_to_host_2d();
-    gpu_resource_flush();
+    if (gpu_transfer_to_host_2d() != 0 || gpu_resource_flush() != 0) return;
     arm_uart_puts("virtio-gpu: initial flush done\n");
     gpu_init_done = 1;
 }
 
-void virtio_gpu_flush(void) {
-    if (gpu_base == 0)
-        return;
-
-    gpu_clean_fb_rect(0, 0, ARM_FB_WIDTH, ARM_FB_HEIGHT);
-    gpu_transfer_to_host_2d();
-    gpu_resource_flush();
+static int gpu_publish_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    uint64_t saved = arm_irq_save();
+    if (!gpu_init_done || gpu_failed || gpu_cmd_lock) {
+        arm_irq_restore(saved);
+        return -1;
+    }
+    gpu_cmd_lock = 1;
+    gpu_clean_fb_rect(x, y, w, h);
+    int result = gpu_transfer_rect(x, y, w, h);
+    if (result == 0) result = gpu_flush_rect(x, y, w, h);
+    gpu_cmd_lock = 0;
+    arm_irq_restore(saved);
+    return result;
 }
 
-void virtio_gpu_flush_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
-    if (gpu_base == 0)
-        return;
-    if (x >= ARM_FB_WIDTH || y >= ARM_FB_HEIGHT)
-        return;
-    if (x + w > ARM_FB_WIDTH)
-        w = ARM_FB_WIDTH - x;
-    if (y + h > ARM_FB_HEIGHT)
-        h = ARM_FB_HEIGHT - y;
-    gpu_clean_fb_rect(x, y, w, h);
-    gpu_transfer_rect(x, y, w, h);
-    gpu_flush_rect(x, y, w, h);
+int virtio_gpu_flush(void) {
+    return gpu_publish_rect(0, 0, ARM_FB_WIDTH, ARM_FB_HEIGHT);
+}
+
+int virtio_gpu_flush_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (x >= ARM_FB_WIDTH || y >= ARM_FB_HEIGHT || !w || !h) return -1;
+    if (w > ARM_FB_WIDTH - x) w = ARM_FB_WIDTH - x;
+    if (h > ARM_FB_HEIGHT - y) h = ARM_FB_HEIGHT - y;
+    return gpu_publish_rect(x, y, w, h);
 }

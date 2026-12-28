@@ -2,13 +2,25 @@
 #include "abi/ipc.h"
 #include "stdbool.h"
 #include "stdlib.h"
+#include "string.h"
 #include "user/libc/libapi.h"
-#include <string.h>
+static int send_directory_reply(int pid, message_t *reply) {
+    uint32_t started = qk_get_uptime();
+    for (;;) {
+        int status = qk_sys_ipc_send(pid, reply);
+        if (status != IPC_ERR_QUEUE_FULL) return status;
+        if ((uint32_t)(qk_get_uptime() - started) >= 5000) return -1;
+        qk_yield();
+    }
+}
+
 typedef struct {
     uint16_t bytes_per_sector;
     uint8_t sectors_per_cluster;
     uint16_t reserved_sectors;
     uint8_t fat_count;
+    uint8_t active_fat;
+    bool mirror_fats;
     uint16_t dir_entry_count;
     uint32_t sectors_per_fat;
     uint32_t bytes_per_cluster;
@@ -18,6 +30,7 @@ static uint32_t fat_start_lba;
 static uint32_t root_dir_lba;
 static uint32_t root_sectors;
 static uint32_t data_start_lba;
+static uint32_t data_cluster_count;
 static uint8_t *current_file_data = 0;
 static uint32_t current_file_size = 0;
 #define SHARED_MAX_PAGES 4096
@@ -29,7 +42,8 @@ static uint8_t fat_cache_buf[512];
 static int fat_cache_dirty = 0;
 static uint32_t fat_next_free_hint = 2;
 static int current_disk_idx = 0;
-static uint32_t current_partition_lba = 0;
+static uint32_t current_partition_lba;
+static uint32_t current_partition_size;
 static int is_fat32 = 0;
 static uint32_t root_cluster = 0;
 #define MAX_DISKS 8
@@ -37,6 +51,9 @@ static int disk_mounted[MAX_DISKS] = {1, 1, 1, 1, 1, 1, 1, 1};
 #define FAT_EOC_VAL (is_fat32 ? 0x0FFFFFFFu : 0xFFFFu)
 #define FAT_IS_EOC(c) (is_fat32 ? ((c) >= 0x0FFFFFF8u) : ((c) >= 0xFFF8u))
 #define FAT_BAD_CLUSTER 0xFFFFFFFFu
+#define FAT32_EXT_FLAGS_OFFSET 40
+#define FAT32_MIRROR_DISABLED 0x80u
+#define FAT32_ACTIVE_FAT_MASK 0x0Fu
 static inline uint32_t entry_cluster(const fat_dir_entry_t *e) {
     if (is_fat32)
         return ((uint32_t)e->first_cluster_high << 16) | e->first_cluster_low;
@@ -45,6 +62,7 @@ static inline uint32_t entry_cluster(const fat_dir_entry_t *e) {
 typedef struct {
     int active;
     int sender_pid;
+    int disk_idx;
     uint32_t dir_cluster;
     uint32_t expected_size;
     uint32_t received_size;
@@ -58,64 +76,228 @@ static void reset_save_session(void) {
     }
     memset(&save_session, 0, sizeof(save_session));
 }
+static int within_partition(uint32_t lba, uint32_t count) {
+    return lba <= current_partition_size && count <= current_partition_size - lba;
+}
+
 static int virtio_read_sectors(uint32_t lba, uint32_t count, uint8_t *buffer) {
+    if (!within_partition(lba, count))
+        return -1;
     uint32_t done = 0;
     while (done < count) {
         uint32_t chunk = count - done;
         if (chunk > 128)
             chunk = 128;
-        int r = qk_blk_read(current_partition_lba + lba + done, chunk, buffer + done * 512);
+        int r = qk_disk_read(current_disk_idx, current_partition_lba + lba + done, chunk,
+                             buffer + done * 512);
         if (r != 0)
             return r;
         done += chunk;
     }
     return 0;
 }
-int storage_read_sector(uint32_t lba, uint8_t *buffer) {
-    return qk_blk_read(current_partition_lba + lba, 1, buffer);
+static int storage_read_sector(uint32_t lba, uint8_t *buffer) {
+    if (!within_partition(lba, 1))
+        return -1;
+    return qk_disk_read(current_disk_idx, current_partition_lba + lba, 1, buffer);
 }
-int storage_write_sector(uint32_t lba, uint8_t *buffer) {
-    return qk_blk_write(current_partition_lba + lba, 1, buffer);
+static int storage_write_sector(uint32_t lba, uint8_t *buffer) {
+    if (!within_partition(lba, 1))
+        return -1;
+    return qk_disk_write(current_disk_idx, current_partition_lba + lba, 1, buffer);
 }
 static int storage_write_sectors(uint32_t lba, uint8_t count, const uint8_t *buffer) {
     if (count == 0)
         return 0;
-    return qk_blk_write(current_partition_lba + lba, count, buffer);
-}
-
-static int valid_fat_boot_sector(const uint8_t *sector) {
-    uint16_t bytes_per_sector = (uint16_t)sector[11] | ((uint16_t)sector[12] << 8);
-    uint8_t sectors_per_cluster = sector[13];
-    uint16_t reserved_sectors = (uint16_t)sector[14] | ((uint16_t)sector[15] << 8);
-    uint8_t fat_count = sector[16];
-
-    return bytes_per_sector == 512 && sectors_per_cluster &&
-           !(sectors_per_cluster & (sectors_per_cluster - 1)) &&
-           sectors_per_cluster <= 128 && reserved_sectors && fat_count;
-}
-
-static int read_current_boot_sector(uint8_t *sector) {
-    current_partition_lba = 0;
-    if (qk_blk_read(0, 1, sector) != 0)
+    if (!within_partition(lba, count))
         return -1;
-    if (valid_fat_boot_sector(sector) || sector[510] != 0x55 || sector[511] != 0xAA)
-        return 0;
+    return qk_disk_write(current_disk_idx, current_partition_lba + lba, count, buffer);
+}
 
-    for (int i = 0; i < 4; i++) {
-        const uint8_t *entry = sector + 446 + i * 16;
-        uint8_t type = entry[4];
-        uint32_t start_lba = (uint32_t)entry[8] | ((uint32_t)entry[9] << 8) |
-                             ((uint32_t)entry[10] << 16) | ((uint32_t)entry[11] << 24);
-        if ((type == 0x0B || type == 0x0C || type == 0x1B || type == 0x1C) && start_lba) {
-            current_partition_lba = start_lba;
-            if (qk_blk_read(start_lba, 1, sector) == 0 && valid_fat_boot_sector(sector))
-                return 0;
-            current_partition_lba = 0;
-            qk_blk_read(0, 1, sector);
-            return 0;
+#define DISK_SECTOR_SIZE 512u
+#define GPT_ENTRY_SIZE 128u
+#define GPT_MAX_ENTRIES 128u
+
+typedef struct {
+    uint32_t start;
+    uint32_t size;
+} fat_volume_t;
+
+static uint32_t read_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static uint64_t read_le64(const uint8_t *p) {
+    return (uint64_t)read_le32(p) | ((uint64_t)read_le32(p + 4) << 32);
+}
+
+static uint32_t gpt_crc32(uint32_t crc, const uint8_t *data, uint32_t count) {
+    while (count--) {
+        crc ^= *data++;
+        for (unsigned bit = 0; bit < 8; bit++) {
+            uint32_t mask = 0u - (crc & 1u);
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
         }
     }
+    return crc;
+}
+
+static uint32_t fat_volume_sectors(const uint8_t *sector, uint32_t *clusters_out) {
+    const fat_boot_sector_t *bpb = (const fat_boot_sector_t *)sector;
+    uint32_t total = bpb->total_sectors_small ? bpb->total_sectors_small : bpb->total_sectors_large;
+    uint32_t cluster = bpb->sectors_per_cluster;
+    uint32_t fat_sectors = bpb->sectors_per_fat;
+    bool fat32 = fat_sectors == 0;
+    if (fat32)
+        fat_sectors = read_le32(sector + 36);
+    uint32_t root_size = (bpb->dir_entry_count * 32u + DISK_SECTOR_SIZE - 1) / DISK_SECTOR_SIZE;
+    uint64_t metadata = (uint64_t)fat_sectors * bpb->fat_count + bpb->reserved_sectors + root_size;
+
+    if (sector[510] != 0x55 || sector[511] != 0xAA ||
+        bpb->bytes_per_sector != DISK_SECTOR_SIZE || !cluster || (cluster & (cluster - 1)) ||
+        cluster > 128 || !bpb->reserved_sectors || !bpb->fat_count || !fat_sectors ||
+        metadata >= total)
+        return 0;
+    uint32_t clusters = (total - (uint32_t)metadata) / cluster;
+    uint64_t fat_entries = (uint64_t)fat_sectors * DISK_SECTOR_SIZE / (fat32 ? 4u : 2u);
+    if (clusters < 4085 || fat_entries < (uint64_t)clusters + 2)
+        return 0;
+    if (fat32) {
+        uint8_t flags = sector[FAT32_EXT_FLAGS_OFFSET];
+        if ((flags & FAT32_MIRROR_DISABLED) && (flags & FAT32_ACTIVE_FAT_MASK) >= bpb->fat_count)
+            return 0;
+        uint32_t root = read_le32(sector + 44);
+        if (bpb->dir_entry_count || clusters < 65525 || clusters > 0x0FFFFFEEu ||
+            root < 2 || root - 2 >= clusters)
+            return 0;
+    } else if (!bpb->dir_entry_count || clusters >= 65525) {
+        return 0;
+    }
+    if (clusters_out)
+        *clusters_out = clusters;
+    return total;
+}
+
+static int read_partition_bpb(int disk_idx, uint8_t *sector, fat_volume_t *volume,
+                              uint32_t start, uint64_t limit) {
+    if (qk_disk_read(disk_idx, start, 1, sector) != 0)
+        return -1;
+    uint32_t size = fat_volume_sectors(sector, 0);
+    if (!size || size > limit)
+        return -1;
+    *volume = (fat_volume_t){.start = start, .size = size};
     return 0;
+}
+
+static int read_gpt_volume(int disk_idx, uint8_t *sector, fat_volume_t *volume,
+                           uint32_t header_lba, uint64_t capacity) {
+    if (qk_disk_read(disk_idx, header_lba, 1, sector) != 0 || memcmp(sector, "EFI PART", 8) != 0)
+        return -1;
+
+    uint32_t header_size = read_le32(sector + 12);
+    uint32_t header_crc = read_le32(sector + 16);
+    uint64_t first_usable = read_le64(sector + 40);
+    uint64_t last_usable = read_le64(sector + 48);
+    uint64_t entries_lba = read_le64(sector + 72);
+    uint32_t entry_count = read_le32(sector + 80);
+    uint32_t entry_size = read_le32(sector + 84);
+    uint32_t entries_crc = read_le32(sector + 88);
+
+    if (header_size < 92 || header_size > DISK_SECTOR_SIZE ||
+        read_le64(sector + 24) != header_lba ||
+        read_le64(sector + 32) != (header_lba == 1 ? capacity - 1 : 1) ||
+        first_usable > last_usable || last_usable >= capacity ||
+        (first_usable <= header_lba && header_lba <= last_usable) ||
+        !entry_count || entry_count > GPT_MAX_ENTRIES || entry_size != GPT_ENTRY_SIZE)
+        return -1;
+
+    memset(sector + 16, 0, 4);
+    if (~gpt_crc32(UINT32_MAX, sector, header_size) != header_crc)
+        return -1;
+
+    uint32_t entries_per_sector = DISK_SECTOR_SIZE / GPT_ENTRY_SIZE;
+    uint32_t table_sectors = (entry_count + entries_per_sector - 1) / entries_per_sector;
+    if (capacity <= 2u * table_sectors + 3 || first_usable < 2u + table_sectors ||
+        last_usable >= capacity - table_sectors - 1 ||
+        entries_lba < 2 || entries_lba >= capacity || table_sectors > capacity - entries_lba ||
+        (entries_lba <= header_lba && header_lba < entries_lba + table_sectors) ||
+        !(entries_lba + table_sectors <= first_usable || entries_lba > last_usable))
+        return -1;
+
+    static const uint8_t basic_data[16] = {0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44,
+                                           0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7};
+    static const uint8_t efi_system[16] = {0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11,
+                                           0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b};
+    fat_volume_t candidates[GPT_MAX_ENTRIES];
+    uint32_t candidate_count = 0;
+    uint32_t crc = UINT32_MAX;
+    for (uint32_t index = 0; index < entry_count;) {
+        if (qk_disk_read(disk_idx, (uint32_t)(entries_lba + index / entries_per_sector), 1, sector) != 0)
+            return -1;
+        for (uint32_t offset = 0; index < entry_count && offset < DISK_SECTOR_SIZE;
+             index++, offset += GPT_ENTRY_SIZE) {
+            const uint8_t *entry = sector + offset;
+            crc = gpt_crc32(crc, entry, GPT_ENTRY_SIZE);
+            if (memcmp(entry, basic_data, 16) != 0 && memcmp(entry, efi_system, 16) != 0)
+                continue;
+            uint64_t start = read_le64(entry + 32);
+            uint64_t end = read_le64(entry + 40);
+            if (start >= first_usable && start <= end && end <= last_usable)
+                candidates[candidate_count++] = (fat_volume_t){(uint32_t)start,
+                                                                 (uint32_t)(end - start + 1)};
+        }
+    }
+    if (~crc != entries_crc)
+        return -1;
+    for (uint32_t i = 0; i < candidate_count; i++) {
+        if (read_partition_bpb(disk_idx, sector, volume, candidates[i].start, candidates[i].size) == 0)
+            return 0;
+    }
+    return -1;
+}
+
+static int read_current_boot_sector(int disk_idx, uint8_t *sector, fat_volume_t *volume) {
+    disk_info_t info;
+    if (qk_disk_info(disk_idx, &info) != 0 || info.sector_size != DISK_SECTOR_SIZE)
+        return -1;
+    uint64_t capacity = ((uint64_t)info.capacity_hi << 32) | info.capacity_lo;
+    if (!capacity || capacity > (uint64_t)UINT32_MAX + 1 ||
+        qk_disk_read(disk_idx, 0, 1, sector) != 0 || sector[510] != 0x55 || sector[511] != 0xAA)
+        return -1;
+
+    uint32_t size = fat_volume_sectors(sector, 0);
+    if (size && size <= capacity) {
+        *volume = (fat_volume_t){.start = 0, .size = size};
+        return 0;
+    }
+
+    // Accept existing DOS-partitioned FAT images alongside GPT and whole-disk FAT.
+    fat_volume_t legacy[4];
+    uint32_t legacy_count = 0;
+    for (unsigned i = 0; i < 4; i++) {
+        const uint8_t *entry = sector + 446 + i * 16;
+        uint8_t type = entry[4];
+        if (type == 0xEE) {
+            if (capacity > 2 && read_gpt_volume(disk_idx, sector, volume, 1, capacity) == 0)
+                return 0;
+            if (capacity > 2)
+                return read_gpt_volume(disk_idx, sector, volume, (uint32_t)(capacity - 1), capacity);
+            return -1;
+        }
+        if (type != 0x04 && type != 0x06 && type != 0x0B && type != 0x0C &&
+            type != 0x0E && type != 0x1B && type != 0x1C)
+            continue;
+        uint32_t start = read_le32(entry + 8);
+        uint32_t count = read_le32(entry + 12);
+        if (start && start < capacity && count && count <= capacity - start)
+            legacy[legacy_count++] = (fat_volume_t){.start = start, .size = count};
+    }
+    for (uint32_t i = 0; i < legacy_count; i++) {
+        if (read_partition_bpb(disk_idx, sector, volume, legacy[i].start, legacy[i].size) == 0)
+            return 0;
+    }
+    return -1;
 }
 
 static int fat_find_entry_in_dir(uint32_t dir_cluster, const char *fat_name,
@@ -264,71 +446,90 @@ void to_fat_name(const char *src, char *dest) {
         }
     }
 }
-static void fat_cache_flush(void) {
-    if (fat_cache_dirty && fat_cached_sector != 0xFFFFFFFFu) {
-        storage_write_sector(fat_cached_sector, fat_cache_buf);
-        fat_cache_dirty = 0;
+static int fat_cache_flush(void) {
+    if (!fat_cache_dirty)
+        return 0;
+
+    // Write secondary copies before publishing the corresponding primary sector.
+    if (fat.mirror_fats) {
+        for (uint32_t copy = fat.fat_count - 1; copy > 0; copy--) {
+            uint32_t lba = fat_start_lba + copy * fat.sectors_per_fat + fat_cached_sector;
+            if (storage_write_sector(lba, fat_cache_buf) != 0)
+                return -1;
+        }
     }
+    uint32_t lba = fat_start_lba + fat.active_fat * fat.sectors_per_fat + fat_cached_sector;
+    if (storage_write_sector(lba, fat_cache_buf) != 0)
+        return -1;
+    fat_cache_dirty = 0;
+    return 0;
 }
-static void fat_cache_load(uint32_t sector) {
-    if (fat_cached_sector != sector) {
-        fat_cache_flush();
-        storage_read_sector(sector, fat_cache_buf);
-        fat_cached_sector = sector;
-    }
+
+static int fat_cache_load(uint32_t sector) {
+    if (fat_cached_sector == sector)
+        return 0;
+    if (fat_cache_flush() != 0)
+        return -1;
+    fat_cached_sector = UINT32_MAX;
+    uint32_t lba = fat_start_lba + fat.active_fat * fat.sectors_per_fat + sector;
+    if (storage_read_sector(lba, fat_cache_buf) != 0)
+        return -1;
+    fat_cached_sector = sector;
+    return 0;
 }
-uint32_t fat_get_entry(uint32_t cluster) {
-    if (is_fat32) {
-        uint32_t byte_off = cluster * 4;
-        uint32_t sector = fat_start_lba + (byte_off / fat.bytes_per_sector);
-        fat_cache_load(sector);
-        uint32_t offset = byte_off % fat.bytes_per_sector;
+static bool valid_cluster(uint32_t cluster) {
+    return cluster >= 2 && cluster - 2 < data_cluster_count;
+}
+
+static uint32_t cluster_to_lba(uint32_t cluster) {
+    if (!valid_cluster(cluster))
+        return UINT32_MAX;
+    return data_start_lba + (cluster - 2) * fat.sectors_per_cluster;
+}
+
+static uint32_t fat_get_entry(uint32_t cluster) {
+    if (!valid_cluster(cluster))
+        return FAT_EOC_VAL;
+    uint32_t byte_offset = cluster * (is_fat32 ? 4u : 2u);
+    if (fat_cache_load(byte_offset / fat.bytes_per_sector) != 0)
+        return FAT_BAD_CLUSTER;
+    uint32_t offset = byte_offset % fat.bytes_per_sector;
+    if (is_fat32)
         return *(uint32_t *)&fat_cache_buf[offset] & 0x0FFFFFFFu;
-    }
-    uint32_t sector = fat_start_lba + ((cluster * 2) / fat.bytes_per_sector);
-    fat_cache_load(sector);
-    uint32_t offset = (cluster * 2) % fat.bytes_per_sector;
     return *(uint16_t *)&fat_cache_buf[offset];
 }
 uint8_t *fat_read_file_server(uint32_t cluster, uint32_t size) {
-    if (size == 0)
+    if (!size || size > UINT32_MAX - fat.bytes_per_cluster - DISK_SECTOR_SIZE)
         return 0;
-    uint8_t *data = malloc(size + fat.bytes_per_cluster + 512);
+    uint32_t alloc_size = size + fat.bytes_per_cluster + DISK_SECTOR_SIZE;
+    uint8_t *data = malloc(alloc_size);
     if (!data)
         return 0;
-    uint32_t alloc_size = size + fat.bytes_per_cluster + 512;
-    for (uint32_t i = 0; i < alloc_size; i += 4096)
+    for (uint64_t i = 0; i < alloc_size; i += 4096)
         ((volatile uint8_t *)data)[i] = 0;
-    uint8_t *ptr = data;
-    uint32_t cur = cluster;
-    uint32_t total_read = 0;
-    while (!FAT_IS_EOC(cur) && cur >= 2 && total_read < size) {
-        uint32_t run_start = cur;
+
+    uint32_t read = 0;
+    while (valid_cluster(cluster) && read < size) {
+        uint32_t lba = cluster_to_lba(cluster);
         uint32_t run_clusters = 1;
-        uint32_t next = fat_get_entry(cur);
-        while (next == cur + 1 && !FAT_IS_EOC(next) && next >= 2) {
+        uint32_t left = size - read;
+        uint32_t needed = (left - 1) / fat.bytes_per_cluster + 1;
+        uint32_t next = fat_get_entry(cluster);
+        while (run_clusters < needed && valid_cluster(next) && next == cluster + 1) {
             run_clusters++;
-            cur = next;
-            next = fat_get_entry(cur);
+            cluster = next;
+            next = fat_get_entry(cluster);
         }
-        cur = next;
-        uint32_t lba = data_start_lba + (run_start - 2) * fat.sectors_per_cluster;
-        uint32_t sectors = run_clusters * fat.sectors_per_cluster;
-        uint8_t *rptr = ptr;
-        while (sectors > 0) {
-            uint32_t batch = (sectors > 255) ? 255 : sectors;
-            virtio_read_sectors(lba, batch, rptr);
-            lba += batch;
-            rptr += batch * 512;
-            sectors -= batch;
-        }
-        uint32_t run_bytes = run_clusters * fat.bytes_per_cluster;
-        uint32_t left = size - total_read;
-        uint32_t chunk = (left < run_bytes) ? left : run_bytes;
-        ptr += chunk;
-        total_read += chunk;
+        if (virtio_read_sectors(lba, run_clusters * fat.sectors_per_cluster, data + read) != 0)
+            break;
+        uint64_t run_bytes = (uint64_t)run_clusters * fat.bytes_per_cluster;
+        read += left < run_bytes ? left : (uint32_t)run_bytes;
+        cluster = next;
     }
-    return data;
+    if (read == size)
+        return data;
+    free(data);
+    return 0;
 }
 #define DIR_BULK_MAX_SECTORS 32
 static uint8_t dir_bulk_buf[DIR_BULK_MAX_SECTORS * 512];
@@ -338,11 +539,12 @@ static int fat_find_entry_in_dir(uint32_t dir_cluster, const char *fat_name,
         dir_cluster = root_cluster;
     uint32_t lba = (!is_fat32 && dir_cluster == 0)
                        ? root_dir_lba
-                       : (data_start_lba + (dir_cluster - 2) * fat.sectors_per_cluster);
+                       : cluster_to_lba(dir_cluster);
     uint32_t scnt = (!is_fat32 && dir_cluster == 0) ? root_sectors : fat.sectors_per_cluster;
     if (scnt > DIR_BULK_MAX_SECTORS)
         scnt = DIR_BULK_MAX_SECTORS;
-    virtio_read_sectors(lba, scnt, dir_bulk_buf);
+    if (virtio_read_sectors(lba, scnt, dir_bulk_buf) != 0)
+        return -1;
     fat_dir_entry_t *e = (fat_dir_entry_t *)dir_bulk_buf;
     uint32_t total_entries = scnt * 16;
     for (uint32_t i = 0; i < total_entries; i++) {
@@ -359,7 +561,8 @@ static int fat_find_entry_in_dir(uint32_t dir_cluster, const char *fat_name,
     return -1;
 }
 
-static int fat_find_entry_lfn(uint32_t dir_cluster, const char *name, fat_dir_entry_t *out_entry) {
+static int fat_find_entry_lfn(uint32_t dir_cluster, const char *name, fat_dir_entry_t *out_entry,
+                              uint32_t *out_lba, int *out_index) {
     if (is_fat32 && dir_cluster == 0)
         dir_cluster = root_cluster;
     int fat16_root = (!is_fat32 && dir_cluster == 0);
@@ -367,14 +570,14 @@ static int fat_find_entry_lfn(uint32_t dir_cluster, const char *name, fat_dir_en
     int lfn_valid = 0;
     memset(lfn_buf, 0, 64);
     uint32_t cur_cluster = dir_cluster;
-    int done = 0;
-    while (!done) {
+    for (uint32_t remaining = data_cluster_count; remaining > 0; remaining--) {
         uint32_t lba = fat16_root ? root_dir_lba
-                                  : (data_start_lba + (cur_cluster - 2) * fat.sectors_per_cluster);
+                                  : cluster_to_lba(cur_cluster);
         uint32_t scnt = fat16_root ? root_sectors : fat.sectors_per_cluster;
         if (scnt > DIR_BULK_MAX_SECTORS)
             scnt = DIR_BULK_MAX_SECTORS;
-        virtio_read_sectors(lba, scnt, dir_bulk_buf);
+        if (virtio_read_sectors(lba, scnt, dir_bulk_buf) != 0)
+            return -2;
         fat_dir_entry_t *e = (fat_dir_entry_t *)dir_bulk_buf;
         uint32_t total_entries = scnt * 16;
 
@@ -420,6 +623,10 @@ static int fat_find_entry_lfn(uint32_t dir_cluster, const char *name, fat_dir_en
                 if (match) {
                     if (out_entry)
                         memcpy(out_entry, &e[i], sizeof(fat_dir_entry_t));
+                    if (out_lba)
+                        *out_lba = lba + i / 16;
+                    if (out_index)
+                        *out_index = (int)(i % 16);
                     return 0;
                 }
             }
@@ -431,22 +638,26 @@ static int fat_find_entry_lfn(uint32_t dir_cluster, const char *name, fat_dir_en
             if (memcmp(e[i].filename, fat_n, 11) == 0) {
                 if (out_entry)
                     memcpy(out_entry, &e[i], sizeof(fat_dir_entry_t));
+                if (out_lba)
+                    *out_lba = lba + i / 16;
+                if (out_index)
+                    *out_index = (int)(i % 16);
                 return 0;
             }
         }
 
-        if (!fat16_root) {
-            uint32_t next = fat_get_entry(cur_cluster);
-            uint32_t eof = is_fat32 ? 0x0FFFFFF8u : 0xFFF8u;
-            if (next >= eof)
-                done = 1;
-            else
-                cur_cluster = next;
-        } else {
-            done = 1;
-        }
+        if (fat16_root)
+            return -1;
+        uint32_t next = fat_get_entry(cur_cluster);
+        if (next == FAT_BAD_CLUSTER)
+            return -2;
+        if (FAT_IS_EOC(next))
+            return -1;
+        if (!valid_cluster(next))
+            return -2;
+        cur_cluster = next;
     }
-    return -1;
+    return -2;
 }
 
 static int fat_resolve_path(const char *path, uint32_t *out_dir_cluster, char *out_fat_name) {
@@ -465,7 +676,7 @@ static int fat_resolve_path(const char *path, uint32_t *out_dir_cluster, char *o
         seg[si] = 0;
         if (*p == '/') {
             fat_dir_entry_t entry;
-            if (fat_find_entry_lfn(cluster, seg, &entry) != 0)
+            if (fat_find_entry_lfn(cluster, seg, &entry, 0, 0) != 0)
                 return -1;
             if (!(entry.attributes & 0x10))
                 return -1;
@@ -481,133 +692,108 @@ static int fat_resolve_path(const char *path, uint32_t *out_dir_cluster, char *o
     }
     return -1;
 }
-static uint32_t cluster_to_lba(uint32_t cluster) {
-    if (cluster < 2)
-        return data_start_lba;
-    return data_start_lba + (cluster - 2) * fat.sectors_per_cluster;
-}
-static void fat_set_entry(uint32_t cluster, uint32_t value) {
+static int fat_set_entry(uint32_t cluster, uint32_t value) {
+    if (!valid_cluster(cluster))
+        return -1;
+    uint32_t byte_offset = cluster * (is_fat32 ? 4u : 2u);
+    if (fat_cache_load(byte_offset / fat.bytes_per_sector) != 0)
+        return -1;
+    uint32_t offset = byte_offset % fat.bytes_per_sector;
     if (is_fat32) {
-        uint32_t byte_off = cluster * 4;
-        uint32_t sector = fat_start_lba + (byte_off / fat.bytes_per_sector);
-        fat_cache_load(sector);
-        uint32_t offset = byte_off % fat.bytes_per_sector;
         uint32_t old = *(uint32_t *)&fat_cache_buf[offset];
         *(uint32_t *)&fat_cache_buf[offset] = (old & 0xF0000000u) | (value & 0x0FFFFFFFu);
-        fat_cache_dirty = 1;
-        return;
+    } else {
+        *(uint16_t *)&fat_cache_buf[offset] = (uint16_t)value;
     }
-    uint32_t sector = fat_start_lba + ((cluster * 2) / fat.bytes_per_sector);
-    fat_cache_load(sector);
-    uint32_t offset = (cluster * 2) % fat.bytes_per_sector;
-    *(uint16_t *)&fat_cache_buf[offset] = (uint16_t)value;
     fat_cache_dirty = 1;
+    return 0;
 }
 static uint32_t fat_find_free_cluster(void) {
-    uint32_t entry_size = is_fat32 ? 4u : 2u;
-    uint32_t total_entries = (fat.sectors_per_fat * fat.bytes_per_sector) / entry_size;
-    if (total_entries < 2)
-        return FAT_BAD_CLUSTER;
-    uint32_t start = fat_next_free_hint;
-    if (start < 2)
-        start = 2;
-    for (uint32_t scanned = 0; scanned < total_entries; scanned++) {
-        uint32_t cluster = start + scanned;
-        if (cluster >= total_entries)
-            cluster = 2 + (cluster - total_entries);
-        if (cluster >= total_entries)
+    uint32_t cluster = fat_next_free_hint;
+    for (uint32_t scanned = 0; scanned < data_cluster_count; scanned++) {
+        if (!valid_cluster(cluster))
             cluster = 2;
-        if (fat_get_entry(cluster) == 0) {
+        uint32_t entry = fat_get_entry(cluster);
+        if (entry == FAT_BAD_CLUSTER)
+            return FAT_BAD_CLUSTER;
+        if (entry == 0) {
             fat_next_free_hint = cluster + 1;
-            if (fat_next_free_hint >= total_entries)
-                fat_next_free_hint = 2;
             return cluster;
         }
+        cluster++;
     }
     return FAT_BAD_CLUSTER;
 }
-static void fat_free_chain(uint32_t start_cluster) {
-    uint32_t cur = start_cluster;
-    while (cur >= 2 && !FAT_IS_EOC(cur)) {
-        uint32_t next = fat_get_entry(cur);
-        fat_set_entry(cur, 0);
-        if (cur < fat_next_free_hint)
-            fat_next_free_hint = cur;
-        cur = next;
+static int fat_free_chain(uint32_t cluster) {
+    while (valid_cluster(cluster)) {
+        uint32_t next = fat_get_entry(cluster);
+        if (next == FAT_BAD_CLUSTER || fat_set_entry(cluster, 0) != 0)
+            return -1;
+        if (cluster < fat_next_free_hint)
+            fat_next_free_hint = cluster;
+        cluster = next;
     }
-    fat_cache_flush();
+    return fat_cache_flush();
 }
 static int fat_allocate_chain(uint32_t size, uint32_t *out_first_cluster) {
-    if (!out_first_cluster)
+    if (size == 0)
         return -1;
-    uint32_t clusters_needed = (size + fat.bytes_per_cluster - 1) / fat.bytes_per_cluster;
-    if (clusters_needed == 0)
-        clusters_needed = 1;
+    uint32_t clusters_needed = (size - 1) / fat.bytes_per_cluster + 1;
+    if (clusters_needed > data_cluster_count)
+        return -1;
+
     uint32_t first = 0, prev = 0;
     for (uint32_t i = 0; i < clusters_needed; i++) {
         uint32_t cluster = fat_find_free_cluster();
-        if (cluster == FAT_BAD_CLUSTER) {
-            if (first >= 2)
-                fat_free_chain(first);
-            return -1;
+        if (cluster == FAT_BAD_CLUSTER || fat_set_entry(cluster, FAT_EOC_VAL) != 0)
+            goto fail;
+        if (prev && fat_set_entry(prev, cluster) != 0) {
+            fat_free_chain(cluster);
+            goto fail;
         }
-        fat_set_entry(cluster, FAT_EOC_VAL);
-        if (prev >= 2)
-            fat_set_entry(prev, cluster);
-        else
+        if (!first)
             first = cluster;
         prev = cluster;
     }
-    fat_set_entry(prev, FAT_EOC_VAL);
-    fat_cache_flush();
+    if (fat_cache_flush() != 0)
+        goto fail;
     *out_first_cluster = first;
     return 0;
+
+fail:
+    if (first)
+        fat_free_chain(first);
+    return -1;
 }
-static void fat_zero_cluster(uint32_t cluster) {
+static int fat_zero_cluster(uint32_t cluster) {
     uint32_t lba = cluster_to_lba(cluster);
-    uint32_t spc = fat.sectors_per_cluster;
-    uint8_t *buf = malloc(spc * 512);
-    if (buf) {
-        memset(buf, 0, spc * 512);
-        storage_write_sectors(lba, (uint8_t)spc, buf);
-        free(buf);
-    } else {
-        uint8_t zero[512];
-        memset(zero, 0, sizeof(zero));
-        for (uint32_t i = 0; i < spc; i++)
-            storage_write_sector(lba + i, zero);
+    if (lba == UINT32_MAX)
+        return -1;
+    const uint8_t zero[512] = {0};
+    for (uint32_t i = 0; i < fat.sectors_per_cluster; i++) {
+        if (storage_write_sectors(lba + i, 1, zero) != 0)
+            return -1;
     }
+    return 0;
 }
-static void fat_write_chain(uint32_t start_cluster, const uint8_t *data, uint32_t size) {
-    if (start_cluster < 2)
-        return;
-    uint32_t bytes_per_cluster = fat.bytes_per_cluster;
-    uint32_t spc = fat.sectors_per_cluster;
-    uint8_t *cbuf = malloc(bytes_per_cluster);
-    if (!cbuf)
-        return;
-    uint32_t cur = start_cluster;
-    uint32_t remaining = size;
-    while (cur >= 2 && !FAT_IS_EOC(cur)) {
-        uint32_t lba = cluster_to_lba(cur);
-        uint32_t to_copy = (remaining > bytes_per_cluster) ? bytes_per_cluster : remaining;
-        if (to_copy > 0 && data)
-            memcpy(cbuf, data, to_copy);
-        if (to_copy < bytes_per_cluster)
-            memset(cbuf + to_copy, 0, bytes_per_cluster - to_copy);
-        storage_write_sectors(lba, (uint8_t)spc, cbuf);
-        if (remaining <= bytes_per_cluster) {
-            remaining = 0;
-        } else {
-            remaining -= bytes_per_cluster;
-            if (data)
-                data += bytes_per_cluster;
-        }
-        if (remaining == 0)
+static int fat_write_chain(uint32_t cluster, const uint8_t *data, uint32_t size) {
+    uint32_t cluster_bytes = fat.bytes_per_cluster;
+    uint8_t *buffer = malloc(cluster_bytes);
+    if (!buffer)
+        return -1;
+    while (size && valid_cluster(cluster)) {
+        uint32_t count = size < cluster_bytes ? size : cluster_bytes;
+        memcpy(buffer, data, count);
+        memset(buffer + count, 0, cluster_bytes - count);
+        if (storage_write_sectors(cluster_to_lba(cluster), fat.sectors_per_cluster, buffer) != 0)
             break;
-        cur = fat_get_entry(cur);
+        size -= count;
+        data += count;
+        if (size)
+            cluster = fat_get_entry(cluster);
     }
-    free(cbuf);
+    free(buffer);
+    return size ? -1 : 0;
 }
 static uint32_t dir_first_lba(uint32_t dir_cluster) {
     if (is_fat32 && dir_cluster == 0)
@@ -626,7 +812,8 @@ static int fat_lookup_entry_with_location(uint32_t dir_cluster, const char *fat_
     uint32_t scnt = dir_sector_count(dir_cluster);
     if (scnt > DIR_BULK_MAX_SECTORS)
         scnt = DIR_BULK_MAX_SECTORS;
-    virtio_read_sectors(lba, scnt, dir_bulk_buf);
+    if (virtio_read_sectors(lba, scnt, dir_bulk_buf) != 0)
+        return -1;
     fat_dir_entry_t *entries = (fat_dir_entry_t *)dir_bulk_buf;
     uint32_t total_entries = scnt * 16;
     for (uint32_t i = 0; i < total_entries; i++) {
@@ -652,7 +839,8 @@ static int fat_find_free_entry_slot(uint32_t dir_cluster, uint32_t *out_lba, int
     uint32_t scnt = dir_sector_count(dir_cluster);
     if (scnt > DIR_BULK_MAX_SECTORS)
         scnt = DIR_BULK_MAX_SECTORS;
-    virtio_read_sectors(lba, scnt, dir_bulk_buf);
+    if (virtio_read_sectors(lba, scnt, dir_bulk_buf) != 0)
+        return -1;
     fat_dir_entry_t *entries = (fat_dir_entry_t *)dir_bulk_buf;
     uint32_t total_entries = scnt * 16;
     for (uint32_t i = 0; i < total_entries; i++) {
@@ -676,7 +864,8 @@ static int fat_find_free_entry_slots(uint32_t dir_cluster, int count, uint32_t *
     uint32_t scnt = dir_sector_count(dir_cluster);
     if (scnt > DIR_BULK_MAX_SECTORS)
         scnt = DIR_BULK_MAX_SECTORS;
-    virtio_read_sectors(lba, scnt, dir_bulk_buf);
+    if (virtio_read_sectors(lba, scnt, dir_bulk_buf) != 0)
+        return -1;
     fat_dir_entry_t *entries = (fat_dir_entry_t *)dir_bulk_buf;
     uint32_t total = scnt * 16;
     int run = 0, run_start = 0;
@@ -702,11 +891,11 @@ static int fat_find_free_entry_slots(uint32_t dir_cluster, int count, uint32_t *
 
 static int fat_write_entry_at(uint32_t lba, int entry_index, const fat_dir_entry_t *entry) {
     uint8_t buf[512];
-    storage_read_sector(lba, buf);
+    if (storage_read_sector(lba, buf) != 0)
+        return -1;
     fat_dir_entry_t *entries = (fat_dir_entry_t *)buf;
     entries[entry_index] = *entry;
-    storage_write_sector(lba, buf);
-    return 0;
+    return storage_write_sector(lba, buf);
 }
 static void fat_fill_entry_name(fat_dir_entry_t *entry, const char *fat_name) {
     memcpy(entry->filename, fat_name, 8);
@@ -714,74 +903,67 @@ static void fat_fill_entry_name(fat_dir_entry_t *entry, const char *fat_name) {
 }
 static int fat_save_file_to_dir(uint32_t dir_cluster, const char *filename, const uint8_t *data,
                                 uint32_t size) {
-    int use_lfn = needs_lfn(filename);
-    char fat_name[11];
-    if (use_lfn)
-        generate_short_name(filename, dir_cluster, fat_name);
-    else
-        to_fat_name(filename, fat_name);
-
-    fat_dir_entry_t existing;
+    fat_dir_entry_t previous;
     uint32_t entry_lba = 0;
-    int entry_index = -1;
-    bool found = (fat_lookup_entry_with_location(dir_cluster, fat_name, &existing, &entry_lba,
-                                                 &entry_index) == 0);
-
-    if (!found && use_lfn)
-        found = (fat_find_entry_lfn(dir_cluster, filename, &existing) == 0);
-    if (found && (existing.attributes & 0x10))
+    int entry_index = 0;
+    int lookup = fat_find_entry_lfn(dir_cluster, filename, &previous, &entry_lba, &entry_index);
+    bool found = lookup == 0;
+    if (lookup == -2 || (found && (previous.attributes & 0x10)))
         return -1;
 
-    uint32_t new_first_cluster = 0;
-    if (size > 0) {
-        if (fat_allocate_chain(size, &new_first_cluster) != 0)
+    int name_len = strlen(filename);
+    int long_slots = 0;
+    char fat_name[11];
+    if (found) {
+        memcpy(fat_name, previous.filename, sizeof(fat_name));
+    } else {
+        if (needs_lfn(filename)) {
+            long_slots = (name_len + 12) / 13;
+            generate_short_name(filename, dir_cluster, fat_name);
+        } else {
+            to_fat_name(filename, fat_name);
+        }
+        if (fat_find_free_entry_slots(dir_cluster, long_slots + 1, &entry_lba, &entry_index) != 0)
             return -1;
-        fat_write_chain(new_first_cluster, data, size);
     }
-    if (found && entry_cluster(&existing) >= 2)
-        fat_free_chain(entry_cluster(&existing));
 
-    fat_dir_entry_t entry;
-    memset(&entry, 0, sizeof(entry));
+    uint32_t new_cluster = 0;
+    if (size > 0) {
+        if (fat_allocate_chain(size, &new_cluster) != 0)
+            return -1;
+        if (fat_write_chain(new_cluster, data, size) != 0)
+            goto fail;
+    }
+
+    uint8_t checksum = lfn_checksum(fat_name);
+    for (int slot = 0; slot < long_slots; slot++) {
+        fat_lfn_entry_t lfn;
+        lfn_build_entry(&lfn, long_slots - slot, slot == 0, filename, name_len, checksum);
+        int index = entry_index + slot;
+        if (fat_write_entry_at(entry_lba + index / 16, index % 16,
+                               (const fat_dir_entry_t *)&lfn) != 0)
+            goto fail;
+    }
+
+    fat_dir_entry_t entry = {0};
     fat_fill_entry_name(&entry, fat_name);
     entry.attributes = 0x20;
-    entry.first_cluster_low = new_first_cluster & 0xFFFF;
-    entry.first_cluster_high = (new_first_cluster >> 16) & 0xFFFF;
+    entry.first_cluster_low = new_cluster & 0xFFFF;
+    entry.first_cluster_high = new_cluster >> 16;
     entry.file_size = size;
+    entry_index += long_slots;
+    if (fat_write_entry_at(entry_lba + entry_index / 16, entry_index % 16, &entry) != 0)
+        goto fail;
 
-    if (use_lfn) {
-        int name_len = strlen(filename);
-        int num_lfn = (name_len + 12) / 13;
-        int total_slots = num_lfn + 1;
-        uint32_t slot_lba = 0;
-        int slot_index = 0;
-        if (fat_find_free_entry_slots(dir_cluster, total_slots, &slot_lba, &slot_index) != 0)
-            return -1;
-        uint8_t chk = lfn_checksum(fat_name);
-
-        uint32_t base_lba = dir_first_lba(dir_cluster);
-        for (int s = 0; s < num_lfn; s++) {
-            int seq = num_lfn - s;
-            fat_lfn_entry_t lfn;
-            lfn_build_entry(&lfn, seq, (s == 0) ? 1 : 0, filename, name_len, chk);
-            int abs_idx = slot_index + s;
-            uint32_t lba2 = base_lba + (abs_idx / 16);
-            int idx2 = abs_idx % 16;
-            fat_write_entry_at(lba2, idx2, (fat_dir_entry_t *)&lfn);
-        }
-
-        int abs_idx = slot_index + num_lfn;
-        uint32_t lba2 = base_lba + (abs_idx / 16);
-        int idx2 = abs_idx % 16;
-        fat_write_entry_at(lba2, idx2, &entry);
-    } else {
-        if (!found) {
-            if (fat_find_free_entry_slot(dir_cluster, &entry_lba, &entry_index) != 0)
-                return -1;
-        }
-        fat_write_entry_at(entry_lba, entry_index, &entry);
-    }
+    // Release the previous allocation after its directory entry points to the new data.
+    if (found)
+        return fat_free_chain(entry_cluster(&previous));
     return 0;
+
+fail:
+    if (new_cluster)
+        fat_free_chain(new_cluster);
+    return -1;
 }
 static void prepare_special_entry(fat_dir_entry_t *entry, const char *name, uint32_t cluster) {
     memset(entry, 0, sizeof(*entry));
@@ -801,8 +983,10 @@ static int fat_create_directory_entry(uint32_t parent_cluster, const char *name)
     uint32_t new_cluster = fat_find_free_cluster();
     if (new_cluster == FAT_BAD_CLUSTER)
         return -1;
-    fat_set_entry(new_cluster, FAT_EOC_VAL);
-    fat_zero_cluster(new_cluster);
+    if (fat_set_entry(new_cluster, FAT_EOC_VAL) != 0)
+        return -1;
+    if (fat_cache_flush() != 0 || fat_zero_cluster(new_cluster) != 0)
+        goto fail;
     uint8_t buf[512];
     memset(buf, 0, sizeof(buf));
     fat_dir_entry_t *entries = (fat_dir_entry_t *)buf;
@@ -811,7 +995,8 @@ static int fat_create_directory_entry(uint32_t parent_cluster, const char *name)
     prepare_special_entry(&dotdot, "..", (parent_cluster == 0) ? 0 : parent_cluster);
     entries[0] = dot;
     entries[1] = dotdot;
-    storage_write_sector(cluster_to_lba(new_cluster), buf);
+    if (storage_write_sector(cluster_to_lba(new_cluster), buf) != 0)
+        goto fail;
     fat_dir_entry_t new_entry;
     memset(&new_entry, 0, sizeof(new_entry));
     fat_fill_entry_name(&new_entry, fat_name);
@@ -820,12 +1005,14 @@ static int fat_create_directory_entry(uint32_t parent_cluster, const char *name)
     new_entry.first_cluster_high = (new_cluster >> 16) & 0xFFFF;
     uint32_t entry_lba;
     int entry_index;
-    if (fat_find_free_entry_slot(parent_cluster, &entry_lba, &entry_index) != 0) {
-        fat_free_chain(new_cluster);
-        return -1;
-    }
-    fat_write_entry_at(entry_lba, entry_index, &new_entry);
+    if (fat_find_free_entry_slot(parent_cluster, &entry_lba, &entry_index) != 0 ||
+        fat_write_entry_at(entry_lba, entry_index, &new_entry) != 0)
+        goto fail;
     return 0;
+
+fail:
+    fat_free_chain(new_cluster);
+    return -1;
 }
 static uint32_t fat_resolve_dir_cluster(const char *path) {
     uint32_t cluster = 0;
@@ -848,7 +1035,7 @@ static uint32_t fat_resolve_dir_cluster(const char *path) {
         if (!seg[0])
             continue;
         fat_dir_entry_t entry;
-        if (fat_find_entry_lfn(cluster, seg, &entry) != 0)
+        if (fat_find_entry_lfn(cluster, seg, &entry, 0, 0) != 0)
             return FAT_BAD_CLUSTER;
         if (!(entry.attributes & 0x10))
             return FAT_BAD_CLUSTER;
@@ -864,7 +1051,8 @@ static int fat_move_file_in_dir(uint32_t src_dir_cluster, uint32_t dst_dir_clust
     uint32_t src_scnt = dir_sector_count(src_dir_cluster);
     if (src_scnt > DIR_BULK_MAX_SECTORS)
         src_scnt = DIR_BULK_MAX_SECTORS;
-    virtio_read_sectors(src_lba, src_scnt, dir_bulk_buf);
+    if (virtio_read_sectors(src_lba, src_scnt, dir_bulk_buf) != 0)
+        return -1;
     fat_dir_entry_t *entries = (fat_dir_entry_t *)dir_bulk_buf;
     uint32_t total = src_scnt * 16;
     char fat_name[11];
@@ -948,15 +1136,18 @@ static int fat_move_file_in_dir(uint32_t src_dir_cluster, uint32_t dst_dir_clust
         int abs_dst = dst_slot_idx + k;
         uint32_t dlba = dst_base_lba + (abs_dst / 16);
         int didx = abs_dst % 16;
-        fat_write_entry_at(dlba, didx, &copy_buf[k]);
+        if (fat_write_entry_at(dlba, didx, &copy_buf[k]) != 0)
+            return -1;
     }
     for (int k = del_first; k <= del_last; k++) {
         uint32_t slba = src_lba + ((uint32_t)k / 16);
         int sidx = k % 16;
         uint8_t buf[512];
-        storage_read_sector(slba, buf);
+        if (storage_read_sector(slba, buf) != 0)
+            return -1;
         buf[sidx * 32] = 0xE5;
-        storage_write_sector(slba, buf);
+        if (storage_write_sector(slba, buf) != 0)
+            return -1;
     }
     return 0;
 }
@@ -965,7 +1156,8 @@ static int fat_delete_file_in_dir(uint32_t dir_cluster, const char *filename) {
     uint32_t scnt = dir_sector_count(dir_cluster);
     if (scnt > DIR_BULK_MAX_SECTORS)
         scnt = DIR_BULK_MAX_SECTORS;
-    virtio_read_sectors(lba, scnt, dir_bulk_buf);
+    if (virtio_read_sectors(lba, scnt, dir_bulk_buf) != 0)
+        return -1;
     fat_dir_entry_t *entries = (fat_dir_entry_t *)dir_bulk_buf;
     uint32_t total = scnt * 16;
     char fat_name[11];
@@ -1034,67 +1226,24 @@ static int fat_delete_file_in_dir(uint32_t dir_cluster, const char *filename) {
     fat_dir_entry_t existing;
     memcpy(&existing, &entries[found_idx], sizeof(existing));
     uint32_t fc = entry_cluster(&existing);
-    if (fc >= 2)
-        fat_free_chain(fc);
     int first_src = (lfn_seq_start >= 0 && in_lfn) ? lfn_seq_start : found_idx;
     for (int k = first_src; k <= found_idx; k++) {
         uint32_t slba = lba + ((uint32_t)k / 16);
         int sidx = k % 16;
         uint8_t buf[512];
-        storage_read_sector(slba, buf);
+        if (storage_read_sector(slba, buf) != 0)
+            return -1;
         buf[sidx * 32] = 0xE5;
-        storage_write_sector(slba, buf);
+        if (storage_write_sector(slba, buf) != 0)
+            return -1;
     }
-    return 0;
+    return fat_free_chain(fc);
 }
-static int switch_to_disk(int idx) {
-    if (idx == current_disk_idx)
-        return 0;
-    int ndisks = qk_disk_count();
-    if (idx < 0 || idx >= ndisks)
-        return -1;
-
-    fat_cache_flush();
-
-    if (current_file_data) {
-        free(current_file_data);
-        current_file_data = 0;
-    }
-    current_file_size = 0;
-    current_file_page_count = 0;
-    current_file_page_offset = 0;
-    reset_save_session();
-
-    current_disk_idx = idx;
-    qk_disk_select(idx);
-    uint8_t boot_buf[512];
-    if (read_current_boot_sector(boot_buf) != 0) {
-        current_disk_idx = 0;
-        qk_disk_select(0);
-        current_partition_lba = 0;
-        return -1;
-    }
-    fat_boot_sector_t *bs = (fat_boot_sector_t *)boot_buf;
-
-    if (bs->bytes_per_sector == 0 || bs->sectors_per_cluster == 0) {
-        fat.bytes_per_sector = 512;
-        fat.sectors_per_cluster = 1;
-        fat.sectors_per_fat = 0;
-        fat.dir_entry_count = 0;
-        fat.fat_count = 0;
-        fat.reserved_sectors = 0;
-        fat.bytes_per_cluster = 512;
-        fat_start_lba = 0;
-        root_dir_lba = 0;
-        root_sectors = 0;
-        data_start_lba = 0;
-        is_fat32 = 0;
-        root_cluster = 0;
-        fat_cached_sector = 0xFFFFFFFFu;
-        fat_cache_dirty = 0;
-        fat_next_free_hint = 2;
-        return 0;
-    }
+static void load_fat_volume(const uint8_t *boot_buf, const fat_volume_t *volume) {
+    const fat_boot_sector_t *bs = (const fat_boot_sector_t *)boot_buf;
+    current_partition_lba = volume->start;
+    current_partition_size = volume->size;
+    fat_volume_sectors(boot_buf, &data_cluster_count);
     fat.bytes_per_sector = bs->bytes_per_sector;
     fat.sectors_per_cluster = bs->sectors_per_cluster;
     fat.dir_entry_count = bs->dir_entry_count;
@@ -1102,9 +1251,12 @@ static int switch_to_disk(int idx) {
     fat.reserved_sectors = bs->reserved_sectors;
     fat.bytes_per_cluster = fat.bytes_per_sector * fat.sectors_per_cluster;
     is_fat32 = (bs->sectors_per_fat == 0);
+    uint8_t flags = is_fat32 ? boot_buf[FAT32_EXT_FLAGS_OFFSET] : 0;
+    fat.mirror_fats = (flags & FAT32_MIRROR_DISABLED) == 0;
+    fat.active_fat = fat.mirror_fats ? 0 : flags & FAT32_ACTIVE_FAT_MASK;
     if (is_fat32) {
-        fat.sectors_per_fat = FAT32_SECTORS_PER_FAT(boot_buf);
-        root_cluster = FAT32_ROOT_CLUSTER(boot_buf);
+        fat.sectors_per_fat = read_le32(boot_buf + 36);
+        root_cluster = read_le32(boot_buf + 44);
     } else {
         fat.sectors_per_fat = bs->sectors_per_fat;
         root_cluster = 0;
@@ -1121,8 +1273,47 @@ static int switch_to_disk(int idx) {
     fat_cached_sector = 0xFFFFFFFFu;
     fat_cache_dirty = 0;
     fat_next_free_hint = 2;
+}
+
+static int switch_to_disk(int idx) {
+    if (idx == current_disk_idx)
+        return 0;
+    int ndisks = qk_disk_count();
+    if (idx < 0 || idx >= ndisks)
+        return -1;
+
+    uint8_t boot_buf[512];
+    fat_volume_t volume;
+    if (read_current_boot_sector(idx, boot_buf, &volume) != 0)
+        return -1;
+
+    if (fat_cache_flush() != 0)
+        return -1;
+    if (current_file_data) {
+        free(current_file_data);
+        current_file_data = 0;
+    }
+    current_file_size = 0;
+    current_file_page_count = 0;
+    current_file_page_offset = 0;
+    reset_save_session();
+
+    current_disk_idx = idx;
+    load_fat_volume(boot_buf, &volume);
     return 0;
 }
+
+static int switch_to_mounted_disk(int idx) {
+    if (idx < 0 || idx >= MAX_DISKS || !disk_mounted[idx])
+        return -1;
+    return switch_to_disk(idx);
+}
+
+static bool disk_is_writable(int idx) {
+    disk_info_t info;
+    return qk_disk_info(idx, &info) == 0 && !info.read_only;
+}
+
 #define MAX_DISK_SUBSCRIBERS 4
 static int disk_subscribers[MAX_DISK_SUBSCRIBERS];
 static int disk_sub_count = 0;
@@ -1139,10 +1330,9 @@ static void notify_disk_changed(int disk_idx, int mounted) {
 }
 void main() {
     qk_set_proc_name(-1, "storage");
-    qk_register_as_server(QK_SERVER_STORAGE);
     uint8_t boot_buf[512];
-    int rd = read_current_boot_sector(boot_buf);
-    if (rd != 0) {
+    fat_volume_t volume;
+    if (read_current_boot_sector(current_disk_idx, boot_buf, &volume) != 0) {
         message_t msg;
         while (1) {
             qk_ipc_recv(&msg);
@@ -1150,30 +1340,7 @@ void main() {
             qk_sys_ipc_send(msg.sender_pid, &resp);
         }
     }
-    fat_boot_sector_t *bs = (fat_boot_sector_t *)boot_buf;
-    fat.bytes_per_sector = bs->bytes_per_sector;
-    fat.sectors_per_cluster = bs->sectors_per_cluster;
-    fat.dir_entry_count = bs->dir_entry_count;
-    fat.fat_count = bs->fat_count;
-    fat.reserved_sectors = bs->reserved_sectors;
-    fat.bytes_per_cluster = fat.bytes_per_sector * fat.sectors_per_cluster;
-    is_fat32 = (bs->sectors_per_fat == 0);
-    if (is_fat32) {
-        fat.sectors_per_fat = FAT32_SECTORS_PER_FAT(boot_buf);
-        root_cluster = FAT32_ROOT_CLUSTER(boot_buf);
-    } else {
-        fat.sectors_per_fat = bs->sectors_per_fat;
-        root_cluster = 0;
-    }
-    fat_start_lba = fat.reserved_sectors;
-    root_dir_lba = fat_start_lba + (fat.fat_count * fat.sectors_per_fat);
-    if (is_fat32) {
-        root_sectors = 0;
-        data_start_lba = root_dir_lba;
-    } else {
-        root_sectors = (fat.dir_entry_count * 32 + 511) / 512;
-        data_start_lba = root_dir_lba + root_sectors;
-    }
+    load_fat_volume(boot_buf, &volume);
     message_t msg;
     while (1) {
         qk_ipc_recv(&msg);
@@ -1194,12 +1361,10 @@ void main() {
             int idx = (int)msg.data1;
             message_t r;
             memset(&r, 0, sizeof(r));
-            if (idx <= 0 || idx >= MAX_DISKS) {
+            if (idx <= 0 || idx >= MAX_DISKS || (current_disk_idx == idx && switch_to_disk(0) != 0)) {
                 r.type = MSG_ERROR;
             } else {
                 disk_mounted[idx] = 0;
-                if (current_disk_idx == idx)
-                    switch_to_disk(0);
                 r.type = MSG_OK;
                 notify_disk_changed(idx, 0);
             }
@@ -1208,7 +1373,7 @@ void main() {
             int idx = (int)msg.data1;
             message_t r;
             memset(&r, 0, sizeof(r));
-            if (idx < 0 || idx >= MAX_DISKS) {
+            if (idx < 0 || idx >= MAX_DISKS || switch_to_disk(idx) != 0) {
                 r.type = MSG_ERROR;
             } else {
                 disk_mounted[idx] = 1;
@@ -1246,9 +1411,7 @@ void main() {
             qk_sys_ipc_send(msg.sender_pid, &r);
         } else if (msg.type == MSG_FILE_OPEN) {
             int req_disk2 = (int)msg.data3;
-            if (req_disk2 != current_disk_idx)
-                switch_to_disk(req_disk2);
-            if (req_disk2 >= 0 && req_disk2 < MAX_DISKS && !disk_mounted[req_disk2]) {
+            if (switch_to_mounted_disk(req_disk2) != 0) {
                 message_t r;
                 memset(&r, 0, sizeof(r));
                 r.type = MSG_ERROR;
@@ -1281,7 +1444,7 @@ void main() {
                 fat_dir_entry_t entry;
                 bool found = false;
                 if (dir_cluster != 0xFFFFFFFEu &&
-                    fat_find_entry_lfn(dir_cluster, leaf, &entry) == 0) {
+                    fat_find_entry_lfn(dir_cluster, leaf, &entry, 0, 0) == 0) {
                     if (!(entry.attributes & 0x10)) {
                         current_file_size = entry.file_size;
                         current_file_data =
@@ -1304,7 +1467,8 @@ void main() {
                         r.data2 = current_file_page_count;
                         r.data3 = current_file_page_offset;
                         uint32_t first_batch =
-                            current_file_page_count < 128 ? current_file_page_count : 128;
+                            current_file_page_count < FILE_PAGE_BATCH_COUNT ? current_file_page_count
+                                                                          : FILE_PAGE_BATCH_COUNT;
                         memcpy(r.payload, current_file_pages, first_batch * sizeof(uint32_t));
                     }
                 }
@@ -1316,7 +1480,7 @@ void main() {
             uint32_t pg_off = msg.data1;
             if (pg_off < current_file_page_count) {
                 uint32_t avail = current_file_page_count - pg_off;
-                uint32_t send = avail < 128 ? avail : 128;
+                uint32_t send = avail < FILE_PAGE_BATCH_COUNT ? avail : FILE_PAGE_BATCH_COUNT;
                 memcpy(r.payload, current_file_pages + pg_off, send * sizeof(uint32_t));
                 r.type = MSG_FILE_SIZE;
                 r.data1 = send;
@@ -1340,34 +1504,33 @@ void main() {
             qk_sys_ipc_send(msg.sender_pid, &r);
         } else if (msg.type == MSG_DIR_REQ) {
             int req_disk = (int)msg.data3;
-            if (req_disk != current_disk_idx)
-                switch_to_disk(req_disk);
-            if (req_disk >= 0 && req_disk < MAX_DISKS && !disk_mounted[req_disk]) {
-                message_t r = {.type = MSG_DIR_REPLY, .data1 = 0};
-                qk_sys_ipc_send(msg.sender_pid, &r);
+            if (switch_to_mounted_disk(req_disk) != 0) {
+                message_t r = {.type = MSG_DIR_REPLY, .data1 = 0, .data2 = msg.data2};
+                send_directory_reply(msg.sender_pid, &r);
             } else {
                 uint32_t cluster = msg.data1;
                 int fat16_root = (!is_fat32 && cluster == 0);
                 if (is_fat32 && cluster == 0)
                     cluster = root_cluster;
-                message_t r = {.type = MSG_DIR_REPLY};
+                message_t r = {.type = MSG_DIR_REPLY, .data2 = msg.data2};
                 int lp = 0;
                 char lb[128];
                 bzero(lb, 128);
                 char lfn_buf[64];
                 int lfn_valid = 0;
                 memset(lfn_buf, 0, 64);
-                int done = 0;
+                int done = 0, send_failed = 0;
                 /* Follow the FAT chain across all clusters of the directory */
                 uint32_t cur_cluster = cluster;
                 while (!done) {
                     uint32_t lba = fat16_root
                                        ? root_dir_lba
-                                       : (data_start_lba + (cur_cluster - 2) * fat.sectors_per_cluster);
+                                       : cluster_to_lba(cur_cluster);
                     uint32_t scnt = fat16_root ? root_sectors : fat.sectors_per_cluster;
                     if (scnt > DIR_BULK_MAX_SECTORS)
                         scnt = DIR_BULK_MAX_SECTORS;
-                    virtio_read_sectors(lba, scnt, dir_bulk_buf);
+                    if (virtio_read_sectors(lba, scnt, dir_bulk_buf) != 0)
+                        break;
                     fat_dir_entry_t *e = (fat_dir_entry_t *)dir_bulk_buf;
                     uint32_t total_dir_entries = scnt * 16;
                     for (uint32_t di = 0; di < total_dir_entries; di++) {
@@ -1434,7 +1597,10 @@ void main() {
                         if (lp + ilen + 2 > 127) {
                             memcpy(r.payload, lb, 128);
                             r.data1 = 1;
-                            qk_sys_ipc_send(msg.sender_pid, &r);
+                            if (send_directory_reply(msg.sender_pid, &r) != 0) {
+                                send_failed = 1;
+                                break;
+                            }
                             lp = 0;
                             bzero(lb, 128);
                         }
@@ -1442,7 +1608,7 @@ void main() {
                         lp += ilen;
                         lb[lp++] = '\n';
                     }
-                    /* Advance to next cluster in chain (skip for FAT16 fixed root) */
+                    if (send_failed) break;
                     if (!done && !fat16_root) {
                         uint32_t next = fat_get_entry(cur_cluster);
                         uint32_t eof = is_fat32 ? 0x0FFFFFF8u : 0xFFF8u;
@@ -1456,7 +1622,7 @@ void main() {
                 }
                 memcpy(r.payload, lb, 128);
                 r.data1 = 0;
-                qk_sys_ipc_send(msg.sender_pid, &r);
+                if (!send_failed) send_directory_reply(msg.sender_pid, &r);
             }
         } else if (msg.type == MSG_FILE_MOVE) {
             int disk = (int)msg.data1;
@@ -1465,7 +1631,7 @@ void main() {
             const char *dst_path = src_filename + strlen(src_filename) + 1;
             message_t r;
             memset(&r, 0, sizeof(r));
-            if (switch_to_disk(disk) == 0 && src_filename[0] && dst_path[0]) {
+            if (disk_is_writable(disk) && switch_to_mounted_disk(disk) == 0 && src_filename[0] && dst_path[0]) {
                 uint32_t dst_cluster = fat_resolve_dir_cluster(dst_path);
                 if (dst_cluster == FAT_BAD_CLUSTER) {
                     r.type = MSG_ERROR;
@@ -1483,7 +1649,7 @@ void main() {
             const char *filename = (const char *)msg.payload;
             message_t r;
             memset(&r, 0, sizeof(r));
-            if (switch_to_disk(disk) == 0 && filename[0]) {
+            if (disk_is_writable(disk) && switch_to_mounted_disk(disk) == 0 && filename[0]) {
                 int res = fat_delete_file_in_dir(dir_cluster, filename);
                 r.type = (res == 0) ? MSG_OK : MSG_ERROR;
             } else {
@@ -1492,20 +1658,17 @@ void main() {
             qk_sys_ipc_send(msg.sender_pid, &r);
         } else if (msg.type == MSG_DIR_CREATE) {
             const char *name = (const char *)msg.payload;
-            int res = fat_create_directory_entry(msg.data1, name);
+            int res = disk_is_writable(current_disk_idx) ? fat_create_directory_entry(msg.data1, name) : -1;
             message_t r;
             memset(&r, 0, sizeof(r));
             r.type = (res == 0) ? MSG_OK : MSG_ERROR;
             qk_sys_ipc_send(msg.sender_pid, &r);
         } else if (msg.type == MSG_FILE_SAVE_BEGIN) {
             int save_disk = (int)msg.data3;
-            if (save_disk != current_disk_idx)
-                switch_to_disk(save_disk);
             message_t r;
             memset(&r, 0, sizeof(r));
-            if (save_disk >= 0 && save_disk < MAX_DISKS && !disk_mounted[save_disk]) {
-                r.type = MSG_ERROR;
-            } else if (save_session.active) {
+            if (save_session.active || !disk_is_writable(save_disk) ||
+                switch_to_mounted_disk(save_disk) != 0) {
                 r.type = MSG_ERROR;
             } else {
                 uint32_t size = msg.data2;
@@ -1515,6 +1678,7 @@ void main() {
                 } else {
                     memset(&save_session, 0, sizeof(save_session));
                     save_session.active = 1;
+                    save_session.disk_idx = save_disk;
                     save_session.sender_pid = msg.sender_pid;
                     save_session.dir_cluster = msg.data1;
                     save_session.expected_size = size;
@@ -1533,7 +1697,7 @@ void main() {
             uint32_t chunk = msg.data1;
             if (!save_session.active || msg.sender_pid != save_session.sender_pid) {
                 r.type = MSG_ERROR;
-            } else if (save_session.received_size + chunk > save_session.expected_size) {
+            } else if (chunk > sizeof(msg.payload) || chunk > save_session.expected_size - save_session.received_size) {
                 r.type = MSG_ERROR;
                 reset_save_session();
             } else if (chunk > 0 && save_session.expected_size > 0 && !save_session.buffer) {
@@ -1550,18 +1714,17 @@ void main() {
         } else if (msg.type == MSG_FILE_SAVE_END) {
             message_t r;
             memset(&r, 0, sizeof(r));
-            if (!save_session.active || msg.sender_pid != save_session.sender_pid ||
-                save_session.received_size != save_session.expected_size) {
-                r.type = MSG_ERROR;
-                qk_sys_ipc_send(msg.sender_pid, &r);
-                reset_save_session();
-            } else {
-                int res = fat_save_file_to_dir(save_session.dir_cluster, save_session.filename,
-                                               save_session.buffer, save_session.expected_size);
-                r.type = (res == 0) ? MSG_OK : MSG_ERROR;
-                qk_sys_ipc_send(msg.sender_pid, &r);
+            r.type = MSG_ERROR;
+            if (save_session.active && msg.sender_pid == save_session.sender_pid) {
+                if (save_session.received_size == save_session.expected_size &&
+                    disk_is_writable(save_session.disk_idx) &&
+                    switch_to_mounted_disk(save_session.disk_idx) == 0 &&
+                    fat_save_file_to_dir(save_session.dir_cluster, save_session.filename,
+                                         save_session.buffer, save_session.expected_size) == 0)
+                    r.type = MSG_OK;
                 reset_save_session();
             }
+            qk_sys_ipc_send(msg.sender_pid, &r);
         }
     }
 }

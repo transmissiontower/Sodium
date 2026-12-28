@@ -3,6 +3,7 @@
 
 #include "stdint.h"
 
+#define SOCKET_FD_BASE 32
 #define SODIUM_AF_INET 2
 #define SODIUM_SOCK_STREAM 1
 #define SODIUM_SOCK_NONBLOCK 0x800
