@@ -199,7 +199,7 @@ disk: $(KERNEL_BIN) $(BOOT_SCRIPT) user_bin $(DISK_FORMATTER)
 	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::USR
 	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::USR/DEFAULT
 	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::USR/DEFAULT/DESK
-	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::USR/DEFAULT/DOCS
+	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::USR/DEFAULT/DOCS ::USR/DEFAULT/DOWNLOAD ::USR/DEFAULT/PICTURES
 	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::TMP
 	$(foreach n,$(USER_APP_NAMES),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/$(n).elf ::PRG/$(shell echo $(n) | tr '[:lower:]' '[:upper:]').ELF ;)
 	$(foreach n,$(filter-out init,$(USER_APP_NAMES)),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/$(n).elf ::BIN/$(shell echo $(n) | tr '[:lower:]' '[:upper:]').ELF ;)
