@@ -6,7 +6,8 @@
 
 #define C_RESET "\033[0m"
 #define C_CYAN "\033[36m"
-#define C_BCYAN "\033[96m"
+#define C_BOLD "\033[1m"
+#define C_DIM "\033[2m"
 #define C_RED "\033[31m"
 #define CMD_BUF_SIZE 256
 #define HISTORY_MAX 16
@@ -50,8 +51,6 @@ static void tty_print(const char *text) {
         write(1, text, strlen(text));
 }
 
-/* Echo typed input directly to the terminal so Enter is displayed before a
- * command can start producing output. Command output still goes through fd 1. */
 static void tty_echo(const char *text) {
     if (!text || master_pid < 0) return;
     while (*text) {
@@ -346,7 +345,6 @@ static int start_binary_in_dir(const char *name, const char *args,
             memcpy(path + plen, entry, elen); path[plen + elen] = 0;
             break;
         }
-        /* Drain this reply stream before another lookup or file request. */
         if (!resp.data1) break;
     }
     if (!path[0]) return -1;
@@ -453,8 +451,6 @@ static void run_pipeline(char *commands[], int count) {
             return;
         }
     }
-    /* Attach every stage before running any command, so readers see their writers
-     * and producers see their readers from the start. */
     for (int i = count - 1; i >= 0; i--) {
         int input = i ? pipeline_pipe_ids[i - 1] : -1;
         int output = i + 1 < count ? pipeline_pipe_ids[i] : -1;
@@ -548,7 +544,16 @@ static int run_command(const char *line) {
 }
 
 static void show_prompt(void) {
-    tty_print(C_CYAN); tty_print(display_path()); tty_print(C_RESET " $ ");
+    message_t caption = {.type = MSG_WIN_SET_CAPTION, .payload = "[Entitty] - "};
+    int offset = strlen((char *)caption.payload);
+    int length = strlen(current_path);
+    memcpy(caption.payload + offset, current_path, length);
+    if (length && current_path[length - 1] != '/')
+        caption.payload[offset + length] = '/';
+    qk_sys_ipc_send(master_pid, &caption);
+    tty_print(C_DIM "default@sodium " C_BOLD);
+    tty_print(dir_depth > 0 ? dir_names[dir_depth] : display_path());
+    tty_print(C_RESET " > ");
 }
 
 static void readline_reset(readline_t *rl) {
@@ -605,7 +610,6 @@ int main(void) {
     }
     start_home();
     qk_setenv("PATH=/BIN"); qk_setenv("SHELL=reactty");
-    tty_print(C_BCYAN "Sodium reactty" C_RESET "  --  type 'help' for commands\n");
     show_prompt();
     readline_t rl; readline_reset(&rl);
     for (;;) {
