@@ -23,7 +23,7 @@ static uint32_t *gfx = 0;
 static int gfx_w = 0;
 static int gfx_h = 0;
 static int win_id = -1;
-static uint32_t *canvas;
+static uint32_t *canvas, *fill_stack;
 static int canvas_width, canvas_height;
 static int toolbar_height;
 
@@ -130,48 +130,36 @@ static void draw_line(int x0, int y0, int x1, int y1, int r, uint32_t c) {
     }
 }
 
-static void flood_fill(int sx, int sy, uint32_t target, uint32_t rep) {
+static void flood_fill(int sx, int sy, uint32_t rep) {
+    uint32_t seed = (uint32_t)sy * canvas_width + sx;
+    uint32_t target = canvas[seed];
     if (target == rep)
         return;
-    if (sx < 0 || sy < toolbar_height || sx >= gfx_w || sy >= gfx_h)
-        return;
-    if (gfx[sy * gfx_w + sx] != target)
-        return;
+    if (!fill_stack) {
+        fill_stack = malloc((uint32_t)canvas_width * canvas_height * sizeof(*fill_stack));
+        if (!fill_stack)
+            return;
+    }
 
-#define FF_MAX 16384
-    static int qx[FF_MAX], qy[FF_MAX];
-    int top = 0;
-    qx[top] = sx;
-    qy[top] = sy;
-    top++;
-
-    while (top > 0) {
-        top--;
-        int x = qx[top], y = qy[top];
-        if (x < 0 || y < toolbar_height || x >= gfx_w || y >= gfx_h)
-            continue;
-        if (gfx[y * gfx_w + x] != target)
-            continue;
-
-        int x1 = x, x2 = x;
-        while (x1 > 0 && gfx[y * gfx_w + x1 - 1] == target)
-            x1--;
-        while (x2 < gfx_w - 1 && gfx[y * gfx_w + x2 + 1] == target)
-            x2++;
-        for (int i = x1; i <= x2; i++)
-            put_px(i, y, rep);
-
-        for (int i = x1; i <= x2 && top < FF_MAX - 1; i++) {
-            if (y > toolbar_height && gfx[(y - 1) * gfx_w + i] == target) {
-                qx[top] = i;
-                qy[top] = y - 1;
-                top++;
-            }
-            if (y < gfx_h - 1 && gfx[(y + 1) * gfx_w + i] == target) {
-                qx[top] = i;
-                qy[top] = y + 1;
-                top++;
-            }
+    static const int dx[] = {-1, 1, 0, 0};
+    static const int dy[] = {0, 0, -1, 1};
+    uint32_t top = 1;
+    fill_stack[0] = seed;
+    canvas[seed] = rep;
+    while (top) {
+        uint32_t pixel = fill_stack[--top];
+        int x = pixel % (uint32_t)canvas_width;
+        int y = pixel / (uint32_t)canvas_width;
+        for (int direction = 0; direction < 4; ++direction) {
+            int nx = x + dx[direction];
+            int ny = y + dy[direction];
+            if (nx < 0 || nx >= canvas_width || ny < 0 || ny >= canvas_height)
+                continue;
+            uint32_t neighbor = (uint32_t)ny * canvas_width + nx;
+            if (canvas[neighbor] != target)
+                continue;
+            canvas[neighbor] = rep;
+            fill_stack[top++] = neighbor;
         }
     }
 }
@@ -193,35 +181,40 @@ static const char *const tool_labels[] = {"Pen", "Erase", "Fill"};
 static const Tool tools[] = {TOOL_PENCIL, TOOL_ERASER, TOOL_FILL};
 static const char *const brush_labels[] = {"S", "M", "L", "XL"};
 static Button tool_buttons[3], brush_buttons[BRUSH_COUNT], swatches[PALETTE_COUNT];
-static int button_height;
+static int button_height, button_gap, toolbar_inset;
 
 static Button next_button(int *x, int *y, int width) {
-    if (*x + width > gfx_w - 6 && *x > 6) {
-        *x = 6;
-        *y += button_height + 4;
+    if (*x + width > gfx_w - toolbar_inset && *x > toolbar_inset) {
+        *x = toolbar_inset;
+        *y += button_height + button_gap;
     }
     Button button = {*x, *y, width};
-    *x += width + 4;
+    *x += width + button_gap;
     return button;
 }
 
 static void layout_toolbar(void) {
-    int x = 6, y = 6;
-    button_height = gfx_w >= 880 ? 32 : 22;
-    int swatch_width = button_height == 32 ? 32 : 18;
+    bool compact = gfx_w < 400;
+    button_height = compact ? 20 : gfx_w >= 880 ? 32 : 22;
+    button_gap = compact ? 2 : 4;
+    toolbar_inset = compact ? 4 : 6;
+    int x = toolbar_inset, y = toolbar_inset;
+    int label_padding = compact ? 8 : 14;
+    int swatch_width = compact ? 14 : button_height == 32 ? 32 : 18;
     for (int i = 0; i < 3; ++i)
-        tool_buttons[i] = next_button(&x, &y, str_px(tool_labels[i]) + 14);
+        tool_buttons[i] = next_button(&x, &y, str_px(tool_labels[i]) + label_padding);
     for (int i = 0; i < BRUSH_COUNT; ++i)
-        brush_buttons[i] = next_button(&x, &y, str_px(brush_labels[i]) + 14);
+        brush_buttons[i] = next_button(&x, &y, str_px(brush_labels[i]) + label_padding);
     for (int i = 0; i < PALETTE_COUNT; ++i)
         swatches[i] = next_button(&x, &y, swatch_width);
-    toolbar_height = y + button_height + 6;
+    toolbar_height = y + button_height + toolbar_inset;
 }
 
 static void draw_control(Button button, const char *label, bool selected) {
     fill_rd(button.x, button.y, button.width, button_height, 4,
             selected ? COL_BTN_SEL : COL_BTN_IDLE);
-    dstr(button.x + 7, button.y + (button_height - get_font_height()) / 2, label,
+    dstr(button.x + (button.width - str_px(label)) / 2,
+         button.y + (button_height - get_font_height()) / 2, label,
          selected ? COL_ACCENT : COL_TEXT);
 }
 
@@ -234,8 +227,10 @@ static void render_toolbar(void) {
         draw_control(brush_buttons[i], brush_labels[i], brush_idx == i);
     for (int i = 0; i < PALETTE_COUNT; ++i) {
         Button button = swatches[i];
+        int border = button_gap / 2;
         if (palette[i] == draw_color)
-            fill_rect(button.x - 2, button.y - 2, button.width + 4, button_height + 4, COL_ACCENT);
+            fill_rect(button.x - border, button.y - border, button.width + button_gap,
+                      button_height + button_gap, COL_ACCENT);
         fill_rect(button.x, button.y, button.width, button_height, palette[i]);
     }
 }
@@ -336,8 +331,8 @@ int main(void) {
                 } else {
                     drawing = true;
                     if (cur_tool == TOOL_FILL) {
-                        uint32_t tgt = gfx[my * gfx_w + mx];
-                        flood_fill(mx, my, tgt, draw_color);
+                        flood_fill(mx, my - toolbar_height, draw_color);
+                        redraw_canvas();
                         qk_win_dirty(comp_pid);
                     } else {
                         uint32_t c = (cur_tool == TOOL_ERASER) ? COL_CANVAS : draw_color;

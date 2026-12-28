@@ -16,6 +16,7 @@
 #define CONTENT_Y HEADER_H
 #define SB_ITEM_H 28
 #define SB_ICON_SZ 16
+#define SB_SEARCH_H 26
 #define SCROLLBAR_W 8
 #define GITEM_W 160
 #define GITEM_H 110
@@ -55,6 +56,7 @@ static message_t stash_buf[STASH_SIZE];
 static int stash_count = 0;
 static int selected = -1;
 static int grid_scroll = 0;
+static int sidebar_scroll = 0;
 static int hover_sb = -1;
 static int hover_grid = -1;
 static int mouse_held = 0;
@@ -596,6 +598,79 @@ static int grid_bottom(void) {
     return gfx_h - (picker_mode ? PICKER_BAR_H : 0);
 }
 
+static int sidebar_top(void) {
+    return HEADER_H + 8 + (search_active ? SB_SEARCH_H : 0);
+}
+
+static int sidebar_bottom(void) {
+    return gfx_w < 420 ? grid_bottom() : gfx_h;
+}
+
+static int sidebar_item_height(int index) {
+    const sb_item_t *item = &sb[index];
+    if (item->kind == 1)
+        return 12;
+    if (!item->label || (item->kind == 2 && item->disk_idx >= 0 &&
+                        item->disk_idx < SB_MAX_DISKS && disk_ejected[item->disk_idx]))
+        return 0;
+    return SB_ITEM_H;
+}
+
+static int sidebar_content_height(void) {
+    int height = 0;
+    for (int i = 0; i < sb_count; ++i)
+        height += sidebar_item_height(i);
+    return height;
+}
+
+static int clamp_scroll(int64_t scroll, int limit) {
+    if (scroll <= 0 || limit <= 0)
+        return 0;
+    return scroll < limit ? (int)scroll : limit;
+}
+
+static bool in_sidebar(int x, int y) {
+    return x >= 0 && x < sidebar_width() && y >= HEADER_H && y < sidebar_bottom();
+}
+
+static int sidebar_item_at(int x, int y) {
+    int top = sidebar_top();
+    if (!in_sidebar(x, y) || y < top)
+        return -1;
+    int limit = sidebar_content_height() - (sidebar_bottom() - top);
+    int position = y - top + clamp_scroll(sidebar_scroll, limit);
+    for (int i = 0; i < sb_count; ++i) {
+        int height = sidebar_item_height(i);
+        if (position < height)
+            return sb[i].kind == 1 ? -1 : i;
+        position -= height;
+    }
+    return -1;
+}
+
+static bool open_sidebar_item(int index) {
+    if (index < 0)
+        return false;
+    if (sb[index].kind == 2 && sb[index].disk_idx >= 0) {
+        fm_disk_idx = sb[index].disk_idx;
+        dir_depth = 0;
+        cur_cluster = 0;
+        rebuild_path();
+        load_dir();
+        return true;
+    }
+    if (sb[index].path) {
+        int previous_disk = fm_disk_idx;
+        fm_disk_idx = 0;
+        if (navigate_to_path(sb[index].path)) {
+            load_dir();
+            return true;
+        }
+        fm_disk_idx = previous_disk;
+    }
+    return false;
+}
+
 typedef struct {
     int columns, width, height, visible_rows, total_rows;
 } Grid;
@@ -629,7 +704,8 @@ static int grid_entry_at(Grid grid, int x, int y) {
     return index >= 0 && index < entry_count ? index : -1;
 }
 
-static int fit_text(int x, int y, const char *text, int width, uint32_t color, bool tail) {
+static int fit_text_in(gfx_context_t *ctx, int x, int y, const char *text, int width,
+                       uint32_t color, bool tail) {
     if (width <= 0)
         return 0;
     char label[128];
@@ -648,8 +724,59 @@ static int fit_text(int x, int y, const char *text, int width, uint32_t color, b
         ++length;
     }
     label[length] = 0;
-    dstr(x, y, label, color);
+    draw_string_vector(ctx, x, y + 15, label, color);
     return drawn;
+}
+
+static int fit_text(int x, int y, const char *text, int width, uint32_t color, bool tail) {
+    gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
+    return fit_text_in(&ctx, x, y, text, width, color, tail);
+}
+
+static void render_sidebar_items(int font_height) {
+    int top = sidebar_top();
+    int height = sidebar_bottom() - top;
+    if (height <= 0)
+        return;
+
+    int width = sidebar_width() - 1;
+    int content_height = sidebar_content_height();
+    int limit = content_height - height;
+    sidebar_scroll = clamp_scroll(sidebar_scroll, limit);
+    gfx_context_t ctx = {gfx + top * gfx_w, (uint32_t)width, (uint32_t)height, (uint32_t)gfx_w * 4};
+    int y = -sidebar_scroll;
+    for (int i = 0; i < sb_count && y < height; ++i) {
+        int item_height = sidebar_item_height(i);
+        if (!item_height)
+            continue;
+        if (sb[i].kind == 1) {
+            gfx_rect_fill(&ctx, 12, y + 4, width - 23, 1, C_SEP);
+        } else if (y + item_height > 0) {
+            bool active = (sb[i].kind == 2 && sb[i].disk_idx == fm_disk_idx &&
+                           dir_depth == 0 && cur_cluster == 0) ||
+                          (sb[i].kind == 0 && sb[i].path && fm_disk_idx == 0 &&
+                           str_eq_ci(cur_path, sb[i].path));
+            if (active || i == hover_sb || (i == drop_hover_sb && drag_active)) {
+                uint32_t bg = active ? CB_SEL : i == drop_hover_sb && drag_active ? 0xFF3A3A3Au : CB_HOVER;
+                gfx_rect_rounded_fill(&ctx, 6, y + 2, width - 13, SB_ITEM_H - 4, 3, bg);
+            }
+            uint32_t color = active ? C_TEXT : C_DIM;
+            if (sb[i].icon_id && gui_icons)
+                draw_icon_sized(&ctx, gui_icons, 12, y + (SB_ITEM_H - SB_ICON_SZ) / 2,
+                                sb[i].icon_id, color, SB_ICON_SZ);
+            if (width >= 81)
+                fit_text_in(&ctx, 38, y + (SB_ITEM_H - font_height) / 2, sb[i].label,
+                            width - 43, color, false);
+        }
+        y += item_height;
+    }
+    if (limit > 0) {
+        int thumb = height * height / content_height;
+        if (thumb < 8)
+            thumb = height < 8 ? height : 8;
+        int offset = (height - thumb) * sidebar_scroll / limit;
+        gfx_rect_fill(&ctx, width - 4, offset, 3, thumb, C_DIM);
+    }
 }
 
 static int picker_button_width(void) { return gfx_w < 420 ? 56 : 70; }
@@ -741,7 +868,6 @@ static void render(void) {
     }
     fill(0, HEADER_H, sidebar_width(), gfx_h - HEADER_H, CB_SIDEBAR);
     fill(sidebar_width() - 1, HEADER_H, 1, gfx_h - HEADER_H, C_SEP);
-#define SB_SEARCH_H 26
     if (search_active) {
         fill(0, HEADER_H, sidebar_width() - 1, SB_SEARCH_H, CB_SEL);
         fill(0, HEADER_H + SB_SEARCH_H - 1, sidebar_width() - 1, 1, C_SEP);
@@ -754,53 +880,7 @@ static void render(void) {
             fill(8, sty, 1, fh, C_TEXT);
         }
     }
-    int sb_extra = search_active ? SB_SEARCH_H : 0;
-    int active_sb = -1;
-    for (int i = 0; i < sb_count; i++) {
-        if (sb[i].kind == 2 && sb[i].disk_idx == fm_disk_idx && dir_depth == 0 &&
-            cur_cluster == 0) {
-            active_sb = i;
-            break;
-        }
-        if (sb[i].kind == 0 && sb[i].path && fm_disk_idx == 0 && str_eq_ci(cur_path, sb[i].path)) {
-            active_sb = i;
-            break;
-        }
-    }
-    {
-        int sy = HEADER_H + 8 + sb_extra;
-        for (int i = 0; i < sb_count; i++) {
-            if (sb[i].kind == 1) {
-                fill(12, sy + 4, sidebar_width() - 24, 1, C_SEP);
-                sy += 12;
-                continue;
-            }
-            if (!sb[i].label)
-                continue;
-
-            int ejected = (sb[i].kind == 2 && sb[i].disk_idx >= 0 &&
-                           sb[i].disk_idx < SB_MAX_DISKS && disk_ejected[sb[i].disk_idx]);
-            if (ejected) {
-                continue;
-            }
-            if (i == active_sb)
-                fill_round(6, sy + 2, sidebar_width() - 14, SB_ITEM_H - 4, CB_SEL);
-            else if (i == drop_hover_sb && drag_active)
-                fill_round(6, sy + 2, sidebar_width() - 14, SB_ITEM_H - 4, 0xFF3A3A3Au);
-            else if (i == hover_sb)
-                fill_round(6, sy + 2, sidebar_width() - 14, SB_ITEM_H - 4, CB_HOVER);
-            uint32_t col = i == active_sb ? C_TEXT : ejected ? 0xFF444444u : C_DIM;
-            int row_y = sy + (SB_ITEM_H - fh) / 2;
-            if (sb[i].icon_id && gui_icons) {
-                gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
-                int icon_y = sy + (SB_ITEM_H - SB_ICON_SZ) / 2;
-                draw_icon_sized(&ctx2, gui_icons, 12, icon_y, sb[i].icon_id, col, SB_ICON_SZ);
-            }
-            if (sidebar_width() >= 82)
-                fit_text(38, row_y, sb[i].label, sidebar_width() - 44, col, false);
-            sy += SB_ITEM_H;
-        }
-    }
+    render_sidebar_items(fh);
     int dc = entry_count;
     if (dc == 0) {
         const char *msg = search_active ? (search_buf[0] ? "No results" : "Type to search...")
@@ -1274,36 +1354,26 @@ int main(void) {
             } else if (msg.sender_pid == comp_pid && msg.type == MSG_MOUSE_EVENT) {
                 Event *ev = (Event *)msg.payload;
                 if (ev->type == EVENT_MOUSE_SCROLL) {
-                    grid_scroll += ev->scroll;
-                    int limit = grid_scroll_limit(grid_layout());
-                    if (grid_scroll < 0)
-                        grid_scroll = 0;
-                    if (grid_scroll > limit)
-                        grid_scroll = limit;
+                    int my = ev->y - TITLE_BAR_HEIGHT;
+                    if (in_sidebar(ev->x, my)) {
+                        int limit = sidebar_content_height() - (sidebar_bottom() - sidebar_top());
+                        sidebar_scroll = clamp_scroll(sidebar_scroll - (int64_t)ev->scroll * SB_ITEM_H,
+                                                      limit);
+                        hover_sb = sidebar_item_at(ev->x, my);
+                        if (drag_active)
+                            drop_hover_sb = hover_sb >= 0 && sb[hover_sb].kind == 0 ? hover_sb : -1;
+                    } else {
+                        Grid grid = grid_layout();
+                        grid_scroll = clamp_scroll(grid_scroll - (int64_t)ev->scroll,
+                                                   grid_scroll_limit(grid));
+                        hover_grid = grid_entry_at(grid, ev->x, my);
+                    }
                     needs_render = 1;
                 } else if (ev->type == EVENT_MOUSE_MOVE) {
                     int mx = ev->x;
                     int my = ev->y - TITLE_BAR_HEIGHT;
-                    int new_hsb = -1, new_hg = -1;
-                    int sb_extra_h = search_active ? SB_SEARCH_H : 0;
-                    if (mx >= 0 && mx < sidebar_width() && my >= HEADER_H && my < grid_bottom()) {
-                        int sy2 = HEADER_H + 8 + sb_extra_h;
-                        for (int i = 0; i < sb_count; i++) {
-                            if (sb[i].kind == 1) {
-                                sy2 += 12;
-                                continue;
-                            }
-                            if (!sb[i].label)
-                                continue;
-                            if (sb[i].kind == 2 && sb[i].disk_idx > 0 &&
-                                sb[i].disk_idx < SB_MAX_DISKS && disk_ejected[sb[i].disk_idx])
-                                continue;
-                            if (my >= sy2 && my < sy2 + SB_ITEM_H)
-                                new_hsb = i;
-                            sy2 += SB_ITEM_H;
-                        }
-                    }
-                    new_hg = grid_entry_at(grid_layout(), mx, my);
+                    int new_hsb = sidebar_item_at(mx, my);
+                    int new_hg = grid_entry_at(grid_layout(), mx, my);
                     if (pfn_mouse_sel && picker_fn_editing) {
                         int col = pfn_x_to_col(mx);
                         pfn_sel_end = col;
@@ -1338,26 +1408,8 @@ int main(void) {
                             }
                         }
                         if (drag_active) {
-                            int new_dsb = -1;
-                            if (mx >= 0 && mx < sidebar_width() && my >= HEADER_H) {
-                                int sy2 = HEADER_H + 8 + sb_extra_h;
-                                for (int i = 0; i < sb_count; i++) {
-                                    if (sb[i].kind == 1) { sy2 += 12; continue; }
-                                    if (!sb[i].label) continue;
-                                    if (sb[i].kind == 2 && sb[i].disk_idx > 0 &&
-                                        sb[i].disk_idx < SB_MAX_DISKS && disk_ejected[sb[i].disk_idx])
-                                        continue;
-                                    if (my >= sy2 && my < sy2 + SB_ITEM_H && sb[i].kind == 0)
-                                        new_dsb = i;
-                                    sy2 += SB_ITEM_H;
-                                }
-                            }
-                            if (new_dsb != drop_hover_sb) {
-                                drop_hover_sb = new_dsb;
-                                needs_render = 1;
-                            } else {
-                                needs_render = 1;
-                            }
+                            drop_hover_sb = new_hsb >= 0 && sb[new_hsb].kind == 0 ? new_hsb : -1;
+                            needs_render = 1;
                         }
                     }
                     if (new_hsb != hover_sb || new_hg != hover_grid)
@@ -1400,44 +1452,8 @@ int main(void) {
                             do_global_search();
                         }
                         needs_render = 1;
-                    } else if (cx >= 0 && cx < sidebar_width() && cy >= HEADER_H &&
-                               (gfx_w >= 420 || cy < grid_bottom())) {
-                        int sb_extra_c = search_active ? SB_SEARCH_H : 0;
-                        int sy = HEADER_H + 8 + sb_extra_c;
-                        for (int i = 0; i < sb_count; i++) {
-                            if (sb[i].kind == 1) {
-                                sy += 12;
-                                continue;
-                            }
-                            if (!sb[i].label)
-                                continue;
-                            if (sb[i].kind == 2 && sb[i].disk_idx > 0 &&
-                                sb[i].disk_idx < SB_MAX_DISKS && disk_ejected[sb[i].disk_idx])
-                                continue;
-                            if (cy >= sy && cy < sy + SB_ITEM_H) {
-                                if (sb[i].kind == 2 && sb[i].disk_idx >= 0) {
-                                    int di = sb[i].disk_idx;
-
-                                    fm_disk_idx = di;
-                                    dir_depth = 0;
-                                    cur_cluster = 0;
-                                    rebuild_path();
-                                    load_dir();
-                                    needs_render = 1;
-                                } else if (sb[i].path) {
-                                    int prev_disk = fm_disk_idx;
-                                    fm_disk_idx = 0;
-                                    if (navigate_to_path(sb[i].path)) {
-                                        load_dir();
-                                        needs_render = 1;
-                                    } else {
-                                        fm_disk_idx = prev_disk;
-                                    }
-                                }
-                                break;
-                            }
-                            sy += SB_ITEM_H;
-                        }
+                    } else if (in_sidebar(cx, cy)) {
+                        needs_render |= open_sidebar_item(sidebar_item_at(cx, cy));
                     } else if (picker_mode && cy >= (int)(gfx_h - PICKER_BAR_H)) {
                         int bar_y = gfx_h - PICKER_BAR_H;
                         int cancel_x = picker_cancel_x();
