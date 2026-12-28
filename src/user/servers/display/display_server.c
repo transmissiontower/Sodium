@@ -58,7 +58,7 @@ static struct {
     Surface *surface;
     uint32_t token;
     FrameRect preview;
-    bool resizing;
+    unsigned edges;
     bool active;
 } wm_drag;
 static int wm_pid;
@@ -507,7 +507,8 @@ static bool handle_window_gesture(Surface *target, Event event) {
             repaint_pending = true;
             return true;
         }
-        bool resizing = !target->maximized && frame_resize_corner(x, y, target->width, outer_height(target));
+        unsigned edges = target->maximized ? 0 : frame_resize_edges(x, y, target->width, outer_height(target));
+        bool resizing = edges != 0;
         if (!resizing && !server_header_at(target, x, y))
             return false;
         raise_surface(target);
@@ -525,7 +526,7 @@ static bool handle_window_gesture(Surface *target, Event event) {
         if (qk_sys_ipc_send(wm_pid, &begin) != 0)
             return true;
         wm_drag.active = true;
-        wm_drag.resizing = resizing;
+        wm_drag.edges = edges;
         wm_drag.surface = target;
         return true;
     }
@@ -597,7 +598,7 @@ static void activate_button(Surface *surface, FrameButton button) {
 }
 
 static bool resize_surface(Surface *surface, const message_t *request, bool final) {
-    FrameRect frame = frame_resize(surface_frame(surface),
+    FrameRect frame = frame_resize(surface_frame(surface), wm_drag.edges,
                                    (int32_t)request->data2, (int32_t)request->data3, work_area());
     if (final)
         return offer_resize(surface, frame);
@@ -629,7 +630,7 @@ static void configure_surface(const message_t *request) {
     bool final = request->payload[0] != 0;
     if (surface && surface->workspace == active_workspace && surface->presented &&
         request->data1 == wm_drag.token && !surface->maximized && !surface->pending.width &&
-        resizing == wm_drag.resizing && (!final || !wm_drag.active)) {
+        resizing == (wm_drag.edges != 0) && (!final || !wm_drag.active)) {
         if (resizing) {
             if (resize_surface(surface, request, final))
                 reply.type = MSG_OK;

@@ -23,8 +23,19 @@ FrameButton frame_button_at(int x, int y) {
     return FRAME_CLOSE + (x - WINDOW_BUTTON_MARGIN) / WINDOW_BUTTON_SIZE;
 }
 
-bool frame_resize_corner(int x, int y, int width, int height) {
-    return x >= width - 10 && x < width && y >= height - 10 && y < height;
+unsigned frame_resize_edges(int x, int y, int width, int height) {
+    if (x < 0 || x >= width || y < 0 || y >= height)
+        return 0;
+    const int edge = 5, corner = 10;
+    unsigned horizontal = x < corner ? FRAME_LEFT : x >= width - corner ? FRAME_RIGHT : 0;
+    unsigned vertical = y < corner ? FRAME_TOP : y >= height - corner ? FRAME_BOTTOM : 0;
+    if (horizontal && vertical)
+        return horizontal | vertical;
+    if (x < edge || x >= width - edge)
+        return horizontal;
+    if (y < edge || y >= height - edge)
+        return vertical;
+    return 0;
 }
 
 static uint32_t clamp_edge(int64_t value, uint32_t min, uint32_t max) {
@@ -33,11 +44,17 @@ static uint32_t clamp_edge(int64_t value, uint32_t min, uint32_t max) {
     return value > max ? max : (uint32_t)value;
 }
 
-FrameRect frame_resize(FrameRect frame, int32_t dx, int32_t dy, FrameRect area) {
+FrameRect frame_resize(FrameRect frame, unsigned edges, int32_t dx, int32_t dy, FrameRect area) {
     uint32_t right = frame.x + frame.width;
     uint32_t bottom = frame.y + frame.height;
-    right = clamp_edge((int64_t)right + dx, frame.x + WINDOW_MIN_WIDTH, area.x + area.width);
-    bottom = clamp_edge((int64_t)bottom + dy, frame.y + WINDOW_MIN_HEIGHT, area.y + area.height);
+    if (edges & FRAME_LEFT)
+        frame.x = clamp_edge((int64_t)frame.x + dx, area.x, right - WINDOW_MIN_WIDTH);
+    else if (edges & FRAME_RIGHT)
+        right = clamp_edge((int64_t)right + dx, frame.x + WINDOW_MIN_WIDTH, area.x + area.width);
+    if (edges & FRAME_TOP)
+        frame.y = clamp_edge((int64_t)frame.y + dy, area.y, bottom - WINDOW_MIN_HEIGHT);
+    else if (edges & FRAME_BOTTOM)
+        bottom = clamp_edge((int64_t)bottom + dy, frame.y + WINDOW_MIN_HEIGHT, area.y + area.height);
     frame.width = right - frame.x;
     frame.height = bottom - frame.y;
     return frame;
