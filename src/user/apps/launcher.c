@@ -663,7 +663,7 @@ int main(void) {
 
     font_atlas_load_from_disk("/SYS/DAT/PLEX.TTF");
 
-    icon_font_load_from_disk("/SYS/DAT/CARBON.TTF");
+    icon_font_load_from_disk(ICON_FONT_PATH);
 
 
     win_id = qk_win_create(comp_pid, WIN_W, WIN_H + TITLE_BAR_HEIGHT, "Launcher");

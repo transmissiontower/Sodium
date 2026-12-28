@@ -15,12 +15,16 @@ Licensed under the SIL Open Font License 1.1; see JET-OFL.TXT.
 Source: https://github.com/JetBrains/JetBrainsMono
 SHA-256: e6fd0d7e91550b3ed2b735d4312474362c4716edc4fc0577a0f61ed782d5aed1
 
-Sodium Carbon Icons, derived from IBM Carbon Icons 11.94.0
-Copyright IBM Corp. 2016, 2023. Licensed under Apache License 2.0;
-see CARBON.TXT. Source: https://github.com/carbon-design-system/carbon
-The selected Carbon 32px SVG paths were converted to quadratic TrueType
-outlines and assigned private-use code points for use by Sodium. The
-original SVG files are included in the source tree.
-CURSOR.RAW is a 22 × 22 alpha mask derived from the Carbon cursor glyph.
-Original npm package SHA-256:
-314f3e18080c203487fc9f4eb013532d95c0a915f4c2d7c054af63632e59e1b1
+Material Symbols Sharp Light, version 2.989
+Copyright 2026 Google LLC. All Rights Reserved.
+Licensed under the Apache License, Version 2.0. See ICONS.TXT.
+Source: https://github.com/google/material-design-icons
+The desktop uses a Google Fonts subset of 33 symbols, including the
+pointer. Weight 300, optical size 24, fill 0, grade 0.
+Sodium centered and resized expand_less, expand_more, chevron_left and
+chevron_right to match the close symbol. The four outlines are rotations
+of one chevron with adjusted side bearings.
+Google Fonts request:
+https://fonts.googleapis.com/css2?family=Material+Symbols+Sharp:opsz,wght@24,300&icon_names=apps,arrow_back,arrow_circle_down,arrow_forward,arrow_selector_tool,bedtime,chevron_left,chevron_right,close,cloud,code,content_copy,description,desktop_windows,expand_less,expand_more,folder,folder_open,grid_view,group,hard_drive,home,image,lan,person,photo_library,power_settings_new,refresh,restart_alt,schedule,search,terminal,view_list
+Original SHA-256: 7dddbdb45a127112f965cbbe2706410de075a6777b2db8b3994eaff2b9ec6908
+Packaged SHA-256: 1db63bdc661877405cdef2f33b35f7365db66aabd10abe7a822edd2f9819f54b

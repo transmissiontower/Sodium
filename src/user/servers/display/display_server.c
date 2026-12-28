@@ -1,5 +1,7 @@
 #include "user/libc/libapi.h"
 #include "user/libui/gfx.h"
+#include "user/libui/font_atlas.h"
+#include "user/libui/icons_def.h"
 #include "user/libui/window.h"
 #include "stdbool.h"
 #include "string.h"
@@ -11,7 +13,9 @@
 #define BACKGROUND_COLOR 0xFF101010u
 #define FOCUS_COLOR 0xFF629BFFu
 #define RECEIVE_BATCH_SIZE 32
-#define CURSOR_SIZE 22
+#define CURSOR_SIZE 26
+#define CURSOR_HOTSPOT_X 7
+#define CURSOR_HOTSPOT_Y 3
 #define RESIZE_RETRY_MS 100
 #define RESIZE_NOTICE_LIMIT 8
 
@@ -53,33 +57,13 @@ static struct {
 } wm_drag;
 static int wm_pid;
 static int pointer_x, pointer_y;
-static uint8_t cursor_mask[CURSOR_SIZE][CURSOR_SIZE];
 static bool repaint_pending;
 static bool resize_alarm_armed;
 static bool resize_alarm_fired;
 
-static void load_cursor(void) {
-    int storage_pid = qk_get_server_pid(QK_SERVER_STORAGE);
-    if (storage_pid < 0)
-        return;
-    message_t request = {.type = MSG_FILE_OPEN, .data1 = 0xFFFFu, .payload = "/SYS/DAT/CURSOR.RAW"};
-    message_t reply = {.type = MSG_FILE_SIZE};
-    if (qk_ipc_send_recv_type(storage_pid, &request, &reply) != 0 ||
-        reply.type != MSG_FILE_SIZE || reply.data1 != sizeof(cursor_mask))
-        return;
-    request = (message_t){.type = MSG_REQ_DATA, .data2 = sizeof(cursor_mask)};
-    reply.type = MSG_FILE_DATA;
-    if (qk_ipc_send_recv_type(storage_pid, &request, &reply) == 0 &&
-        reply.type == MSG_FILE_DATA && reply.data1 == sizeof(cursor_mask))
-        memcpy(cursor_mask, reply.payload, sizeof(cursor_mask));
-}
-
 static void draw_cursor(int offset, uint32_t color) {
-    for (int y = 0; y < CURSOR_SIZE; ++y)
-        for (int x = 0; x < CURSOR_SIZE; ++x)
-            if (cursor_mask[y][x])
-                gfx_put_pixel_aa(&scanout, pointer_x + x + offset, pointer_y + y + offset,
-                                 color, cursor_mask[y][x]);
+    draw_icon_sized(&scanout, gui_icons, pointer_x - CURSOR_HOTSPOT_X + offset,
+                    pointer_y - CURSOR_HOTSPOT_Y + offset, ICON_CURSOR, color, CURSOR_SIZE);
 }
 
 static bool buffer_is_mapped(const Surface *surface, const uint32_t *pixels) {
@@ -808,7 +792,7 @@ int main(void) {
     pointer_y = framebuffer.height / 2;
     wm_pid = qk_get_server_pid(QK_SERVER_WINDOW_MANAGER);
     desktop_pid = qk_get_server_pid(QK_SERVER_DESKTOP_SHELL);
-    load_cursor();
+    icon_font_load_from_disk(ICON_FONT_PATH);
     paint(false);
     for (;;)
         receive_batch();

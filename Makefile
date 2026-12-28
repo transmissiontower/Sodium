@@ -206,10 +206,10 @@ disk: $(KERNEL_BIN) $(BOOT_SCRIPT) user_bin $(DISK_FORMATTER)
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/IBMPlexMono-Medium.ttf ::SYS/DAT/PLEXMED.TTF
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/IBMPlexMono-Bold.ttf ::SYS/DAT/PLEXBOLD.TTF
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/JetBrainsMono-Regular.ttf ::SYS/DAT/JETBRAI.TTF
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/CarbonIcons.ttf ::SYS/DAT/CARBON.TTF
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/MaterialSymbolsSharp.ttf ::SYS/DAT/ICONS.TTF
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/IBM-Plex-OFL.txt ::SYS/DAT/PLEX-OFL.TXT
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/JetBrains-Mono-OFL.txt ::SYS/DAT/JET-OFL.TXT
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/Carbon-Apache-2.0.txt ::SYS/DAT/CARBON.TXT
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/Material-Symbols-Apache-2.0.txt ::SYS/DAT/ICONS.TXT
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/NOTICE.txt ::SYS/DAT/NOTICE.TXT
 	$(foreach f,$(ASSETS_SYS),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(f) ::SYS/DAT/$(shell echo $(notdir $(f)) | tr '[:lower:]' '[:upper:]') ;)
 	$(foreach f,$(ASSETS_DESK),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(f) ::USR/DEFAULT/DESK/$(shell echo $(notdir $(f)) | tr '[:lower:]' '[:upper:]') ;)

@@ -1263,7 +1263,7 @@ int main(void) {
     init_disk_sidebar();
 
     font_atlas_load_from_disk("/SYS/DAT/PLEX.TTF");
-    icon_font_load_from_disk("/SYS/DAT/CARBON.TTF");
+    icon_font_load_from_disk(ICON_FONT_PATH);
     {
         message_t sub;
         memset(&sub, 0, sizeof(sub));
