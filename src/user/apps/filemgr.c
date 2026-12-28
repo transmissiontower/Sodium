@@ -102,25 +102,17 @@ static void clip_set_fm(const char *text, int len) {
     qk_sys_ipc_send(comp_pid, &m);
 }
 static int clip_get_fm(char *out, int max) {
-    message_t m, r;
-    memset(&m, 0, sizeof(m));
-    m.type = MSG_CLIP_GET;
-    qk_sys_ipc_send(comp_pid, &m);
-    while (1) {
-        qk_ipc_recv(&r);
-        qk_reap_child_exit(&r);
-        if (r.type == MSG_CLIP_DATA)
-            break;
-        if (stash_count < STASH_SIZE)
-            stash_buf[stash_count++] = r;
-    }
-    int len = (int)r.data1;
-    if (len > max - 1)
-        len = max - 1;
+    message_t m = {.type = MSG_CLIP_GET};
+    message_t r = {.type = MSG_CLIP_DATA};
+    if (max <= 0 || qk_ipc_send_recv_type(comp_pid, &m, &r) != 0 || r.type != MSG_CLIP_DATA)
+        return 0;
+    uint32_t len = r.data1 < sizeof(r.payload) ? r.data1 : sizeof(r.payload);
+    if (len >= (uint32_t)max)
+        len = (uint32_t)max - 1;
     if (len > 0)
         memcpy(out, r.payload, len);
     out[len] = 0;
-    return len;
+    return (int)len;
 }
 #define PICKER_BAR_H 36
 typedef struct {
@@ -1180,12 +1172,12 @@ int main(void) {
                     }
                     needs_render = 1;
                 }
-            } else if (msg.type == MSG_WIN_RESIZED) {
+            } else if (msg.sender_pid == comp_pid && msg.type == MSG_WIN_RESIZED) {
                 uint32_t *ng = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
                 if (ng)
                     gfx = ng;
                 needs_render = 1;
-            } else if (msg.type == MSG_MOUSE_EVENT) {
+            } else if (msg.sender_pid == comp_pid && msg.type == MSG_MOUSE_EVENT) {
                 Event *ev = (Event *)msg.payload;
                 if (ev->type == EVENT_MOUSE_SCROLL) {
                     grid_scroll += ev->scroll;
@@ -1438,7 +1430,7 @@ int main(void) {
                     cross_drop_active = 0;
                     comp_drag_started = 0;
                 }
-            } else if (msg.type == MSG_KEY_EVENT) {
+            } else if (msg.sender_pid == comp_pid && msg.type == MSG_KEY_EVENT) {
                 uint32_t sc = msg.data1;
                 bool ctrl = (msg.data2 & KEY_MOD_CTRL) != 0;
                 if (((Event *)msg.payload)->type == EVENT_KEY_PRESS) {

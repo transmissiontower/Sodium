@@ -19,5 +19,6 @@ see CARBON.TXT. Source: https://github.com/carbon-design-system/carbon
 The selected Carbon 32px SVG paths were converted to quadratic TrueType
 outlines and assigned private-use code points for use by Sodium. The
 original SVG files and conversion script are included in the source tree.
+CURSOR.RAW is a 22 × 22 alpha mask derived from the Carbon cursor glyph.
 Original npm package SHA-256:
 314f3e18080c203487fc9f4eb013532d95c0a915f4c2d7c054af63632e59e1b1
