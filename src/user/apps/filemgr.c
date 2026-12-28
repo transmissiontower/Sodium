@@ -11,13 +11,12 @@
 #define WIN_W 900
 #define WIN_H 580
 #define HEADER_H 34
-#define SIDEBAR_W 185
-#define CONTENT_X SIDEBAR_W
+#define SIDEBAR_MAX_WIDTH 185
+#define SIDEBAR_MIN_WIDTH 48
 #define CONTENT_Y HEADER_H
 #define SB_ITEM_H 28
 #define SB_ICON_SZ 16
 #define SCROLLBAR_W 8
-#define GCOLS 4
 #define GITEM_W 160
 #define GITEM_H 110
 #define CB_HEADER 0xFF242424u
@@ -586,9 +585,92 @@ static void do_global_search(void) {
     }
     selected = (entry_count > 0) ? 0 : -1;
 }
+static int sidebar_width(void) {
+    int width = gfx_w / 4;
+    if (width < SIDEBAR_MIN_WIDTH)
+        return SIDEBAR_MIN_WIDTH;
+    return width < SIDEBAR_MAX_WIDTH ? width : SIDEBAR_MAX_WIDTH;
+}
+
+static int grid_bottom(void) {
+    return gfx_h - (picker_mode ? PICKER_BAR_H : 0);
+}
+
+typedef struct {
+    int columns, width, height, visible_rows, total_rows;
+} Grid;
+
+static Grid grid_layout(void) {
+    int width = gfx_w - sidebar_width() - SCROLLBAR_W;
+    int height = grid_bottom() - CONTENT_Y;
+    int columns = width / GITEM_W;
+    if (columns < 1)
+        columns = 1;
+    int cell_height = height < GITEM_H ? (height < 76 ? 50 : 76) : GITEM_H;
+    int visible_rows = height / cell_height;
+    if (visible_rows < 1)
+        visible_rows = 1;
+    return (Grid){columns, width / columns, cell_height, visible_rows,
+                  (entry_count + columns - 1) / columns};
+}
+
+static int grid_scroll_limit(Grid grid) {
+    int limit = grid.total_rows - grid.visible_rows;
+    return limit > 0 ? limit : 0;
+}
+
+static int grid_entry_at(Grid grid, int x, int y) {
+    x -= sidebar_width();
+    if (grid.width <= 0 || x < 0 || x >= grid.columns * grid.width ||
+        y < CONTENT_Y || y >= grid_bottom())
+        return -1;
+    int row = (y - CONTENT_Y) / grid.height + grid_scroll;
+    int index = row * grid.columns + x / grid.width;
+    return index >= 0 && index < entry_count ? index : -1;
+}
+
+static int fit_text(int x, int y, const char *text, int width, uint32_t color, bool tail) {
+    if (width <= 0)
+        return 0;
+    char label[128];
+    if (tail) {
+        int full_width = str_w(text);
+        while (*text && full_width > width)
+            full_width -= get_char_width(*text++);
+    }
+    int length = 0, drawn = 0;
+    while (length < (int)sizeof(label) - 1 && text[length]) {
+        int cw = get_char_width(text[length]);
+        if (cw + drawn > width)
+            break;
+        label[length] = text[length];
+        drawn += cw;
+        ++length;
+    }
+    label[length] = 0;
+    dstr(x, y, label, color);
+    return drawn;
+}
+
+static int picker_button_width(void) { return gfx_w < 420 ? 56 : 70; }
+static int picker_cancel_x(void) { return gfx_w - 2 * picker_button_width() - 30; }
+static int picker_action_x(void) { return gfx_w - picker_button_width() - 20; }
+static int picker_field_x(void) { return gfx_w < 420 ? 8 : sidebar_width() + 10; }
+
+static int picker_first_visible_col(void) {
+    int width = picker_cancel_x() - picker_field_x() - 22;
+    int cursor = pfn_cursor < picker_fn_len ? pfn_cursor : picker_fn_len;
+    int first = 0, span = 0;
+    for (int i = 0; i < cursor; ++i)
+        span += get_char_width(picker_filename[i]);
+    while (first < cursor && span >= width)
+        span -= get_char_width(picker_filename[first++]);
+    return first;
+}
+
 static int pfn_x_to_col(int mx) {
-    int tx = SIDEBAR_W + 10 + 8;
-    for (int i = 0; i < picker_fn_len; i++) {
+    int tx = picker_field_x() + 8;
+    for (int i = picker_first_visible_col(); i < picker_fn_len; i++) {
         int cw = get_char_width(picker_filename[i]);
         if (mx < tx + cw / 2)
             return i;
@@ -609,63 +691,66 @@ static void render(void) {
         qk_win_dirty(comp_pid);
         return;
     }
-    int content_w = gfx_w - SIDEBAR_W;
-    int content_h = gfx_h - HEADER_H - (picker_mode ? PICKER_BAR_H : 0);
-    int item_w = GITEM_W;
+    int content_w = gfx_w - sidebar_width();
+    int content_h = grid_bottom() - HEADER_H;
+    Grid grid = grid_layout();
+    int item_w = grid.width;
     fill(0, 0, gfx_w, HEADER_H, CB_HEADER);
     fill(0, HEADER_H - 1, gfx_w, 1, C_SEP);
     {
-        int tw = str_w("Files");
-        dstr((SIDEBAR_W - tw) / 2, (HEADER_H - fh) / 2, "Files", C_TEXT);
+        if (sidebar_width() >= 82) {
+            int tw = str_w("Files");
+            dstr((sidebar_width() + 24 - tw) / 2, (HEADER_H - fh) / 2, "Files", C_TEXT);
+        }
         if (gui_icons) {
             gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
             draw_icon_sized(&ctx2, gui_icons, 8, (HEADER_H - 16) / 2, ICON_SEARCH,
                             search_active ? C_ACCENT : C_DIM, 16);
         }
     }
-    fill(SIDEBAR_W - 1, 0, 1, HEADER_H, C_SEP);
+    fill(sidebar_width() - 1, 0, 1, HEADER_H, C_SEP);
     {
         int icon_y = (HEADER_H - 16) / 2;
         gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
         if (gui_icons) {
-            draw_icon_sized(&ctx2, gui_icons, CONTENT_X + 8, icon_y, ICON_ARROW_LEFT,
+            draw_icon_sized(&ctx2, gui_icons, sidebar_width() + 8, icon_y, ICON_ARROW_LEFT,
                             dir_depth > 0 ? C_TEXT : C_DIM, 16);
-            draw_icon_sized(&ctx2, gui_icons, CONTENT_X + 30, icon_y, ICON_ARROW_RIGHT, C_DIM, 16);
-            draw_icon_sized(&ctx2, gui_icons, CONTENT_X + 52, icon_y, ICON_REFRESH, C_TEXT, 16);
+            draw_icon_sized(&ctx2, gui_icons, sidebar_width() + 30, icon_y, ICON_ARROW_RIGHT, C_DIM, 16);
+            draw_icon_sized(&ctx2, gui_icons, sidebar_width() + 52, icon_y, ICON_REFRESH, C_TEXT, 16);
         } else {
-            dstr(CONTENT_X + 10, (HEADER_H - fh) / 2, "<", dir_depth > 0 ? C_TEXT : C_DIM);
-            dstr(CONTENT_X + 26, (HEADER_H - fh) / 2, ">", C_DIM);
-            dstr(CONTENT_X + 48, (HEADER_H - fh) / 2, "R", C_TEXT);
+            dstr(sidebar_width() + 10, (HEADER_H - fh) / 2, "<", dir_depth > 0 ? C_TEXT : C_DIM);
+            dstr(sidebar_width() + 26, (HEADER_H - fh) / 2, ">", C_DIM);
+            dstr(sidebar_width() + 48, (HEADER_H - fh) / 2, "R", C_TEXT);
         }
     }
     {
-        int pill_x = CONTENT_X + 76;
+        int pill_x = sidebar_width() + 76;
         int pill_y = 5;
         int pill_w = content_w - 84;
         int pill_h = HEADER_H - 10;
         fill_round(pill_x, pill_y, pill_w, pill_h, path_editing ? CB_SEL : CB_SIDEBAR);
         int pill_ty = pill_y + (pill_h - fh) / 2;
         if (path_editing) {
-            dstr(pill_x + 10, pill_ty, edit_buf, C_TEXT);
-            int cx2 = pill_x + 10 + str_w(edit_buf);
+            int text_width = fit_text(pill_x + 10, pill_ty, edit_buf, pill_w - 16, C_TEXT, true);
+            int cx2 = pill_x + 10 + text_width;
             fill(cx2, pill_ty, 1, fh, C_TEXT);
         } else {
             const char *disp = (cur_path[0] == '/' && cur_path[1] == 0) ? "Root" : cur_path;
-            dstr(pill_x + 10, pill_ty, disp, C_TEXT);
+            fit_text(pill_x + 10, pill_ty, disp, pill_w - 16, C_TEXT, true);
         }
     }
-    fill(0, HEADER_H, SIDEBAR_W, gfx_h - HEADER_H, CB_SIDEBAR);
-    fill(SIDEBAR_W - 1, HEADER_H, 1, gfx_h - HEADER_H, C_SEP);
+    fill(0, HEADER_H, sidebar_width(), gfx_h - HEADER_H, CB_SIDEBAR);
+    fill(sidebar_width() - 1, HEADER_H, 1, gfx_h - HEADER_H, C_SEP);
 #define SB_SEARCH_H 26
     if (search_active) {
-        fill(0, HEADER_H, SIDEBAR_W - 1, SB_SEARCH_H, CB_SEL);
-        fill(0, HEADER_H + SB_SEARCH_H - 1, SIDEBAR_W - 1, 1, C_SEP);
+        fill(0, HEADER_H, sidebar_width() - 1, SB_SEARCH_H, CB_SEL);
+        fill(0, HEADER_H + SB_SEARCH_H - 1, sidebar_width() - 1, 1, C_SEP);
         int sty = HEADER_H + (SB_SEARCH_H - fh) / 2;
         if (search_buf[0]) {
-            dstr(8, sty, search_buf, C_TEXT);
-            fill(8 + str_w(search_buf), sty, 1, fh, C_TEXT);
+            int text_width = fit_text(8, sty, search_buf, sidebar_width() - 13, C_TEXT, true);
+            fill(8 + text_width, sty, 1, fh, C_TEXT);
         } else {
-            dstr(8, sty, "Search...", C_DIM);
+            fit_text(8, sty, "Search...", sidebar_width() - 13, C_DIM, false);
             fill(8, sty, 1, fh, C_TEXT);
         }
     }
@@ -686,7 +771,7 @@ static void render(void) {
         int sy = HEADER_H + 8 + sb_extra;
         for (int i = 0; i < sb_count; i++) {
             if (sb[i].kind == 1) {
-                fill(12, sy + 4, SIDEBAR_W - 24, 1, C_SEP);
+                fill(12, sy + 4, sidebar_width() - 24, 1, C_SEP);
                 sy += 12;
                 continue;
             }
@@ -699,11 +784,11 @@ static void render(void) {
                 continue;
             }
             if (i == active_sb)
-                fill_round(6, sy + 2, SIDEBAR_W - 14, SB_ITEM_H - 4, CB_SEL);
+                fill_round(6, sy + 2, sidebar_width() - 14, SB_ITEM_H - 4, CB_SEL);
             else if (i == drop_hover_sb && drag_active)
-                fill_round(6, sy + 2, SIDEBAR_W - 14, SB_ITEM_H - 4, 0xFF3A3A3Au);
+                fill_round(6, sy + 2, sidebar_width() - 14, SB_ITEM_H - 4, 0xFF3A3A3Au);
             else if (i == hover_sb)
-                fill_round(6, sy + 2, SIDEBAR_W - 14, SB_ITEM_H - 4, CB_HOVER);
+                fill_round(6, sy + 2, sidebar_width() - 14, SB_ITEM_H - 4, CB_HOVER);
             uint32_t col = i == active_sb ? C_TEXT : ejected ? 0xFF444444u : C_DIM;
             int row_y = sy + (SB_ITEM_H - fh) / 2;
             if (sb[i].icon_id && gui_icons) {
@@ -711,7 +796,8 @@ static void render(void) {
                 int icon_y = sy + (SB_ITEM_H - SB_ICON_SZ) / 2;
                 draw_icon_sized(&ctx2, gui_icons, 12, icon_y, sb[i].icon_id, col, SB_ICON_SZ);
             }
-            dstr(38, row_y, sb[i].label, col);
+            if (sidebar_width() >= 82)
+                fit_text(38, row_y, sb[i].label, sidebar_width() - 44, col, false);
             sy += SB_ITEM_H;
         }
     }
@@ -720,51 +806,46 @@ static void render(void) {
         const char *msg = search_active ? (search_buf[0] ? "No results" : "Type to search...")
                                         : "Empty directory";
         int tw = str_w(msg);
-        dstr(CONTENT_X + (content_w - tw) / 2, CONTENT_Y + (content_h - fh) / 2, msg, C_DIM);
-        qk_win_dirty(comp_pid);
-        return;
+        int offset = tw < content_w ? (content_w - tw) / 2 : 4;
+        fit_text(sidebar_width() + offset, CONTENT_Y + (content_h - fh) / 2,
+                 msg, content_w - offset - 4, C_DIM, false);
     }
-    int rows_total = (dc + GCOLS - 1) / GCOLS;
-    int rows_vis = content_h / GITEM_H;
-    if (rows_vis < 1)
-        rows_vis = 1;
-    int max_scroll = rows_total - rows_vis;
-    if (max_scroll < 0)
-        max_scroll = 0;
+    int rows_total = grid.total_rows;
+    int rows_vis = grid.visible_rows;
+    int max_scroll = grid_scroll_limit(grid);
     if (grid_scroll > max_scroll)
         grid_scroll = max_scroll;
     if (grid_scroll < 0)
         grid_scroll = 0;
-    int icon_draw = 48;
+    int icon_size = grid.height == GITEM_H ? 40 : grid.height == 76 ? 32 : 24;
+    int icon_top = grid.height == GITEM_H ? 20 : 5;
+#define GICON_SZ 40
     for (int row = 0; row <= rows_vis; row++) {
         int real_row = row + grid_scroll;
         if (real_row >= rows_total)
             break;
-        for (int col = 0; col < GCOLS; col++) {
-            int idx = real_row * GCOLS + col;
+        for (int col = 0; col < grid.columns; col++) {
+            int idx = real_row * grid.columns + col;
             if (idx >= dc)
                 break;
             fm_entry_t *e = &entries[idx];
-            int cx = CONTENT_X + col * item_w;
-            int cy = CONTENT_Y + row * GITEM_H;
-            if (cy >= gfx_h)
-                continue;
-            int visible_h = gfx_h - cy;
+            int cx = sidebar_width() + col * item_w;
+            int cy = CONTENT_Y + row * grid.height;
+            int visible_h = grid_bottom() - cy;
             if (visible_h <= 0)
                 continue;
             if (idx == selected || idx == hover_grid) {
                 int bx = cx + 10, by = cy + 6;
                 int bw = item_w - 20;
-                int bh = GITEM_H - 12;
+                int bh = grid.height - 12;
                 if (bh > visible_h - 4)
                     bh = visible_h - 4;
                 fill_round(bx, by, bw, bh, idx == selected ? CB_SEL : CB_HOVER);
             }
             if (gui_icons) {
-#define GICON_SZ 40
-                int ix = cx + (item_w - GICON_SZ) / 2;
-                int iy = cy + 20;
-                gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
+                int ix = cx + (item_w - icon_size) / 2;
+                int iy = cy + icon_top;
+                gfx_context_t ctx2 = {gfx, (uint32_t)gfx_w, (uint32_t)grid_bottom(), (uint32_t)gfx_w * 4};
                 int is_img = str_ends_ext(e->name, "BMP") || str_ends_ext(e->name, "PNG") ||
                              str_ends_ext(e->name, "JPG");
                 uint32_t icon_id = e->is_dir ? ICON_FOLDER
@@ -779,11 +860,10 @@ static void render(void) {
                               : str_ends_ext(e->name, "BIN") ? 0xFFCC9944u
                               : is_img                       ? 0xFF88AADDu
                                                              : C_TEXT;
-                draw_icon_sized(&ctx2, gui_icons, ix, iy, icon_id, ic, GICON_SZ);
-                (void)icon_draw;
+                draw_icon_sized(&ctx2, gui_icons, ix, iy, icon_id, ic, icon_size);
             }
-            int ty = cy + 20 + GICON_SZ + 6;
-            if (ty + fh <= gfx_h) {
+            int ty = cy + icon_top + icon_size + 6;
+            if (ty + fh <= grid_bottom()) {
                 char label[16];
                 strncpy(label, e->name, 15);
                 label[15] = 0;
@@ -818,23 +898,25 @@ static void render(void) {
 
     if (picker_mode) {
         int bar_y = gfx_h - PICKER_BAR_H;
-        fill(SIDEBAR_W, bar_y, gfx_w - SIDEBAR_W, PICKER_BAR_H, CB_HEADER);
-        fill(SIDEBAR_W, bar_y, gfx_w - SIDEBAR_W, 1, C_SEP);
+        int bar_x = gfx_w < 420 ? 0 : sidebar_width();
+        fill(bar_x, bar_y, gfx_w - bar_x, PICKER_BAR_H, CB_HEADER);
+        fill(bar_x, bar_y, gfx_w - bar_x, 1, C_SEP);
 
-        int cancel_x = gfx_w - 170;
-        int action_x = gfx_w - 90;
+        int cancel_x = picker_cancel_x();
+        int action_x = picker_action_x();
+        int button_w = picker_button_width();
         const char *action_label = (picker_mode == 2) ? "Save" : "Open";
 
-        fill_round(cancel_x, bar_y + 6, 70, 24, CB_SEL);
+        fill_round(cancel_x, bar_y + 6, button_w, 24, CB_SEL);
         int cw = str_w("Cancel");
-        dstr(cancel_x + (70 - cw) / 2, bar_y + 10, "Cancel", C_TEXT);
+        dstr(cancel_x + (button_w - cw) / 2, bar_y + 10, "Cancel", C_TEXT);
 
-        fill_round(action_x, bar_y + 6, 70, 24, C_ACCENT);
+        fill_round(action_x, bar_y + 6, button_w, 24, C_ACCENT);
         int aw = str_w(action_label);
-        dstr(action_x + (70 - aw) / 2, bar_y + 10, action_label, 0xFF1A1A1Au);
+        dstr(action_x + (button_w - aw) / 2, bar_y + 10, action_label, 0xFF1A1A1Au);
 
         if (picker_mode == 2) {
-            int field_x = SIDEBAR_W + 10;
+            int field_x = picker_field_x();
             int field_w = cancel_x - field_x - 10;
             fill_round(field_x, bar_y + 6, field_w, 24, CB_SIDEBAR);
             if (picker_filename[0]) {
@@ -845,8 +927,11 @@ static void render(void) {
                     ps0 = pfn_sel_start < pfn_sel_end ? pfn_sel_start : pfn_sel_end;
                     ps1 = pfn_sel_start < pfn_sel_end ? pfn_sel_end : pfn_sel_start;
                 }
-                for (int ci = 0; ci < picker_fn_len; ci++) {
+                int first = picker_first_visible_col();
+                for (int ci = first; ci < picker_fn_len; ci++) {
                     int cw = get_char_width(picker_filename[ci]);
+                    if (tx + cw >= field_x + field_w - 4)
+                        break;
                     if (ps0 >= 0 && ci >= ps0 && ci < ps1)
                         fill(tx, bar_y + 8, cw, 20, 0xFF264F78u);
                     tx = draw_codepoint_vector(&ctx2, tx, bar_y + 25, (uint8_t)picker_filename[ci],
@@ -854,12 +939,13 @@ static void render(void) {
                 }
                 if (picker_fn_editing && ps0 < 0) {
                     int cx2 = field_x + 8;
-                    for (int ci = 0; ci < pfn_cursor && ci < picker_fn_len; ci++)
+                    for (int ci = first; ci < pfn_cursor && ci < picker_fn_len; ci++)
                         cx2 += get_char_width(picker_filename[ci]);
-                    fill(cx2, bar_y + 8, 1, 20, C_TEXT);
+                    if (cx2 < field_x + field_w - 4)
+                        fill(cx2, bar_y + 8, 1, 20, C_TEXT);
                 }
             } else {
-                dstr(field_x + 8, bar_y + 10, "Filename...", C_DIM);
+                fit_text(field_x + 8, bar_y + 10, "Filename...", field_w - 12, C_DIM, false);
                 if (picker_fn_editing)
                     fill(field_x + 8, bar_y + 8, 1, 20, C_TEXT);
             }
@@ -903,8 +989,8 @@ static void render(void) {
     }
 
     if (cross_drop_active) {
-        int cax = CONTENT_X + 6, cay = HEADER_H + 6;
-        int caw = gfx_w - CONTENT_X - 12, cah = gfx_h - HEADER_H - 12;
+        int cax = sidebar_width() + 6, cay = HEADER_H + 6;
+        int caw = gfx_w - sidebar_width() - 12, cah = gfx_h - HEADER_H - 12;
         fill_alpha(cax, cay, caw, cah, 0x182E2E2Eu);
 
         fill_round(cax, cay, caw, cah, 0xFF484848u);
@@ -1173,21 +1259,34 @@ int main(void) {
                     needs_render = 1;
                 }
             } else if (msg.sender_pid == comp_pid && msg.type == MSG_WIN_RESIZED) {
+                int first_entry = grid_scroll * grid_layout().columns;
                 uint32_t *ng = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
-                if (ng)
+                if (ng) {
                     gfx = ng;
-                needs_render = 1;
+                    Grid grid = grid_layout();
+                    grid_scroll = first_entry / grid.columns;
+                    int limit = grid_scroll_limit(grid);
+                    if (grid_scroll > limit)
+                        grid_scroll = limit;
+                    hover_grid = hover_sb = -1;
+                    needs_render = 1;
+                }
             } else if (msg.sender_pid == comp_pid && msg.type == MSG_MOUSE_EVENT) {
                 Event *ev = (Event *)msg.payload;
                 if (ev->type == EVENT_MOUSE_SCROLL) {
                     grid_scroll += ev->scroll;
+                    int limit = grid_scroll_limit(grid_layout());
+                    if (grid_scroll < 0)
+                        grid_scroll = 0;
+                    if (grid_scroll > limit)
+                        grid_scroll = limit;
                     needs_render = 1;
                 } else if (ev->type == EVENT_MOUSE_MOVE) {
                     int mx = ev->x;
                     int my = ev->y - TITLE_BAR_HEIGHT;
                     int new_hsb = -1, new_hg = -1;
                     int sb_extra_h = search_active ? SB_SEARCH_H : 0;
-                    if (mx >= 0 && mx < SIDEBAR_W && my >= HEADER_H) {
+                    if (mx >= 0 && mx < sidebar_width() && my >= HEADER_H && my < grid_bottom()) {
                         int sy2 = HEADER_H + 8 + sb_extra_h;
                         for (int i = 0; i < sb_count; i++) {
                             if (sb[i].kind == 1) {
@@ -1204,16 +1303,7 @@ int main(void) {
                             sy2 += SB_ITEM_H;
                         }
                     }
-                    if (mx >= CONTENT_X && mx < CONTENT_X + GCOLS * GITEM_W && my >= CONTENT_Y) {
-                        int col2 = (mx - CONTENT_X) / GITEM_W;
-                        int rows_vis2 = (gfx_h - HEADER_H) / GITEM_H;
-                        int row2 = (my - CONTENT_Y) / GITEM_H;
-                        if (row2 >= 0 && row2 <= rows_vis2) {
-                            int idx2 = (row2 + grid_scroll) * GCOLS + col2;
-                            if (idx2 >= 0 && idx2 < entry_count)
-                                new_hg = idx2;
-                        }
-                    }
+                    new_hg = grid_entry_at(grid_layout(), mx, my);
                     if (pfn_mouse_sel && picker_fn_editing) {
                         int col = pfn_x_to_col(mx);
                         pfn_sel_end = col;
@@ -1249,7 +1339,7 @@ int main(void) {
                         }
                         if (drag_active) {
                             int new_dsb = -1;
-                            if (mx >= 0 && mx < SIDEBAR_W && my >= HEADER_H) {
+                            if (mx >= 0 && mx < sidebar_width() && my >= HEADER_H) {
                                 int sy2 = HEADER_H + 8 + sb_extra_h;
                                 for (int i = 0; i < sb_count; i++) {
                                     if (sb[i].kind == 1) { sy2 += 12; continue; }
@@ -1277,18 +1367,18 @@ int main(void) {
                 } else if (ev->type == EVENT_MOUSE_DOWN && ev->button == MOUSE_BTN_LEFT) {
                     int cx = ev->x;
                     int cy = ev->y - TITLE_BAR_HEIGHT;
-                    if (cy >= 0 && cy < HEADER_H && cx >= CONTENT_X + 4 && cx < CONTENT_X + 38 &&
+                    if (cy >= 0 && cy < HEADER_H && cx >= sidebar_width() + 4 && cx < sidebar_width() + 38 &&
                         dir_depth > 0) {
                         dir_depth--;
                         cur_cluster = dir_stack[dir_depth];
                         rebuild_path();
                         load_dir();
                         needs_render = 1;
-                    } else if (cy >= 0 && cy < HEADER_H && cx >= CONTENT_X + 48 &&
-                               cx < CONTENT_X + 70) {
+                    } else if (cy >= 0 && cy < HEADER_H && cx >= sidebar_width() + 48 &&
+                               cx < sidebar_width() + 70) {
                         load_dir();
                         needs_render = 1;
-                    } else if (cy >= 5 && cy < HEADER_H - 5 && cx >= CONTENT_X + 76 &&
+                    } else if (cy >= 5 && cy < HEADER_H - 5 && cx >= sidebar_width() + 76 &&
                                cx < gfx_w - 8) {
                         if (!path_editing) {
                             path_editing = 1;
@@ -1297,7 +1387,7 @@ int main(void) {
                             edit_len = strlen(edit_buf);
                             needs_render = 1;
                         }
-                    } else if (cx >= 0 && cx < SIDEBAR_W && cy >= 0 && cy < HEADER_H) {
+                    } else if (cx >= 0 && cx < sidebar_width() && cy >= 0 && cy < HEADER_H) {
                         search_active = !search_active;
                         if (!search_active) {
                             search_buf[0] = 0;
@@ -1310,7 +1400,8 @@ int main(void) {
                             do_global_search();
                         }
                         needs_render = 1;
-                    } else if (cx >= 0 && cx < SIDEBAR_W && cy >= HEADER_H) {
+                    } else if (cx >= 0 && cx < sidebar_width() && cy >= HEADER_H &&
+                               (gfx_w >= 420 || cy < grid_bottom())) {
                         int sb_extra_c = search_active ? SB_SEARCH_H : 0;
                         int sy = HEADER_H + 8 + sb_extra_c;
                         for (int i = 0; i < sb_count; i++) {
@@ -1349,12 +1440,13 @@ int main(void) {
                         }
                     } else if (picker_mode && cy >= (int)(gfx_h - PICKER_BAR_H)) {
                         int bar_y = gfx_h - PICKER_BAR_H;
-                        int cancel_x = gfx_w - 170;
-                        int action_x = gfx_w - 90;
-                        if (cx >= cancel_x && cx < cancel_x + 70 && cy >= bar_y + 6 &&
+                        int cancel_x = picker_cancel_x();
+                        int action_x = picker_action_x();
+                        int button_w = picker_button_width();
+                        if (cx >= cancel_x && cx < cancel_x + button_w && cy >= bar_y + 6 &&
                             cy < bar_y + 30) {
                             picker_send_cancel();
-                        } else if (cx >= action_x && cx < action_x + 70 && cy >= bar_y + 6 &&
+                        } else if (cx >= action_x && cx < action_x + button_w && cy >= bar_y + 6 &&
                                    cy < bar_y + 30) {
                             if (picker_mode == 1 && selected >= 0 && !entries[selected].is_dir) {
                                 char fp[128];
@@ -1365,7 +1457,7 @@ int main(void) {
                                 picker_build_path(fp, sizeof(fp), picker_filename);
                                 picker_send_result(fp);
                             }
-                        } else if (picker_mode == 2 && cx >= SIDEBAR_W + 10 && cx < cancel_x - 10) {
+                        } else if (picker_mode == 2 && cx >= picker_field_x() && cx < cancel_x - 10) {
                             picker_fn_editing = 1;
                             int pcol = pfn_x_to_col(cx);
                             pfn_cursor = pcol;
@@ -1374,12 +1466,9 @@ int main(void) {
                             pfn_mouse_sel = true;
                             needs_render = 1;
                         }
-                    } else if (cx >= CONTENT_X && cx < CONTENT_X + GCOLS * GITEM_W &&
-                               cy >= CONTENT_Y) {
-                        int col = (cx - CONTENT_X) / GITEM_W;
-                        int row_s = (cy - CONTENT_Y) / GITEM_H;
-                        int idx = (row_s + grid_scroll) * GCOLS + col;
-                        if (idx >= 0 && idx < entry_count) {
+                    } else {
+                        int idx = grid_entry_at(grid_layout(), cx, cy);
+                        if (idx >= 0) {
                             mouse_held = 1;
                             mouse_held_x = ev->x;
                             mouse_held_y = ev->y;
@@ -1588,11 +1677,8 @@ int main(void) {
                             }
                         }
                     } else {
-                        int rows_total_k = (entry_count + GCOLS - 1) / GCOLS;
-                        int rows_vis_k = (gfx_h - HEADER_H) / GITEM_H;
-                        int max_s = rows_total_k - rows_vis_k;
-                        if (max_s < 0)
-                            max_s = 0;
+                        Grid grid = grid_layout();
+                        int max_s = grid_scroll_limit(grid);
                         if (sc == KEY_LEFT) {
                             if (selected > 0)
                                 selected--;
@@ -1602,12 +1688,12 @@ int main(void) {
                                 selected++;
                             needs_render = 1;
                         } else if (sc == KEY_UP) {
-                            if (selected >= GCOLS)
-                                selected -= GCOLS;
+                            if (selected >= grid.columns)
+                                selected -= grid.columns;
                             needs_render = 1;
                         } else if (sc == KEY_DOWN) {
-                            if (selected + GCOLS < entry_count)
-                                selected += GCOLS;
+                            if (selected + grid.columns < entry_count)
+                                selected += grid.columns;
                             needs_render = 1;
                         } else if (sc == KEY_ENTER) {
                             if (selected >= 0) {
@@ -1629,11 +1715,11 @@ int main(void) {
                             needs_render = 1;
                         }
                         if (needs_render && selected >= 0) {
-                            int sel_row = selected / GCOLS;
+                            int sel_row = selected / grid.columns;
                             if (sel_row < grid_scroll)
                                 grid_scroll = sel_row;
-                            if (sel_row >= grid_scroll + rows_vis_k)
-                                grid_scroll = sel_row - rows_vis_k + 1;
+                            if (sel_row >= grid_scroll + grid.visible_rows)
+                                grid_scroll = sel_row - grid.visible_rows + 1;
                             if (grid_scroll > max_s)
                                 grid_scroll = max_s;
                             if (grid_scroll < 0)

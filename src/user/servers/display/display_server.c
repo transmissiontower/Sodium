@@ -12,12 +12,17 @@
 #define FOCUS_COLOR 0xFF629BFFu
 #define RECEIVE_BATCH_SIZE 32
 #define CURSOR_SIZE 22
+#define RESIZE_RETRY_MS 100
+#define RESIZE_NOTICE_LIMIT 8
 
 typedef struct {
     int owner_pid;
     uint32_t id;
     uint32_t *pixels;
-    uint32_t x, y, width, height, bytes;
+    uint32_t x, y, width, height;
+    uint32_t *spare_pixels;
+    uint32_t pending_width, pending_height;
+    unsigned resize_notices;
     bool ready;
     bool presented;
 } Surface;
@@ -32,12 +37,16 @@ static Surface *pointer_grab;
 static struct {
     Surface *surface;
     uint32_t token;
+    uint8_t button;
+    uint32_t preview_width, preview_height;
     bool active;
 } wm_drag;
 static int wm_pid;
 static int pointer_x, pointer_y;
 static uint8_t cursor_mask[CURSOR_SIZE][CURSOR_SIZE];
 static bool repaint_pending;
+static bool resize_alarm_armed;
+static bool resize_alarm_fired;
 
 static void load_cursor(void) {
     int storage_pid = qk_get_server_pid(QK_SERVER_STORAGE);
@@ -63,9 +72,9 @@ static void draw_cursor(int offset, uint32_t color) {
                                  color, cursor_mask[y][x]);
 }
 
-static bool has_mapping(const Surface *surface) {
+static bool buffer_is_mapped(const Surface *surface, const uint32_t *pixels) {
     return qk_shared_buffer_installed(surface->owner_pid, surface->id,
-                                      (uint32_t)(uintptr_t)surface->pixels) == 1;
+                                      (uint32_t)(uintptr_t)pixels) == 1;
 }
 
 static Surface *surface_for_owner(int pid) {
@@ -92,13 +101,34 @@ static void draw_surface(const Surface *surface) {
     }
 }
 
+static void draw_resize_preview(void) {
+    if (!wm_drag.preview_width)
+        return;
+    int x = wm_drag.surface->x;
+    int y = wm_drag.surface->y;
+    int w = wm_drag.preview_width;
+    int h = wm_drag.preview_height;
+    gfx_rect_fill(&scanout, x, y, w, 2, FOCUS_COLOR);
+    gfx_rect_fill(&scanout, x, y + h - 2, w, 2, FOCUS_COLOR);
+    gfx_rect_fill(&scanout, x, y + 2, 2, h - 4, FOCUS_COLOR);
+    gfx_rect_fill(&scanout, x + w - 2, y + 2, 2, h - 4, FOCUS_COLOR);
+}
+
+static void clear_resize_preview(void) {
+    if (wm_drag.preview_width) {
+        wm_drag.preview_width = 0;
+        repaint_pending = true;
+    }
+}
+
 static void paint(bool full_batch) {
     gfx_rect_fill(&scanout, 0, 0, scanout.width, scanout.height, BACKGROUND_COLOR);
     bool drawn[MAX_SURFACES] = {false};
     Surface *top = 0;
     for (uint32_t i = 0; i < surface_count; ++i) {
         Surface *surface = stack[i];
-        if ((surface->ready || full_batch) && has_mapping(surface)) {
+        if (surface->presented || ((surface->ready || full_batch) &&
+                                   buffer_is_mapped(surface, surface->pixels))) {
             draw_surface(surface);
             drawn[i] = true;
             top = surface;
@@ -107,6 +137,7 @@ static void paint(bool full_batch) {
     if (top)
         gfx_rect_fill(&scanout, top->x, (int)top->y - 2, top->width, 2, FOCUS_COLOR);
 
+    draw_resize_preview();
     draw_cursor(1, BACKGROUND_COLOR);
     draw_cursor(0, 0xFFFFFFFFu);
 
@@ -120,18 +151,32 @@ static void paint(bool full_batch) {
 
 static void retire_surface(uint32_t index) {
     Surface *surface = stack[index];
-    if (qk_retire_shared_buffer((uint32_t)(uintptr_t)surface->pixels) != 0)
+    if (qk_retire_shared_buffer((uint32_t)(uintptr_t)surface->pixels) != 0 ||
+        (surface->spare_pixels &&
+         qk_retire_shared_buffer((uint32_t)(uintptr_t)surface->spare_pixels) != 0))
         return;
     if (pointer_grab == surface)
         pointer_grab = 0;
     if (wm_drag.surface == surface) {
+        clear_resize_preview();
         wm_drag.surface = 0;
         wm_drag.active = false;
     }
     surface->owner_pid = 0;
+    surface->pending_width = 0;
     --surface_count;
     for (uint32_t i = index; i < surface_count; ++i)
         stack[i] = stack[i + 1];
+    repaint_pending = true;
+}
+
+static void commit_resize(Surface *surface) {
+    uint32_t *old_pixels = surface->pixels;
+    surface->pixels = surface->spare_pixels;
+    surface->spare_pixels = old_pixels;
+    surface->width = surface->pending_width;
+    surface->height = surface->pending_height;
+    surface->pending_width = 0;
     repaint_pending = true;
 }
 
@@ -143,8 +188,12 @@ static void reap_missing_owners(void) {
     for (uint32_t i = surface_count; i > 0; --i) {
         Surface *surface = stack[i - 1];
         if (surface->presented) {
-            if (!has_mapping(surface))
-                retire_surface(i - 1);
+            if (!buffer_is_mapped(surface, surface->pixels)) {
+                if (surface->pending_width && buffer_is_mapped(surface, surface->spare_pixels))
+                    commit_resize(surface);
+                else
+                    retire_surface(i - 1);
+            }
             continue;
         }
         if (!listed) {
@@ -162,8 +211,8 @@ static void reap_missing_owners(void) {
     }
 }
 
-static bool reserve_pixels(Surface *surface) {
-    if (surface->pixels)
+static bool reserve_pixels(uint32_t **pixels) {
+    if (*pixels)
         return true;
 
     int end = qk_sbrk(0);
@@ -172,7 +221,7 @@ static bool reserve_pixels(Surface *surface) {
     uint32_t address = ((uint32_t)end + PAGE_BYTES - 1) & ~(PAGE_BYTES - 1);
     if (qk_sbrk(address - (uint32_t)end + surface_capacity) != end)
         return false;
-    surface->pixels = (uint32_t *)(uintptr_t)address;
+    *pixels = (uint32_t *)(uintptr_t)address;
     return true;
 }
 
@@ -203,7 +252,7 @@ static uint32_t allocate_surface(const message_t *request) {
         Surface *surface = &surfaces[i];
         if (surface->owner_pid)
             continue;
-        if (!reserve_pixels(surface))
+        if (!reserve_pixels(&surface->pixels))
             return 0;
         memset(surface->pixels, 0, surface_capacity);
         surface->owner_pid = request->sender_pid;
@@ -212,7 +261,6 @@ static uint32_t allocate_surface(const message_t *request) {
         surface->y = slot_position(framebuffer.height - height, i);
         surface->width = width;
         surface->height = height;
-        surface->bytes = (uint32_t)bytes;
         surface->ready = false;
         surface->presented = false;
         for (uint32_t z = surface_count; z > position; --z)
@@ -235,12 +283,17 @@ static void map_surface(const message_t *request) {
     message_t reply = {.type = MSG_ERROR};
     Surface *surface = surface_for_owner(request->sender_pid);
     if (surface && request->data1 == surface->id) {
-        uint32_t address = (uint32_t)(uintptr_t)surface->pixels;
-        if (qk_grant_shared_buffer(surface->owner_pid, surface->id, address, surface->bytes) == 0) {
+        bool resizing = surface->pending_width != 0;
+        uint32_t *pixels = resizing ? surface->spare_pixels : surface->pixels;
+        uint32_t width = resizing ? surface->pending_width : surface->width;
+        uint32_t height = resizing ? surface->pending_height : surface->height;
+        uint32_t size = width * height * sizeof(*pixels);
+        uint32_t address = (uint32_t)(uintptr_t)pixels;
+        if (qk_grant_shared_buffer(surface->owner_pid, surface->id, address, size) == 0) {
             reply.type = MSG_WIN_BUFFER_INFO;
-            reply.data1 = surface->bytes;
-            reply.data2 = surface->width;
-            reply.data3 = surface->height;
+            reply.data1 = size;
+            reply.data2 = width;
+            reply.data3 = height;
             memcpy(reply.payload, &address, sizeof(address));
         }
     }
@@ -281,20 +334,25 @@ static void send_pointer_event(Surface *surface, message_t *message, Event event
     qk_sys_ipc_send(surface->owner_pid, message);
 }
 
-static bool handle_move_gesture(Surface *target, Event event) {
-    bool left_press = event.type == EVENT_MOUSE_DOWN && event.button == MOUSE_BTN_LEFT;
-    if (left_press) {
+static bool handle_window_gesture(Surface *target, Event event) {
+    bool drag_press = event.type == EVENT_MOUSE_DOWN &&
+                      (event.button == MOUSE_BTN_LEFT || event.button == MOUSE_BTN_RIGHT);
+    if (drag_press && (!wm_drag.active || wm_drag.button == event.button)) {
+        clear_resize_preview();
         wm_drag.active = false;
         wm_drag.surface = 0;
         if (!target || pointer_grab || !(event.modifiers & KEY_MOD_ALT))
             return false;
         wm_drag.active = true;
+        wm_drag.button = event.button;
         if (wm_pid < 0)
             return true;
         if (++wm_drag.token == 0)
             ++wm_drag.token;
+        bool resizing = event.button == MOUSE_BTN_RIGHT;
         message_t begin = {.type = MSG_WM_DRAG_BEGIN, .data1 = wm_drag.token,
-                           .data2 = target->x, .data3 = target->y};
+                           .data2 = resizing ? target->width : target->x,
+                           .data3 = resizing ? target->height : target->y};
         memcpy(begin.payload, &event, sizeof(event));
         if (qk_sys_ipc_send(wm_pid, &begin) != 0)
             return true;
@@ -305,12 +363,13 @@ static bool handle_move_gesture(Surface *target, Event event) {
     if (!wm_drag.active)
         return false;
 
-    bool release = (event.type == EVENT_MOUSE_UP && event.button == MOUSE_BTN_LEFT) ||
-                   (event.type == EVENT_MOUSE_MOVE && !(event.button & MOUSE_BTN_LEFT));
+    bool release = (event.type == EVENT_MOUSE_UP && event.button == wm_drag.button) ||
+                   (event.type == EVENT_MOUSE_MOVE && !(event.button & wm_drag.button));
     if (release) {
         event.type = EVENT_MOUSE_UP;
-        event.button = MOUSE_BTN_LEFT;
+        event.button = wm_drag.button;
         wm_drag.active = false;
+        clear_resize_preview();
     }
     if (wm_drag.surface && (release || event.type == EVENT_MOUSE_MOVE)) {
         message_t update = {.type = MSG_WM_DRAG_UPDATE, .data1 = wm_drag.token};
@@ -326,22 +385,97 @@ static uint32_t clamp_position(int32_t position, uint32_t limit) {
     return (uint32_t)position < limit ? (uint32_t)position : limit;
 }
 
-static void move_surface(const message_t *request) {
+static uint32_t clamp_size(int32_t size, uint32_t minimum, uint32_t limit) {
+    if (minimum > limit)
+        minimum = limit;
+    if (size < (int32_t)minimum)
+        return minimum;
+    return (uint32_t)size < limit ? (uint32_t)size : limit;
+}
+
+static void notify_resize(Surface *surface) {
+    message_t note = {.type = MSG_WIN_RESIZED, .data1 = surface->pending_width,
+                      .data2 = surface->pending_height};
+    qk_sys_ipc_send(surface->owner_pid, &note);
+    ++surface->resize_notices;
+}
+
+static bool offer_resize(Surface *surface, uint32_t width, uint32_t height) {
+    if (width == surface->width && height == surface->height)
+        return true;
+    if (surface->pending_width || !reserve_pixels(&surface->spare_pixels))
+        return false;
+
+    uint32_t bytes = width * height * sizeof(uint32_t);
+    memset(surface->spare_pixels, 0, (bytes + PAGE_BYTES - 1) & ~(PAGE_BYTES - 1));
+    uint32_t copy_width = width < surface->width ? width : surface->width;
+    uint32_t copy_height = height < surface->height ? height : surface->height;
+    for (uint32_t row = 0; row < copy_height; ++row)
+        memcpy(surface->spare_pixels + row * width, surface->pixels + row * surface->width,
+               copy_width * sizeof(uint32_t));
+    surface->pending_width = width;
+    surface->pending_height = height;
+    surface->resize_notices = 0;
+    notify_resize(surface);
+    return true;
+}
+
+static bool resize_surface(Surface *surface, const message_t *request, bool final) {
+    uint32_t width = clamp_size((int32_t)request->data2, WINDOW_MIN_WIDTH,
+                                framebuffer.width - surface->x);
+    uint32_t height = clamp_size((int32_t)request->data3, WINDOW_MIN_HEIGHT - TITLE_BAR_HEIGHT,
+                                 framebuffer.height - surface->y);
+    if ((uint64_t)width * height * sizeof(uint32_t) > surface_capacity)
+        return false;
+    if (surface->pending_width) {
+        if (final) {
+            surface->resize_notices = 0;
+            notify_resize(surface);
+        }
+        return false;
+    }
+    if (final)
+        return offer_resize(surface, width, height);
+    if (wm_drag.active) {
+        wm_drag.preview_width = width;
+        wm_drag.preview_height = height;
+        repaint_pending = true;
+    }
+    return true;
+}
+
+static void move_surface(Surface *surface, const message_t *request) {
+    uint32_t width = surface->width > surface->pending_width ? surface->width : surface->pending_width;
+    uint32_t pending_height = surface->pending_width ? surface->pending_height : 0;
+    uint32_t height = surface->height > pending_height ? surface->height : pending_height;
+    uint32_t x = clamp_position((int32_t)request->data2, framebuffer.width - width);
+    uint32_t y = clamp_position((int32_t)request->data3, framebuffer.height - height);
+    if (surface->x != x || surface->y != y) {
+        surface->x = x;
+        surface->y = y;
+        repaint_pending = true;
+    }
+}
+
+static void configure_surface(const message_t *request) {
     if (request->sender_pid != wm_pid)
         return;
     message_t reply = {.type = MSG_ERROR};
     Surface *surface = wm_drag.surface;
-    if (surface && surface->presented && request->data1 == wm_drag.token) {
-        uint32_t x = clamp_position((int32_t)request->data2, framebuffer.width - surface->width);
-        uint32_t y = clamp_position((int32_t)request->data3, framebuffer.height - surface->height);
-        if (surface->x != x || surface->y != y) {
-            surface->x = x;
-            surface->y = y;
-            repaint_pending = true;
+    bool resizing = request->type == MSG_WM_RESIZE;
+    uint8_t button = resizing ? MOUSE_BTN_RIGHT : MOUSE_BTN_LEFT;
+    bool final = request->payload[0] != 0;
+    if (surface && surface->presented && request->data1 == wm_drag.token &&
+        button == wm_drag.button && (!final || !wm_drag.active)) {
+        if (resizing) {
+            if (resize_surface(surface, request, final))
+                reply.type = MSG_OK;
+        } else {
+            move_surface(surface, request);
+            reply.type = MSG_OK;
         }
-        if (request->payload[0] && !wm_drag.active)
+        if (final)
             wm_drag.surface = 0;
-        reply.type = MSG_OK;
     }
     qk_sys_ipc_send(wm_pid, &reply);
 }
@@ -359,7 +493,7 @@ static void handle_pointer(message_t *message) {
     pointer_y = event.y;
 
     Surface *target = pointer_grab ? pointer_grab : surface_at_pointer();
-    if (handle_move_gesture(target, event))
+    if (handle_window_gesture(target, event))
         return;
     if (!target)
         return;
@@ -381,6 +515,11 @@ static void handle_pointer(message_t *message) {
 }
 
 static void handle_message(message_t *message) {
+    if (message->type == MSG_ALARM && message->sender_pid == 0) {
+        resize_alarm_armed = false;
+        resize_alarm_fired = true;
+        return;
+    }
     if (message->type == MSG_PROCESS_TERMINATED && message->sender_pid == 0) {
         for (uint32_t i = 0; i < surface_count; ++i) {
             if ((uint32_t)stack[i]->owner_pid == message->data1) {
@@ -403,7 +542,7 @@ static void handle_message(message_t *message) {
         break;
     case MSG_WIN_DIRTY:
         surface = surface_for_owner(message->sender_pid);
-        if (surface && has_mapping(surface)) {
+        if (surface && buffer_is_mapped(surface, surface->pixels)) {
             surface->ready = true;
             repaint_pending = true;
         }
@@ -418,7 +557,8 @@ static void handle_message(message_t *message) {
             handle_pointer(message);
         break;
     case MSG_WM_MOVE:
-        move_surface(message);
+    case MSG_WM_RESIZE:
+        configure_surface(message);
         break;
     case MSG_CLIP_GET:
         if (surface_for_owner(message->sender_pid)) {
@@ -427,6 +567,21 @@ static void handle_message(message_t *message) {
         }
         break;
     }
+}
+
+static void retry_resizes(void) {
+    bool pending = false;
+    for (uint32_t i = 0; i < surface_count; ++i) {
+        Surface *surface = stack[i];
+        if (surface->pending_width && surface->resize_notices < RESIZE_NOTICE_LIMIT) {
+            if (resize_alarm_fired)
+                notify_resize(surface);
+            pending |= surface->resize_notices < RESIZE_NOTICE_LIMIT;
+        }
+    }
+    resize_alarm_fired = false;
+    if (pending && !resize_alarm_armed)
+        resize_alarm_armed = qk_set_alarm(RESIZE_RETRY_MS) == 0;
 }
 
 static void receive_batch(void) {
@@ -440,6 +595,7 @@ static void receive_batch(void) {
         ++received;
     }
     reap_missing_owners();
+    retry_resizes();
     bool full_batch = received == RECEIVE_BATCH_SIZE && surface_count > 0;
     if (repaint_pending || full_batch) {
         repaint_pending = false;

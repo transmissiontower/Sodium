@@ -53,6 +53,7 @@ typedef struct {
 #define MSG_WM_DRAG_BEGIN 75
 #define MSG_WM_DRAG_UPDATE 76
 #define MSG_WM_MOVE 77
+#define MSG_WM_RESIZE 78
 #define MSG_ALARM 500
 #define MSG_SIGNAL 501
 #define MSG_TERM_ATTACH 600
