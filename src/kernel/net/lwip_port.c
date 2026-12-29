@@ -12,6 +12,9 @@
 #include "lwip/etharp.h"
 #include "lwip/dns.h"
 #include "lwip/dhcp.h"
+#include "lwip/raw.h"
+#include "lwip/inet_chksum.h"
+#include "lwip/prot/icmp.h"
 #include "netif/ethernet.h"
 #include "string.h"
 
@@ -20,7 +23,6 @@
 
 static struct netif sodium_netif;
 static uint8_t frame_buffer[LWIP_FRAME_CAPACITY];
-static uint8_t configured;
 static uint8_t active;
 static uint8_t dhcp_started;
 static uint32_t prng_state[16];
@@ -140,8 +142,30 @@ typedef struct {
  * once both the waiting process and the callback have released it. */
 static resolve_result_t requests[DNS_TABLE_SIZE];
 
+/* A process can be killed while sleeping in ping. No callback may retain
+ * a pointer into a process stack or user mapping. */
+typedef struct {
+    struct raw_pcb *pcb;
+    int owner_pid;
+    uint16_t id, sequence;
+    uint32_t cookie;
+    uint64_t start_us;
+    qk_ping_reply_t reply;
+    uint8_t received;
+} ping_request_t;
+
+static ping_request_t probes[MEMP_NUM_RAW_PCB];
+
+static void release_probe(ping_request_t *probe) {
+    raw_remove(probe->pcb);
+    memset(probe, 0, sizeof(*probe));
+}
+
 void lwip_port_release_owner(int pid) {
     uint64_t flags = arm_irq_save();
+    for (unsigned i = 0; i < MEMP_NUM_RAW_PCB; ++i)
+        if (probes[i].pcb && probes[i].owner_pid == pid)
+            release_probe(&probes[i]);
     for (unsigned i = 0; i < DNS_TABLE_SIZE; ++i)
         if (requests[i].owner_pid == pid)
             requests[i].owner_pid = 0;
@@ -167,17 +191,106 @@ static void resolve_callback(const char *name, const ip_addr_t *address, void *a
 int lwip_port_ensure_configured(uint32_t timeout_ms) {
     uint64_t flags = arm_irq_save();
     int rc = lwip_port_activate();
-    arm_irq_restore(flags);
-    if (rc != 0) return -1;
     uint64_t deadline = get_uptime_ms() + timeout_ms;
-    while (!configured && get_uptime_ms() < deadline) {
-        uint64_t poll_flags = arm_irq_save();
+    while (rc == 0 && !dhcp_supplied_address(&sodium_netif)) {
+        if (get_uptime_ms() >= deadline) { rc = -1; break; }
         lwip_port_poll();
-        if (!ip4_addr_isany_val(*netif_ip4_addr(&sodium_netif))) configured = 1;
-        arm_irq_restore(poll_flags);
-        if (!configured) block_current_process(1);
+        if (dhcp_supplied_address(&sodium_netif)) break;
+        arm_irq_restore(flags);
+        block_current_process(1);
+        flags = arm_irq_save();
     }
-    return configured ? 0 : -1;
+    arm_irq_restore(flags);
+    return rc;
+}
+
+int lwip_port_configure(qk_net_config_t *config) {
+    if (lwip_port_ensure_configured(10000) != 0) return -1;
+    uint64_t flags = arm_irq_save();
+    memset(config, 0, sizeof(*config));
+    memcpy(config->mac, sodium_netif.hwaddr, sizeof(config->mac));
+    memcpy(config->address, netif_ip4_addr(&sodium_netif), 4);
+    memcpy(config->netmask, netif_ip4_netmask(&sodium_netif), 4);
+    memcpy(config->gateway, netif_ip4_gw(&sodium_netif), 4);
+    memcpy(config->dns, ip_2_ip4(dns_getserver(0)), 4);
+    config->lease_seconds = netif_dhcp_data(&sodium_netif)->offered_t0_lease;
+    arm_irq_restore(flags);
+    return 0;
+}
+
+typedef struct {
+    struct icmp_echo_hdr header;
+    uint32_t cookie;
+    uint8_t data[52];
+} echo_packet_t;
+_Static_assert(sizeof(echo_packet_t) == 64, "ICMP echo packet must be 64 bytes");
+
+static u8_t receive_echo(void *arg, struct raw_pcb *pcb, struct pbuf *p, const ip_addr_t *src) {
+    ping_request_t *probe = arg;
+    echo_packet_t packet;
+    uint16_t offset = ip_current_header_tot_len();
+    /* raw_connect filters the source. Leave unrelated ICMP for lwIP. */
+    LWIP_UNUSED_ARG(pcb);
+    LWIP_UNUSED_ARG(src);
+    if (probe->received || p->tot_len != offset + sizeof(packet) ||
+        pbuf_copy_partial(p, &packet, sizeof(packet), offset) != sizeof(packet) ||
+        packet.header.type != ICMP_ER || packet.header.code != 0 ||
+        packet.header.id != probe->id || packet.header.seqno != probe->sequence ||
+        packet.cookie != probe->cookie ||
+        inet_chksum(&packet, sizeof(packet)) != 0)
+        return 0;
+    uint64_t elapsed = arm_monotonic_us() - probe->start_us;
+    if (elapsed >= 1000000) return 0;
+    probe->reply.elapsed_us = (uint32_t)elapsed;
+    probe->reply.ttl = IPH_TTL(ip4_current_header());
+    probe->received = 1;
+    pbuf_free(p);
+    return 1;
+}
+
+int lwip_port_ping(const uint8_t address[4], uint16_t sequence, qk_ping_reply_t *reply) {
+    if (lwip_port_ensure_configured(10000) != 0) return -1;
+    ip_addr_t dest;
+    IP_ADDR4(&dest, address[0], address[1], address[2], address[3]);
+    uint64_t flags = arm_irq_save();
+    int rc = -1;
+    ping_request_t *probe = NULL;
+    if (ip_addr_isany(&dest) || ip_addr_ismulticast(&dest) ||
+        ip_addr_isbroadcast(&dest, &sodium_netif)) goto out;
+    for (unsigned i = 0; i < MEMP_NUM_RAW_PCB; ++i) {
+        if (!probes[i].pcb) { probe = &probes[i]; break; }
+    }
+    if (!probe || !(probe->pcb = raw_new(IP_PROTO_ICMP))) goto out;
+    probe->owner_pid = current_process->pid;
+    if (raw_connect(probe->pcb, &dest) != ERR_OK) goto release;
+    raw_recv(probe->pcb, receive_echo, probe);
+    struct pbuf *p = pbuf_alloc(PBUF_IP, sizeof(echo_packet_t), PBUF_RAM);
+    if (!p) goto release;
+    echo_packet_t *packet = p->payload;
+    memset(packet, 0, sizeof(*packet));
+    packet->header.type = ICMP_ECHO;
+    packet->header.id = probe->id = (uint16_t)lwip_port_random();
+    packet->header.seqno = probe->sequence = lwip_htons(sequence);
+    packet->cookie = probe->cookie = lwip_port_random();
+    packet->header.chksum = inet_chksum(packet, sizeof(*packet));
+    probe->start_us = arm_monotonic_us();
+    err_t err = probe->start_us ? raw_send(probe->pcb, p) : ERR_IF;
+    pbuf_free(p);
+    if (err != ERR_OK) goto release;
+    while (!probe->received && arm_monotonic_us() - probe->start_us < 1000000) {
+        lwip_port_poll();
+        if (probe->received) break;
+        arm_irq_restore(flags);
+        block_current_process(1);
+        flags = arm_irq_save();
+    }
+    rc = probe->received ? 0 : 1;
+    if (probe->received) *reply = probe->reply;
+release:
+    release_probe(probe);
+out:
+    arm_irq_restore(flags);
+    return rc;
 }
 
 int lwip_port_resolve(const char *hostname, uint8_t address[4]) {
@@ -245,7 +358,7 @@ int lwip_port_activate(void) {
     net_raw_revoke();
     active = 1;
     netif_set_link_up(&sodium_netif);
-    if (!configured && !dhcp_started) {
+    if (!dhcp_started) {
         if (dhcp_start(&sodium_netif) != ERR_OK) return -1;
         dhcp_started = 1;
     }

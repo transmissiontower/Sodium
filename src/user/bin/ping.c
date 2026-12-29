@@ -1,135 +1,6 @@
 #include "user/bin/command.h"
-#include "user/clients/net_client.h"
+#include "netdb.h"
 
-#define ETH_IPV4 0x0800
-#define ETH_ARP 0x0806
-#define IP_ICMP 1
-#define NET_FRAME_MAX 1514
-
-static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
-static uint16_t get16(const uint8_t *p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
-
-static uint16_t checksum(const uint8_t *p, uint32_t n) {
-    uint32_t sum = 0;
-    while (n > 1) { sum += ((uint16_t)p[0] << 8) | p[1]; p += 2; n -= 2; }
-    if (n) sum += (uint16_t)p[0] << 8;
-    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
-    return (uint16_t)~sum;
-}
-static int parse_ip(const char *s, uint8_t ip[4]) {
-    if (!s) return -1;
-    for (int i = 0; i < 4; ++i) {
-        if (*s < '0' || *s > '9') return -1;
-        unsigned v = 0;
-        while (*s >= '0' && *s <= '9') { v = v * 10 + (unsigned)(*s++ - '0'); if (v > 255) return -1; }
-        ip[i] = (uint8_t)v;
-        if (i < 3) { if (*s++ != '.') return -1; }
-        else if (*s) return -1;
-    }
-    return 0;
-}
-static int dns_skip_name(const uint8_t *dns, uint32_t length, uint32_t *offset) {
-    uint32_t p = *offset;
-    while (p < length) {
-        uint8_t n = dns[p++];
-        if ((n & 0xc0) == 0xc0) {
-            if (p >= length) return -1;
-            p++;
-            *offset = p;
-            return 0;
-        }
-        if (n & 0xc0) return -1;
-        if (n == 0) { *offset = p; return 0; }
-        if (p + n > length) return -1;
-        p += n;
-    }
-    return -1;
-}
-static int dns_query_name(const char *name, uint8_t *dns, uint32_t capacity, uint32_t *used) {
-    uint32_t p = 12;
-    if (!name || !*name) return -1;
-    while (*name) {
-        const char *end = name;
-        while (*end && *end != '.') ++end;
-        uint32_t n = (uint32_t)(end - name);
-        if (!n || n > 63 || p + n + 2 > capacity) return -1;
-        dns[p++] = (uint8_t)n;
-        for (uint32_t i = 0; i < n; ++i) {
-            char c = name[i];
-            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                  (c >= '0' && c <= '9') || c == '-')) return -1;
-            dns[p++] = (uint8_t)c;
-        }
-        if (!*end) { name = end; break; }
-        name = end + 1;
-        if (!*name) break; /* permit an absolute name ending in a dot */
-    }
-    if (p + 5 > capacity) return -1;
-    dns[p++] = 0;
-    put16(dns + p, 1); p += 2; /* A */
-    put16(dns + p, 1); p += 2; /* IN */
-    put16(dns + 4, 1);          /* one question */
-    *used = p;
-    return 0;
-}
-static int resolve_dns(const char *name, const qk_net_config_t *config,
-                       const uint8_t gwmac[6], uint8_t result[4]) {
-    uint8_t f[NET_FRAME_MAX], query[300];
-    memset(query, 0, sizeof(query));
-    put16(query, 0x534f);
-    put16(query + 2, 0x0100); /* recursion desired */
-    uint32_t qlen;
-    if (dns_query_name(name, query, sizeof(query), &qlen) != 0) return -1;
-
-    memset(f, 0, sizeof(f));
-    memcpy(f, gwmac, 6); memcpy(f + 6, config->mac, 6); put16(f + 12, ETH_IPV4);
-    uint8_t *ip = f + 14;
-    ip[0] = 0x45; put16(ip + 2, (uint16_t)(28 + qlen)); put16(ip + 4, 0x534f);
-    ip[8] = 64; ip[9] = 17;
-    memcpy(ip + 12, config->address, 4); memcpy(ip + 16, config->dns, 4);
-    put16(ip + 10, checksum(ip, 20));
-    uint8_t *udp = ip + 20;
-    put16(udp, 53000); put16(udp + 2, 53); put16(udp + 4, (uint16_t)(8 + qlen));
-    memcpy(udp + 8, query, qlen);
-    if (qk_net_send(f, 14 + 28 + qlen) != 0) return -1;
-
-    uint32_t until = qk_get_uptime() + 3000;
-    while ((int32_t)(until - qk_get_uptime()) > 0) {
-        int n = qk_net_receive(f, sizeof(f));
-        if (n >= 14 + 20 + 8 + 12 && get16(f + 12) == ETH_IPV4 && f[23] == 17 &&
-            memcmp(f + 26, config->dns, 4) == 0) {
-            uint8_t *rip = f + 14;
-            uint32_t ihl = (rip[0] & 15) * 4;
-            if (ihl < 20 || n < (int)(14 + ihl + 8 + 12)) { qk_sleep(1); continue; }
-            uint8_t *ru = rip + ihl;
-            if (get16(ru) != 53 || get16(ru + 2) != 53000) { qk_sleep(1); continue; }
-            uint8_t *dns = ru + 8;
-            uint32_t dlen = (uint32_t)n - 14 - ihl - 8;
-            if (get16(dns) != 0x534f || !(get16(dns + 2) & 0x8000) ||
-                (get16(dns + 2) & 15) != 0) return -1;
-            uint32_t p = 12;
-            uint16_t qd = get16(dns + 4), an = get16(dns + 6);
-            for (uint16_t i = 0; i < qd; ++i) {
-                if (dns_skip_name(dns, dlen, &p) != 0 || p + 4 > dlen) return -1;
-                p += 4;
-            }
-            for (uint16_t i = 0; i < an; ++i) {
-                if (dns_skip_name(dns, dlen, &p) != 0 || p + 10 > dlen) return -1;
-                uint16_t type = get16(dns + p), klass = get16(dns + p + 2);
-                uint16_t rdlen = get16(dns + p + 8);
-                p += 10;
-                if (p + rdlen > dlen) return -1;
-                if (type == 1 && klass == 1 && rdlen == 4) {
-                    memcpy(result, dns + p, 4); return 0;
-                }
-                p += rdlen;
-            }
-            return -1;
-        }
-        qk_sleep(1);
-    }
-    return -2;
-}
 static void print_ip(const uint8_t ip[4]) {
     char n[4];
     for (int i = 0; i < 4; ++i) {
@@ -151,87 +22,38 @@ static void print_ping_time(uint64_t microseconds) {
                       (char)('0' + fraction % 10)};
     tty_print((char[4]){digits[0], digits[1], digits[2], 0});
 }
-static int get_gateway_mac(const qk_net_config_t *config, uint8_t gateway_mac[6]) {
-    uint8_t f[NET_FRAME_MAX];
-    memset(f, 0, sizeof(f));
-    memset(f, 0xff, 6); memcpy(f + 6, config->mac, 6); put16(f + 12, ETH_ARP);
-    uint8_t *a = f + 14;
-    put16(a, 1); put16(a + 2, ETH_IPV4); a[4] = 6; a[5] = 4; put16(a + 6, 1);
-    memcpy(a + 8, config->mac, 6); memcpy(a + 14, config->address, 4);
-    memcpy(a + 24, config->gateway, 4);
-    if (qk_net_send(f, 42) != 0) return -1;
-    uint32_t until = qk_get_uptime() + 1500;
-    while ((int32_t)(until - qk_get_uptime()) > 0) {
-        int n = qk_net_receive(f, sizeof(f));
-        if (n >= 42 && get16(f + 12) == ETH_ARP && get16(f + 20) == 2 &&
-            memcmp(f + 28, config->gateway, 4) == 0) { memcpy(gateway_mac, f + 22, 6); return 0; }
-        qk_sleep(1);
-    }
-    return -1;
-}
-static int ping_once(const qk_net_config_t *config, const uint8_t gwmac[6], const uint8_t dest[4],
-                     uint32_t seq, uint64_t *sent_at, uint64_t *elapsed, uint8_t *ttl) {
-    uint8_t f[NET_FRAME_MAX];
-    memset(f, 0, sizeof(f));
-    memcpy(f, gwmac, 6); memcpy(f + 6, config->mac, 6); put16(f + 12, ETH_IPV4);
-    uint8_t *ip = f + 14;
-    ip[0] = 0x45; put16(ip + 2, 84); put16(ip + 4, (uint16_t)seq); ip[8] = 64; ip[9] = IP_ICMP;
-    memcpy(ip + 12, config->address, 4); memcpy(ip + 16, dest, 4);
-    put16(ip + 10, checksum(ip, 20));
-    uint8_t *icmp = ip + 20;
-    icmp[0] = 8; put16(icmp + 4, 0x534f); put16(icmp + 6, (uint16_t)seq);
-    put16(icmp + 2, checksum(icmp, 64));
-    if (qk_get_monotonic_us(sent_at) != 0) return -1;
-    if (qk_net_send(f, 98) != 0) return -1;
-    while (1) {
-        int n = qk_net_receive(f, sizeof(f));
-        if (n >= 98 && get16(f + 12) == ETH_IPV4 && f[23] == IP_ICMP &&
-            f[34] == 0 && get16(f + 38) == 0x534f && get16(f + 40) == (uint16_t)seq &&
-            memcmp(f + 26, dest, 4) == 0) {
-            uint64_t now;
-            if (qk_get_monotonic_us(&now) != 0) return -1;
-            *elapsed = now - *sent_at;
-            *ttl = f[22];
-            return 0;
-        }
-        uint64_t now;
-        if (qk_get_monotonic_us(&now) != 0 || now - *sent_at >= 1000000ULL) return 1;
-        qk_sleep(1);
-    }
-}
 
 void command_main(const char *args) {
-    qk_net_config_t config;
-    uint8_t dest[4], gwmac[6];
     while (args && *args == ' ') ++args;
     if (!args || !*args) { tty_print("ping: usage: ping <host>\n"); return; }
+    qk_net_config_t config;
     if (qk_net_configure(&config) != 0) {
         tty_print("ping: DHCP configuration failed; check the NIC and DHCP server\n");
         return;
     }
-    if (get_gateway_mac(&config, gwmac) != 0) { tty_print("ping: gateway did not answer ARP\n"); return; }
-    if (parse_ip(args, dest) != 0) {
-        int resolved = resolve_dns(args, &config, gwmac, dest);
-        if (resolved != 0) {
-            tty_print(resolved == -2 ? "ping: DNS query timed out\n" : "ping: could not resolve host\n");
-            return;
-        }
+    struct addrinfo *info;
+    if (getaddrinfo(args, NULL, NULL, &info) != 0) {
+        tty_print("ping: could not resolve host\n");
+        return;
     }
+    uint8_t dest[4];
+    memcpy(dest, &((struct sockaddr_in *)info->ai_addr)->sin_addr, sizeof(dest));
+    freeaddrinfo(info);
     tty_print("PING "); tty_print(args); tty_print(" ("); print_ip(dest);
     tty_print(") 56(84) bytes of data. Press Ctrl+C to stop.\n");
     for (uint32_t seq = 1;; ++seq) {
-        uint64_t sent_at = 0, elapsed = 0;
-        uint8_t ttl = 0;
-        int result = ping_once(&config, gwmac, dest, seq, &sent_at, &elapsed, &ttl);
+        uint32_t start = qk_get_uptime();
+        qk_ping_reply_t reply;
+        int result = qk_net_ping(dest, (uint16_t)seq, &reply);
         if (result < 0) { tty_print("ping: failed to send packet\n"); return; }
         if (result == 0) {
             tty_print("64 bytes from "); print_ip(dest); tty_print(": icmp_seq=");
-            print_u32(seq); tty_print(" ttl="); print_u32(ttl); tty_print(" time=");
-            print_ping_time(elapsed); tty_print(" ms\n");
+            print_u32(seq); tty_print(" ttl="); print_u32(reply.ttl); tty_print(" time=");
+            print_ping_time(reply.elapsed_us); tty_print(" ms\n");
         } else {
             tty_print("Request timeout for icmp_seq="); print_u32(seq); tty_print("\n");
         }
-        uint64_t now;
-        while (qk_get_monotonic_us(&now) == 0 && now - sent_at < 1000000ULL) qk_sleep(1);
+        uint32_t elapsed = qk_get_uptime() - start;
+        if (elapsed < 1000) qk_sleep(1000 - elapsed);
     }
 }

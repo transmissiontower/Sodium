@@ -1,7 +1,6 @@
 #ifndef SODIUM_LWIPOPTS_H
 #define SODIUM_LWIPOPTS_H
 
-/* Sodium drives lwIP from the kernel's cooperative polling path. */
 #define NO_SYS                         1
 #define SYS_LIGHTWEIGHT_PROT           0
 #define LWIP_TIMERS                    1
@@ -12,6 +11,7 @@
 #define LWIP_ICMP                      1
 #define LWIP_RAW                       1
 #define LWIP_TCP                       1
+#define LWIP_TCP_PCB_NUM_EXT_ARGS      1
 #define LWIP_TCP_KEEPALIVE              1
 #define LWIP_UDP                       1
 #define LWIP_DHCP                      1

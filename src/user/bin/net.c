@@ -1,5 +1,4 @@
 #include "user/bin/command.h"
-#include "user/clients/net_client.h"
 
 static void print_ipv4(const uint8_t ip[4]) {
     char n[4];
@@ -19,9 +18,9 @@ void command_main(const char *args) {
     }
     tty_print("VirtIO network: up\nMAC: ");
     for (int i = 0; i < 6; ++i) {
-        char h[9];
+        char h[11];
         uint_to_hex(config.mac[i], h);
-        tty_print(h + 6);
+        tty_print(h + 8);
         if (i != 5) tty_print(":");
     }
     tty_print("\nIPv4: ");
@@ -37,5 +36,4 @@ void command_main(const char *args) {
     int_to_str((int)config.lease_seconds, lease, 0);
     tty_print(lease);
     tty_print(" s\n");
-    qk_net_raw_release();
 }

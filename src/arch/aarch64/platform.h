@@ -177,6 +177,7 @@ void arm_gic_install_irq_handler(uint32_t irq, void (*handler)(void));
 uint32_t arm_gic_ack(void);
 void arm_gic_eoi(uint32_t irq);
 void arm_timer_init(void);
+uint64_t arm_monotonic_us(void);
 void arm_psci_system_off(void);
 void arm_psci_system_reset(void);
 void virtio_gpu_init(uint32_t fb_phys);

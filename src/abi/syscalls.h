@@ -72,6 +72,8 @@ typedef enum {
     QK_SYS_NET_SEND = 114,
     QK_SYS_NET_RECEIVE = 115,
     QK_SYS_GET_MONOTONIC_US = 116,
+    QK_SYS_NET_CONFIGURE = 117,
+    QK_SYS_NET_PING = 118,
 } qk_syscall_t;
 
 #define QK_SPAWN_FOREGROUND_TTY 1u

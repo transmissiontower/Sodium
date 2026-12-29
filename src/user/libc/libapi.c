@@ -108,6 +108,12 @@ int qk_disk_write(int disk_idx, uint32_t sector, uint32_t count, const void *buf
     blk_io_req_t req = {.sector = sector, .count = count, .buf = (void *)buf};
     return (int)syscall(QK_SYS_DISK_WRITE, (long)disk_idx, (long)&req, 0);
 }
+int qk_net_configure(qk_net_config_t *config) {
+    return (int)syscall(QK_SYS_NET_CONFIGURE, (long)config, 0, 0);
+}
+int qk_net_ping(const uint8_t address[4], uint16_t sequence, qk_ping_reply_t *reply) {
+    return (int)syscall(QK_SYS_NET_PING, (long)address, sequence, (long)reply);
+}
 int qk_net_status(uint8_t mac[6]) {
     return (int)syscall(QK_SYS_NET_STATUS, (long)mac, 0, 0);
 }

@@ -45,6 +45,7 @@ typedef struct {
 static tcp_socket_t sockets[SOCKET_COUNT];
 static uint32_t socket_generations[SOCKET_COUNT];
 static uint8_t copy_buffer[TCP_WRITE_CHUNK];
+static uint8_t socket_arg_id = LWIP_TCP_PCB_NUM_EXT_ARG_ID_INVALID;
 
 static int socket_error_number(err_t error) {
     switch (error) {
@@ -105,8 +106,42 @@ static void on_error(void *arg, err_t err) {
     tcp_socket_t *s = (tcp_socket_t *)arg;
     if (!s) return;
     s->pcb = 0;
+    if (err == ERR_CLSD && s->state == SOCK_PEER_CLOSED) return;
     s->state = SOCK_FAILED;
     s->error = err;
+}
+
+/* TIME_WAIT can expire after SHUT_WR without calling the error callback. */
+static void on_pcb_destroyed(uint8_t id, void *arg) {
+    (void)id;
+    tcp_socket_t *s = arg;
+    if (s) s->pcb = NULL;
+}
+
+static void attach_socket(tcp_socket_t *s, struct tcp_pcb *pcb) {
+    static const struct tcp_ext_arg_callbacks callbacks = { .destroy = on_pcb_destroyed };
+    if (socket_arg_id == LWIP_TCP_PCB_NUM_EXT_ARG_ID_INVALID)
+        socket_arg_id = tcp_ext_arg_alloc_id();
+    s->pcb = pcb;
+    tcp_ext_arg_set_callbacks(pcb, socket_arg_id, &callbacks);
+    tcp_ext_arg_set(pcb, socket_arg_id, s);
+    tcp_arg(pcb, s);
+    tcp_recv(pcb, on_received);
+    tcp_err(pcb, on_error);
+}
+
+/* Successful close can either free the PCB now or leave it closing after
+ * the socket slot has been reused. Neither case may retain a socket link. */
+static err_t close_pcb(tcp_socket_t *s) {
+    struct tcp_pcb *pcb = s->pcb;
+    tcp_ext_arg_set(pcb, socket_arg_id, NULL);
+    tcp_arg(pcb, NULL);
+    tcp_recv(pcb, NULL);
+    tcp_err(pcb, NULL);
+    s->pcb = NULL;
+    err_t err = tcp_close(pcb);
+    if (err != ERR_OK) attach_socket(s, pcb);
+    return err;
 }
 
 static tcp_socket_t *find_slot(void) {
@@ -135,12 +170,9 @@ int tcp_socket_create(int domain, int type, int protocol) {
     s->fd = SOCKET_FD_BASE + (int)slot;
     s->generation = socket_generations[slot];
     s->state = SOCK_CREATED;
-    s->pcb = pcb;
     s->nonblocking = (uint8_t)nonblocking;
     s->close_on_exec = (uint8_t)close_on_exec;
-    tcp_arg(pcb, s);
-    tcp_recv(pcb, on_received);
-    tcp_err(pcb, on_error);
+    attach_socket(s, pcb);
     arm_irq_restore(flags);
     return s->fd;
 }
@@ -271,13 +303,15 @@ int tcp_socket_shutdown(int fd, int how) {
     int shut_tx = (how == 1 || how == 2) && !s->tx_shutdown;
     if (!shut_rx && !shut_tx) return 0;
     uint64_t flags = arm_irq_save();
-    err_t err = tcp_shutdown(s->pcb, shut_rx, shut_tx);
+    int both = (shut_rx || s->rx_shutdown) && (shut_tx || s->tx_shutdown);
+    err_t err = both ? close_pcb(s) : tcp_shutdown(s->pcb, shut_rx, shut_tx);
     if (err == ERR_OK) {
         if (shut_rx) {
             s->rx_shutdown = 1;
             if (s->rx) { pbuf_free(s->rx); s->rx = 0; s->rx_bytes = 0; }
         }
         if (shut_tx) s->tx_shutdown = 1;
+        if (both) s->state = SOCK_PEER_CLOSED;
     }
     arm_irq_restore(flags);
     return err == ERR_OK ? 0 : -1;
@@ -287,10 +321,9 @@ int tcp_socket_close(int fd) {
     tcp_socket_t *s = socket_from_fd(fd);
     if (!s) return -1;
     uint64_t flags = arm_irq_save();
-    if (s->pcb) {
-        err_t err = tcp_close(s->pcb);
-        if (err != ERR_OK) { arm_irq_restore(flags); return -1; }
-        s->pcb = 0;
+    if (s->pcb && close_pcb(s) != ERR_OK) {
+        arm_irq_restore(flags);
+        return -1;
     }
     if (s->rx) pbuf_free(s->rx);
     memset(s, 0, sizeof(*s));

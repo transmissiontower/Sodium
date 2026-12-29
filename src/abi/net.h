@@ -1,5 +1,5 @@
-#ifndef SODIUM_NET_CLIENT_H
-#define SODIUM_NET_CLIENT_H
+#ifndef SODIUM_ABI_NET_H
+#define SODIUM_ABI_NET_H
 
 #include "stdint.h"
 
@@ -12,6 +12,9 @@ typedef struct {
     uint32_t lease_seconds;
 } qk_net_config_t;
 
-int qk_net_configure(qk_net_config_t *config);
+typedef struct {
+    uint32_t elapsed_us;
+    uint32_t ttl;
+} qk_ping_reply_t;
 
 #endif

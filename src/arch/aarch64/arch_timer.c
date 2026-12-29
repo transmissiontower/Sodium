@@ -11,6 +11,14 @@ static inline uint32_t read_cntfrq(void) {
     return (uint32_t)val;
 }
 
+uint64_t arm_monotonic_us(void) {
+    uint64_t ticks;
+    asm volatile("mrs %0, cntpct_el0" : "=r"(ticks));
+    uint64_t frequency = read_cntfrq();
+    if (!frequency) return 0;
+    return (ticks / frequency) * 1000000ULL + ((ticks % frequency) * 1000000ULL) / frequency;
+}
+
 static inline void write_cntp_tval(uint32_t val) {
     uint64_t v = val;
     asm volatile("msr cntp_tval_el0, %0" ::"r"(v));

@@ -3,6 +3,7 @@
 #include "abi/block.h"
 #include "abi/events.h"
 #include "abi/input.h"
+#include "abi/net.h"
 #include "abi/ipc.h"
 #include "stdint.h"
 #include "sys/types.h"
@@ -64,6 +65,9 @@ int qk_disk_info(int disk_idx, disk_info_t *out);
 int qk_disk_read(int disk_idx, uint32_t sector, uint32_t count, void *buf);
 int qk_disk_write(int disk_idx, uint32_t sector, uint32_t count, const void *buf);
 int qk_net_status(uint8_t mac[6]);
+int qk_net_configure(qk_net_config_t *config);
+/* Returns 0 for a reply, 1 for a timeout, or a negative error. */
+int qk_net_ping(const uint8_t address[4], uint16_t sequence, qk_ping_reply_t *reply);
 int qk_net_send(const void *frame, uint32_t length);
 int qk_net_receive(void *frame, uint32_t capacity);
 void qk_net_raw_release(void);

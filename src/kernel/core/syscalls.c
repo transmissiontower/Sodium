@@ -1227,6 +1227,29 @@ long k_syscall_dispatch_aarch64(unsigned long number, uintptr_t arg0, uintptr_t 
         }
         return ok ? 0 : -1;
     }
+    case QK_SYS_NET_CONFIGURE: {
+        qk_net_config_t *out = (qk_net_config_t *)arg0;
+        qk_net_config_t config;
+        if (!user_output_ok(out, sizeof(config))) return -14;
+        if (lwip_port_configure(&config) != 0) return -1;
+        if (!user_output_ok(out, sizeof(config))) return -14;
+        memcpy(out, &config, sizeof(config));
+        return 0;
+    }
+    case QK_SYS_NET_PING: {
+        const uint8_t *dest = (const uint8_t *)arg0;
+        qk_ping_reply_t *out = (qk_ping_reply_t *)arg2;
+        uint8_t address[4];
+        qk_ping_reply_t reply;
+        if (!user_input_ok(dest, sizeof(address)) || !user_output_ok(out, sizeof(reply)))
+            return -14;
+        memcpy(address, dest, sizeof(address));
+        int rc = lwip_port_ping(address, (uint16_t)arg1, &reply);
+        if (rc != 0) return rc;
+        if (!user_output_ok(out, sizeof(reply))) return -14;
+        memcpy(out, &reply, sizeof(reply));
+        return 0;
+    }
     case QK_SYS_NET_STATUS: {
         uint8_t *mac = (uint8_t *)arg0;
         uint8_t local_mac[6];
@@ -1284,13 +1307,8 @@ long k_syscall_dispatch_aarch64(unsigned long number, uintptr_t arg0, uintptr_t 
         uint64_t *out = (uint64_t *)arg0;
         if (!out || !user_output_ok(out, sizeof(*out)))
             return -1;
-        uint64_t ticks, frequency;
-        asm volatile("mrs %0, cntpct_el0" : "=r"(ticks));
-        asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
-        if (!frequency)
-            return -1;
-        uint64_t us = (ticks / frequency) * 1000000ULL +
-                      ((ticks % frequency) * 1000000ULL) / frequency;
+        uint64_t us = arm_monotonic_us();
+        if (!us) return -1;
         memcpy(out, &us, sizeof(us));
         return 0;
     }

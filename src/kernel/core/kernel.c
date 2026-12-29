@@ -98,6 +98,8 @@ void kmain(boot_info_t *boot_info) {
     arm_irq_enable();
     KLOG_BOOT(LOG_INFO, "Boot complete. Entering idle loop");
     for (;;) {
+        arm_irq_disable();
+        lwip_port_poll();
         arm_irq_enable();
         arm_wfi();
     }
