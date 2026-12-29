@@ -273,6 +273,44 @@ uint32_t mm_user_virt_to_phys(uint32_t virt) {
     return mm_user_virt_to_phys_in(arm_get_ttbr0(), virt);
 }
 
+uint32_t mm_user_find_gap(uint32_t root_phys, uint32_t start, uint32_t limit, uint32_t bytes) {
+    for (uint32_t va = start; va < limit; va += 4096) {
+        if (mm_user_virt_to_phys_in(root_phys, va))
+            start = va + 4096;
+        else if (va + 4096 - start >= bytes)
+            return start;
+    }
+    return 0;
+}
+
+/* Caller owns the entire page-aligned, private range. */
+void mm_user_free_pages(uint32_t start, uint32_t end) {
+    for (uint32_t va = start; va < end; va += 4096) {
+        uint32_t phys = mm_user_virt_to_phys(va);
+        if (phys) {
+            mm_vmm_unmap_page(va);
+            mm_pmm_free_frame(phys);
+        }
+    }
+}
+
+int mm_user_map_zeroed(uint32_t start, uint32_t end) {
+    if ((end - start) / 4096 > total_phys_pages - total_alloc)
+        return 0;
+    for (uint32_t va = start; va < end; va += 4096) {
+        uint32_t phys = mm_pmm_alloc_frame();
+        if (phys) {
+            memset((void *)arm_ram_virt(phys), 0, 4096);
+            if (mm_vmm_try_map_page(va, phys, PAGE_FLAG_WRITE | PAGE_FLAG_USER))
+                continue;
+            mm_pmm_free_frame(phys);
+        }
+        mm_user_free_pages(start, va);
+        return 0;
+    }
+    return 1;
+}
+
 static int user_range_ok(uint32_t virt, uint32_t size, int write) {
     if (size == 0)
         return 1;

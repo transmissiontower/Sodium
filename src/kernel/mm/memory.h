@@ -20,6 +20,9 @@ int mm_user_range_ok(uint32_t virt, uint32_t size);
 int mm_user_writable_range(uint32_t virt, uint32_t size);
 uint32_t mm_user_virt_to_phys(uint32_t virt);
 uint32_t mm_user_virt_to_phys_in(uint32_t root_phys, uint32_t virt);
+uint32_t mm_user_find_gap(uint32_t root_phys, uint32_t start, uint32_t limit, uint32_t bytes);
+int mm_user_map_zeroed(uint32_t start, uint32_t end);
+void mm_user_free_pages(uint32_t start, uint32_t end);
 
 void mm_page_mark_exported(uint32_t phys, int owner_pid);
 int mm_page_is_exported(uint32_t phys);

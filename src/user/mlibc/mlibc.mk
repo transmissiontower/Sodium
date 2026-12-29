@@ -23,8 +23,8 @@ $(MLIBC_SRC)/.prepared: $(MLIBC_ARCHIVE) $(MLIBC_PORT)/mlibc.mk
 
 $(MLIBC_ROOT)/.installed: $(MLIBC_SRC)/.prepared \
 		$(MLIBC_PORT)/aarch64.cross $(MLIBC_PORT)/meson.build $(MLIBC_PORT)/include/mlibc/sysdeps.hpp \
-		$(MLIBC_PORT)/sysdeps.cpp src/user/runtime/libapi.h $(wildcard src/abi/*.h)
-	cp $(MLIBC_PORT)/meson.build $(MLIBC_PORT)/sysdeps.cpp $(MLIBC_SRC)/sysdeps/demo/
+		$(MLIBC_PORT)/entry.cpp $(MLIBC_PORT)/sysdeps.cpp src/user/runtime/libapi.h $(wildcard src/abi/*.h)
+	cp $(MLIBC_PORT)/meson.build $(MLIBC_PORT)/entry.cpp $(MLIBC_PORT)/sysdeps.cpp $(MLIBC_SRC)/sysdeps/demo/
 	cp $(MLIBC_PORT)/include/mlibc/sysdeps.hpp $(MLIBC_SRC)/sysdeps/demo/include/mlibc/
 	echo "[constants]" > $(MLIBC_BUILD)/toolchain.cross
 	echo "cross = '$(CROSS)'" >> $(MLIBC_BUILD)/toolchain.cross
@@ -41,5 +41,33 @@ $(MLIBC_ROOT)/.installed: $(MLIBC_SRC)/.prepared \
 	cp $(MLIBC_SRC)/LICENSE $(MLIBC_ROOT)/usr/MLIBC-LICENSE
 	touch $@
 
+MLIBC_LIB := $(MLIBC_ROOT)/usr/lib
+MLIBC_CRT := $(MLIBC_LIB)/crt1.o
+MLIBC_LD := $(MLIBC_LIB)/sodium.ld
+MLIBC_CFLAGS = $(filter-out $(USER_LIBC_CFLAGS),$(USER_CFLAGS)) -nostdinc \
+	-isystem $(MLIBC_ROOT)/usr/include -isystem "$(shell clang -print-resource-dir)/include"
+MLIBC_RUNTIME := $(MLIBC_BUILD)/runtime/libapi.o $(MLIBC_BUILD)/runtime/guards.o
+MLIBC_WRAPS := $(addprefix --wrap=,malloc calloc realloc aligned_alloc posix_memalign pthread_create thrd_create)
+
+-include $(MLIBC_RUNTIME:.o=.d)
+$(MLIBC_BUILD)/runtime/libapi.o: src/user/runtime/libapi.c
+$(MLIBC_BUILD)/runtime/guards.o: $(MLIBC_PORT)/guards.c
+$(MLIBC_RUNTIME): $(MLIBC_ROOT)/.installed
+	@mkdir -p $(dir $@)
+	clang --target=aarch64-none-elf $(MLIBC_CFLAGS) -c $(filter %.c,$^) -o $@
+
+$(MLIBC_CRT): $(MLIBC_PORT)/start.S | $(MLIBC_ROOT)/.installed
+	$(CC) -c $< -o $@
+
+$(MLIBC_LD): src/user/linker.ld src/arch/aarch64/layout.h | $(MLIBC_ROOT)/.installed
+	$(CC) -E -P -x c -Isrc -DSODIUM_MLIBC $< -o $@
+
 .PHONY: mlibc
-mlibc: $(MLIBC_ROOT)/.installed
+mlibc: $(MLIBC_ROOT)/.installed $(MLIBC_CRT) $(MLIBC_LD) $(MLIBC_RUNTIME)
+
+# Opt-in programs use the same ABI marker as the legacy userland.
+$(MLIBC_DIR)/%.elf: $(MLIBC_DIR)/%.o $(MLIBC_RUNTIME) $(MLIBC_CRT) $(MLIBC_LD)
+	$(LD) -T $(MLIBC_LD) --gc-sections -nostdlib $(MLIBC_WRAPS) -o $@ $(MLIBC_CRT) \
+		$(shell $(CC) -print-file-name=crtbegin.o) $< $(MLIBC_RUNTIME) \
+		$(MLIBC_LIB)/libc.a $(AARCH64_USER_LIBGCC) $(shell $(CC) -print-file-name=crtend.o)
+	$(ELFEDIT) --output-abiversion 1 $@

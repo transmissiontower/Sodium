@@ -53,7 +53,21 @@ typedef enum {
     QK_SYS_DISPLAY_INFO = 95,
     /* Like SEND_RECV, but reply->type specifies the expected response type. */
     QK_SYS_IPC_SEND_RECV_TYPE = 96,
+    /* Private, zero-filled, non-executable pages. Map returns an address or 0. */
+    QK_SYS_MAP_ANON = 97,
+    QK_SYS_UNMAP_ANON = 98,
+    QK_SYS_FD_KIND = 99,
+    QK_SYS_FD_CLOSE = 100,
+    /* Like READ/WRITE, with specific negative errors instead of a generic -1. */
+    QK_SYS_READ_STATUS = 101,
+    QK_SYS_WRITE_STATUS = 102,
 } qk_syscall_t;
+
+enum {
+    QK_IO_BAD_FD = -2,
+    QK_IO_FAULT = -3,
+    QK_IO_BROKEN_PIPE = -4,
+};
 
 #define QK_SPAWN_FOREGROUND_TTY 1u
 

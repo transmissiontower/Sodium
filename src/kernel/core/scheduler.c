@@ -71,6 +71,7 @@ typedef struct {
     uint64_t entry;
     uint32_t image_base;
     uint32_t image_end;
+    uint32_t phdr;
 } exec_image_info_t;
 
 #define MAX_USER_IMAGE 0x4000000U /* 64 MiB */
@@ -98,6 +99,7 @@ static int load_elf_image(const uint8_t *elf, uint32_t size, uint32_t root_phys,
         return -1;
     uint64_t low = UINT32_MAX, high = 0;
     int entry_is_executable = 0;
+    info->phdr = 0;
     for (uint32_t i = 0; i < eh->phnum; i++) {
         const elf64_phdr_t *ph = (const elf64_phdr_t *)(elf + eh->phoff + (uint64_t)i * eh->phentsize);
         if (ph->type != 1 || (!ph->memsz && !ph->filesz)) continue;
@@ -107,6 +109,8 @@ static int load_elf_image(const uint8_t *elf, uint32_t size, uint32_t root_phys,
                                (ph->vaddr % ph->align) != (ph->offset % ph->align))) ||
             ((ph->vaddr ^ ph->offset) & 0xFFFU))
             return -1;
+        if (!ph->offset && ph->filesz >= eh->phoff + (uint64_t)eh->phnum * eh->phentsize)
+            info->phdr = ph->vaddr + eh->phoff;
         if (ph->memsz) {
             if (ph->vaddr < low) low = ph->vaddr;
             if (ph->vaddr + ph->memsz > high) high = ph->vaddr + ph->memsz;
@@ -131,7 +135,10 @@ static int load_elf_image(const uint8_t *elf, uint32_t size, uint32_t root_phys,
         }
         if (!page_used) continue;
         uint32_t phys = mm_pmm_alloc_frame(); if (!phys) return -1;
-        mm_vmm_map_page(va, phys, page_flags);
+        if (!mm_vmm_try_map_page(va, phys, page_flags)) {
+            mm_pmm_free_frame(phys);
+            return -1;
+        }
         uint32_t mapped = mm_user_virt_to_phys_in(root_phys, va);
         if (!mapped) return -1;
         memset((void *)arm_ram_virt(mapped & ~0xFFFU), 0, 4096);
@@ -167,6 +174,44 @@ static int load_elf_image(const uint8_t *elf, uint32_t size, uint32_t root_phys,
     info->entry = eh->entry; info->image_base = first; info->image_end = end;
     return 0;
 }
+
+static uintptr_t initial_stack(const process_t *proc, uint32_t top_page,
+                               const elf64_ehdr_t *eh, const exec_image_info_t *image) {
+    const uintptr_t top = USER_STACK_BASE + USER_STACK_SIZE;
+    if (!image->phdr)
+        return top; // Legacy images start with an empty stack.
+
+    // Sodium passes command arguments later through MSG_CLI_START.
+    // Leave room for a pointer per environment string, even for one-byte names.
+    enum { AT_NULL = 0, AT_PHDR = 3, AT_PHENT = 4, AT_PHNUM = 5, AT_PAGESZ = 6, AT_ENTRY = 9 };
+    const uintptr_t aux[] = {
+        AT_PHDR, image->phdr, AT_PHENT, eh->phentsize, AT_PHNUM, eh->phnum,
+        AT_PAGESZ, 4096, AT_ENTRY, image->entry, AT_NULL, 0
+    };
+    const uintptr_t env = top - sizeof(proc->env);
+    enum { vector_bytes = (3 + sizeof(proc->env) / 2) * sizeof(uintptr_t) + sizeof(aux) };
+    _Static_assert(vector_bytes + sizeof(proc->env) + 15 <= 4096, "initial stack exceeds one page");
+    uintptr_t sp = (env - vector_bytes) & ~15UL;
+    char *page = (char *)arm_ram_virt(top_page);
+    uintptr_t *p = (uintptr_t *)(page + (sp & 4095));
+    *p++ = 0; // argc
+    *p++ = 0; // argv terminator
+    uint32_t i = 0;
+    while (i < sizeof(proc->env) && proc->env[i]) {
+        uint32_t start = i;
+        while (i < sizeof(proc->env) && proc->env[i])
+            i++;
+        if (i == sizeof(proc->env))
+            break;
+        *p++ = env + start;
+        i++;
+    }
+    memcpy(page + 4096 - sizeof(proc->env), proc->env, i);
+    *p++ = 0;
+    memcpy(p, aux, sizeof(aux));
+    return sp;
+}
+
 void k_scheduler_init() {
     process_t *kernel_proc = (process_t *)mm_heap_alloc(sizeof(process_t));
     memset(kernel_proc, 0, sizeof(*kernel_proc));
@@ -411,12 +456,16 @@ process_t *k_proc_spawn(uint8_t *code, uint32_t size) {
     proc->kernel_stack = ((uintptr_t)kstack_virt + KSTACK_SIZE) & ~0xFUL;
     proc->state = PROCESS_READY;
     uint32_t flags = PAGE_FLAG_WRITE | PAGE_FLAG_USER;
+    uint32_t user_stack_phys = 0;
     for (uint32_t s = 0; s < USER_STACK_SIZE / 4096; s++) {
-        uint32_t user_stack_phys = mm_pmm_alloc_frame();
+        user_stack_phys = mm_pmm_alloc_frame();
         if (!user_stack_phys) {
             goto spawn_fail;
         }
-        mm_vmm_map_page(USER_STACK_BASE + s * 4096, user_stack_phys, flags);
+        if (!mm_vmm_try_map_page(USER_STACK_BASE + s * 4096, user_stack_phys, flags)) {
+            mm_pmm_free_frame(user_stack_phys);
+            goto spawn_fail;
+        }
         memset((void *)arm_ram_virt(user_stack_phys), 0, 4096);
     }
     exec_image_info_t image_info;
@@ -425,6 +474,8 @@ process_t *k_proc_spawn(uint8_t *code, uint32_t size) {
     if (load_res != 0) {
         goto spawn_fail;
     }
+    uintptr_t user_sp = initial_stack(proc, user_stack_phys, (const elf64_ehdr_t *)temp_code,
+                                      &image_info);
     mm_heap_free(temp_code);
     temp_code_freed = 1;
     arm_dsb();
@@ -443,7 +494,7 @@ process_t *k_proc_spawn(uint8_t *code, uint32_t size) {
     {
         uint64_t *sp64 = (uint64_t *)proc->kernel_stack;
 
-        *--sp64 = (uint64_t)(USER_STACK_BASE + USER_STACK_SIZE);
+        *--sp64 = user_sp;
         *--sp64 = (uint64_t)image_info.entry;
 
         sp64 -= ARM_SWITCH_FRAME_SIZE / sizeof(*sp64);

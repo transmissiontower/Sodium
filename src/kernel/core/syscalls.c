@@ -175,9 +175,6 @@ int sys_kill(int pid) {
     k_proc_terminate(pid);
     return 0;
 }
-int sys_uptime() {
-    return (int)get_uptime_ms();
-}
 int sys_sleep(uint32_t ms) {
     block_current_process(ms);
     return 0;
@@ -414,12 +411,13 @@ static int tty_can_read(void) {
 }
 
 int sys_tty_read(int fd, void *ubuf, uint32_t count) {
-    if (fd < 0 || fd > 2 || current_process->fd_kind[fd] == 0 || (!ubuf && count)) return -1;
+    if (fd < 0 || fd > 2 || (current_process->fd_kind[fd] != FD_KIND_PIPE_READ &&
+        !(fd == 0 && current_process->fd_kind[fd] == FD_KIND_TTY))) return QK_IO_BAD_FD;
     if (!count) return 0;
-    if (!user_output_ok(ubuf, count)) return -1;
+    if (!user_output_ok(ubuf, count)) return QK_IO_FAULT;
     if (current_process->fd_kind[fd] == FD_KIND_PIPE_READ)
         return sys_pipe_read(fd, (uint8_t *)ubuf, count);
-    if (fd != 0 || !tty_can_read()) return -1;
+    if (!tty_can_read()) return -1;
     while (!tty_line_ready) {
         current_process->tty_waiting = 1;
         current_process->state = PROCESS_BLOCKED;
@@ -428,8 +426,8 @@ int sys_tty_read(int fd, void *ubuf, uint32_t count) {
         if (!tty_can_read()) break;
     }
     current_process->tty_waiting = 0;
-    if (!tty_can_read() || !user_output_ok(ubuf, count))
-        return -1;
+    if (!tty_can_read()) return -1;
+    if (!user_output_ok(ubuf, count)) return QK_IO_FAULT;
     if (tty_eof_pending && tty_line_pos == tty_line_len) {
         tty_eof_pending = 0;
         tty_line_ready = 0;
@@ -447,12 +445,13 @@ int sys_tty_read(int fd, void *ubuf, uint32_t count) {
 }
 
 int sys_tty_write(int fd, const void *ubuf, uint32_t count) {
-    if (fd < 0 || fd > 2 || current_process->fd_kind[fd] == 0 || (!ubuf && count)) return -1;
+    if (fd < 0 || fd > 2 || (current_process->fd_kind[fd] != FD_KIND_PIPE_WRITE &&
+        !(fd != 0 && current_process->fd_kind[fd] == FD_KIND_TTY))) return QK_IO_BAD_FD;
     if (!count) return 0;
-    if (!user_input_ok(ubuf, count)) return -1;
+    if (!user_input_ok(ubuf, count)) return QK_IO_FAULT;
     if (current_process->fd_kind[fd] == FD_KIND_PIPE_WRITE)
         return sys_pipe_write(fd, (const uint8_t *)ubuf, count);
-    if ((fd != 1 && fd != 2) || !tty_has_endpoint(fd)) return -1;
+    if (!tty_has_endpoint(fd)) return -1;
     int ttysh = ttysh_server_pid;
     process_t *dest = k_proc_find_by_id(ttysh);
     if (!dest) return -1;
@@ -509,27 +508,38 @@ int sys_sbrk(uint32_t size) {
     uint32_t new_heap_end = (uint32_t)new_end64;
     uint32_t start_addr = (old_heap_end + 4095) & ~4095U;
     uint32_t end_addr = (new_heap_end + 4095) & ~4095U;
-    uint32_t addr;
-    for (addr = start_addr; addr < end_addr; addr += 4096) {
-        uint32_t phys = mm_pmm_alloc_frame();
-        if (!phys)
-            goto fail;
-        memset((void *)arm_ram_virt(phys), 0, 4096);
-        if (!mm_vmm_try_map_page(addr, phys, PAGE_FLAG_WRITE | PAGE_FLAG_USER)) {
-            mm_pmm_free_frame(phys);
-            goto fail;
-        }
-    }
+    if (!mm_user_map_zeroed(start_addr, end_addr))
+        return -1;
     current_process->heap_end = new_heap_end;
     return (int)old_heap_end;
-fail:
-    for (uint32_t a = start_addr; a < addr; a += 4096) {
-        uint32_t ph = mm_user_virt_to_phys(a) & ~0xFFFU;
-        mm_vmm_unmap_page(a);
-        if (ph)
-            mm_pmm_free_frame(ph);
+}
+
+static uint32_t sys_map_anon(uintptr_t size) {
+    if (!size || size > USER_ANON_LIMIT - USER_ANON_BASE)
+        return 0;
+    uint32_t bytes = (size + 4095) & ~4095U;
+    uint32_t start = mm_user_find_gap(current_process->root_phys, USER_ANON_BASE,
+                                      USER_ANON_LIMIT, bytes);
+    if (!start || !mm_user_map_zeroed(start, start + bytes))
+        return 0;
+    return start;
+}
+
+static int sys_unmap_anon(uintptr_t start, uintptr_t size) {
+    if (!size || (start & 4095) || start < USER_ANON_BASE || start >= USER_ANON_LIMIT ||
+        size > USER_ANON_LIMIT - start)
+        return -1;
+    uint32_t end = (start + size + 4095) & ~4095U;
+    /* Check the whole range before releasing any frame, including pending grants. */
+    if (k_shared_buffer_overlaps(current_process->pid, start, end))
+        return -1;
+    for (uint32_t va = start; va < end; va += 4096) {
+        uint32_t phys = mm_user_virt_to_phys(va);
+        if (phys && (mm_page_is_exported(phys) || mm_page_ref_get(phys)))
+            return -1;
     }
-    return -1;
+    mm_user_free_pages(start, end);
+    return 0;
 }
 int sys_get_procs(process_info_t *out, int max) {
     extern process_t *ready_queue;
@@ -743,11 +753,13 @@ static int sys_pipe_write(int fd, const uint8_t *buf, uint32_t len) {
     uint32_t generation = p->generation;
     for (uint32_t w = 0; w < len; w++) {
         for (;;) {
-            if (!pipe_binding_ok(fd, id, FD_KIND_PIPE_WRITE, generation) || !p->readers)
-                return w ? (int)w : -1;
+            if (!pipe_binding_ok(fd, id, FD_KIND_PIPE_WRITE, generation))
+                return w ? (int)w : QK_IO_BAD_FD;
+            if (!p->readers)
+                return w ? (int)w : QK_IO_BROKEN_PIPE;
             if (p->count < PIPE_BUF_SIZE) break;
             pipe_wait(id);
-            if (!user_input_ok(buf + w, len - w)) return w ? (int)w : -1;
+            if (!user_input_ok(buf + w, len - w)) return w ? (int)w : QK_IO_FAULT;
         }
         p->buf[p->tail] = buf[w];
         p->tail = (p->tail + 1) % PIPE_BUF_SIZE;
@@ -763,12 +775,12 @@ static int sys_pipe_read(int fd, uint8_t *buf, uint32_t len) {
     kpipe_t *p = &k_pipes[id - 1];
     uint32_t generation = p->generation;
     for (;;) {
-        if (!pipe_binding_ok(fd, id, FD_KIND_PIPE_READ, generation)) return -1;
+        if (!pipe_binding_ok(fd, id, FD_KIND_PIPE_READ, generation)) return QK_IO_BAD_FD;
         if (p->count) break;
         if (!p->writers) return 0;
         pipe_wait(id);
     }
-    if (!user_output_ok(buf, len)) return -1;
+    if (!user_output_ok(buf, len)) return QK_IO_FAULT;
     uint32_t n = len < p->count ? len : p->count;
     for (uint32_t r = 0; r < n; r++) {
         buf[r] = p->buf[p->head];
@@ -1014,7 +1026,14 @@ long k_syscall_dispatch_aarch64(unsigned long number, uintptr_t arg0, uintptr_t 
     case QK_SYS_EXIT:
         return sys_exit(arg0);
     case QK_SYS_UPTIME:
-        return sys_uptime();
+        return get_uptime_ms();
+    case QK_SYS_FD_KIND:
+        return arg0 < 3 ? current_process->fd_kind[arg0] : 0;
+    case QK_SYS_FD_CLOSE:
+        if (arg0 >= 3 || !current_process->fd_kind[arg0])
+            return -1;
+        pipe_detach(current_process, arg0);
+        return 0;
     case QK_SYS_SLEEP:
         if (arg0 > UINT32_MAX)
             return -1;
@@ -1060,6 +1079,10 @@ long k_syscall_dispatch_aarch64(unsigned long number, uintptr_t arg0, uintptr_t 
         if (arg0 > UINT32_MAX)
             return -1;
         return sys_sbrk(arg0);
+    case QK_SYS_MAP_ANON:
+        return sys_map_anon(arg0);
+    case QK_SYS_UNMAP_ANON:
+        return sys_unmap_anon(arg0, arg1);
     case QK_SYS_GET_TIME:
         return sys_get_time((Time *)arg0);
     case QK_SYS_GET_STATS:
@@ -1127,13 +1150,19 @@ long k_syscall_dispatch_aarch64(unsigned long number, uintptr_t arg0, uintptr_t 
     case QK_SYS_GPU_FLUSH:
         return current_process->pid == display_server_pid ? virtio_gpu_flush() : -1;
     case QK_SYS_READ:
-        if (arg2 > UINT32_MAX)
-            return -1;
-        return sys_tty_read((int)arg0, (void *)arg1, arg2);
     case QK_SYS_WRITE:
-        if (arg2 > UINT32_MAX)
-            return -1;
-        return sys_tty_write((int)arg0, (const void *)arg1, arg2);
+    case QK_SYS_READ_STATUS:
+    case QK_SYS_WRITE_STATUS: {
+        int legacy = number == QK_SYS_READ || number == QK_SYS_WRITE;
+        if (arg0 >= 3 || arg2 > UINT32_MAX)
+            return legacy ? -1 : QK_IO_BAD_FD;
+        if (legacy && !arg2 && current_process->fd_kind[arg0])
+            return 0;
+        int n = (number == QK_SYS_READ || number == QK_SYS_READ_STATUS)
+            ? sys_tty_read(arg0, (void *)arg1, arg2)
+            : sys_tty_write(arg0, (const void *)arg1, arg2);
+        return legacy && n < 0 ? -1 : n;
+    }
     case QK_SYS_TTY_INPUT:
         return sys_tty_input((int)arg0);
     case QK_SYS_FD_SET:

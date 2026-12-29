@@ -52,22 +52,6 @@ int k_shared_buffer_grant(process_t *src, int dest_pid, uint32_t buffer_id,
     return 0;
 }
 
-static uint32_t find_alias_space(process_t *dest, uint32_t bytes) {
-    uint32_t start = USER_SHARED_BASE;
-    uint32_t run = 0;
-    for (uint32_t va = USER_SHARED_BASE; va < USER_SHARED_LIMIT; va += 4096) {
-        if (mm_user_virt_to_phys_in((uint32_t)dest->root_phys, va)) {
-            start = va + 4096;
-            run = 0;
-        } else {
-            run += 4096;
-            if (run >= bytes)
-                return start;
-        }
-    }
-    return 0;
-}
-
 uint32_t k_shared_buffer_map(process_t *dest, process_t *src, uint32_t src_virt, uint32_t size) {
     if (!src || !dest)
         return 0;
@@ -90,7 +74,7 @@ uint32_t k_shared_buffer_map(process_t *dest, process_t *src, uint32_t src_virt,
             return 0;
         source_pages[off / 4096] = phys;
     }
-    uint32_t va = find_alias_space(dest, bytes);
+    uint32_t va = mm_user_find_gap(dest->root_phys, USER_SHARED_BASE, USER_SHARED_LIMIT, bytes);
     if (!va)
         return 0;
     uint32_t off;
@@ -138,6 +122,17 @@ int k_shared_buffer_installed(process_t *src, int dest_pid, uint32_t buffer_id, 
         if (map->valid && !map->retired && map->src_pid == src->pid &&
             map->dest_pid == dest_pid && map->buffer_id == buffer_id &&
             map->src_virt == src_virt && map->dest_virt)
+            return 1;
+    }
+    return 0;
+}
+
+/* Pending grants also pin the source address until the grant is retired. */
+int k_shared_buffer_overlaps(int src_pid, uint32_t start, uint32_t end) {
+    for (int i = 0; i < MAX_SHARED_BUFFERS; i++) {
+        const shared_buffer_t *map = &maps[i];
+        if (map->valid && map->src_pid == src_pid && map->src_virt < end &&
+            map->src_virt + page_bytes(map->size) > start)
             return 1;
     }
     return 0;

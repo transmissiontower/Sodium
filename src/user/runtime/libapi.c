@@ -15,8 +15,8 @@ void qk_sys_exit(int code) {
     while (1)
         ;
 }
-uint32_t qk_get_uptime() {
-    return (uint32_t)syscall(QK_SYS_UPTIME, 0, 0, 0);
+uint64_t qk_get_uptime(void) {
+    return syscall(QK_SYS_UPTIME, 0, 0, 0);
 }
 void qk_sleep(uint32_t ms) {
     syscall(QK_SYS_SLEEP, ms, 0, 0);
@@ -74,6 +74,12 @@ int qk_ipc_send_recv_type(int pid, message_t *msg, message_t *reply) {
 }
 int qk_sbrk(uint32_t size) {
     return syscall(QK_SYS_SBRK, (long)size, 0, 0);
+}
+void *qk_map_anon(uint32_t size) {
+    return (void *)syscall(QK_SYS_MAP_ANON, size, 0, 0);
+}
+int qk_unmap_anon(void *address, uint32_t size) {
+    return syscall(QK_SYS_UNMAP_ANON, (long)address, size, 0);
 }
 int qk_get_time(qk_time_t *t) {
     return syscall(QK_SYS_GET_TIME, (long)t, 0, 0);
@@ -309,8 +315,20 @@ int qk_read(int fd, void *buf, uint32_t count) {
 int qk_write(int fd, const void *buf, uint32_t count) {
     return (int)syscall(QK_SYS_WRITE, fd, (long)buf, count);
 }
+int qk_read_status(int fd, void *buf, uint32_t count) {
+    return (int)syscall(QK_SYS_READ_STATUS, fd, (long)buf, count);
+}
+int qk_write_status(int fd, const void *buf, uint32_t count) {
+    return (int)syscall(QK_SYS_WRITE_STATUS, fd, (long)buf, count);
+}
 int qk_tty_input(uint8_t ch) {
     return (int)syscall(QK_SYS_TTY_INPUT, ch, 0, 0);
+}
+int qk_fd_kind(int fd) {
+    return syscall(QK_SYS_FD_KIND, fd, 0, 0);
+}
+int qk_fd_close(int fd) {
+    return syscall(QK_SYS_FD_CLOSE, fd, 0, 0);
 }
 int qk_fd_set(int pid, int fd, int object, int kind) {
     return (int)syscall(QK_SYS_FD_SET, pid, (fd & 0xff) | ((kind & 0xff) << 8), object);

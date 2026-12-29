@@ -12,7 +12,7 @@
 #define KERNEL_HEAP_START     0xD0000000
 #define KERNEL_HEAP_LIMIT     0xE0000000
 #define ARM_DIRECT_MAP_BASE   0x100000000
-#define ARM_SWITCH_FRAME_SIZE 0xB0
+#define ARM_SWITCH_FRAME_SIZE 0xC0
 
 #define ARM_L1_SHIFT          30
 #define ARM_L2_SHIFT          21
@@ -20,11 +20,12 @@
 #define ARM_KERNEL_L1_INDEX   (KERNEL_START >> ARM_L1_SHIFT)
 #define ARM_DIRECT_L1_INDEX   (ARM_DIRECT_MAP_BASE >> ARM_L1_SHIFT)
 
-/* Fixed user virtual windows in the Sodium application ABI. */
 #define USER_IMAGE_BASE       0x00400000
 #define USER_FB_VIRT_START    0x80000000
 #define USER_SHARED_BASE      0x88000000
 #define USER_SHARED_LIMIT     0x90000000
+#define USER_ANON_BASE        USER_SHARED_LIMIT
+#define USER_ANON_LIMIT       (USER_STACK_BASE - 0x1000)
 #define USER_STACK_BASE       0xB0000000
 #define USER_STACK_SIZE       0x00010000
 

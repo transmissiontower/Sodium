@@ -22,6 +22,8 @@ switch_context:
     stp     d10, d11, [sp, #0x80]
     stp     d12, d13, [sp, #0x90]
     stp     d14, d15, [sp, #0xA0]
+    mrs     x9, tpidr_el0
+    str     x9, [sp, #0xB0]
 
     mov     x9, sp
     str     x9, [x0]
@@ -68,6 +70,8 @@ switch_context:
     ldp     d10, d11, [sp, #0x80]
     ldp     d12, d13, [sp, #0x90]
     ldp     d14, d15, [sp, #0xA0]
+    ldr     x9, [sp, #0xB0]
+    msr     tpidr_el0, x9
     add     sp, sp, #ARM_SWITCH_FRAME_SIZE
 
     ret

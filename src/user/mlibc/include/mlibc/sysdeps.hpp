@@ -4,7 +4,6 @@
 
 namespace mlibc {
 
-// Mandatory hooks without a Sodium implementation remain unresolved at link time.
 struct SodiumSysdeps : Exit, GetPid, Yield, Read, Write, LibcLog, LibcPanic,
                        Isatty, FutexWait, FutexWake, Open, Seek, Close, ClockGet,
                        AnonAllocate, AnonFree, VmMap, VmUnmap, TpSet {};
