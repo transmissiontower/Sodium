@@ -7,45 +7,47 @@ CC=${CC:-${CROSS}gcc}
 LD=${LD:-${CROSS}ld}
 OBJCOPY=${OBJCOPY:-${CROSS}objcopy}
 CURL_SOURCE_DIR=${CURL_SOURCE_DIR:-}
-CURL_BUILD_DIR=${CURL_BUILD_DIR:-$ROOT/build_curl}
 USER_DIR=$ROOT/build_aarch64_user
 CURL_REVISION=3163ec065643ba20709f190111f42c3e1fe95273
 
-if [[ -z "$CURL_SOURCE_DIR" || ! -f "$CURL_SOURCE_DIR/CMakeLists.txt" ]]; then
-    echo "Set CURL_SOURCE_DIR to a curl source checkout." >&2
-    exit 2
+if (( $# == 0 )); then
+    exec make -C "$ROOT" curl
 fi
-if [[ -d "$CURL_SOURCE_DIR/.git" ]]; then
-    checked_out_revision=$(git -C "$CURL_SOURCE_DIR" rev-parse HEAD)
-    if [[ "$checked_out_revision" != "$CURL_REVISION" ]]; then
-        echo "Expected curl revision $CURL_REVISION, got $checked_out_revision." >&2
-        exit 2
+
+if [[ -z "$CURL_SOURCE_DIR" ]]; then
+    CURL_SOURCE_DIR=$ROOT/build/curl-src-$CURL_REVISION
+    if [[ ! -e "$CURL_SOURCE_DIR" ]]; then
+        tmp=$(mktemp -d "$ROOT/build/curl-fetch.XXXXXX")
+        trap 'rm -rf "$tmp"' EXIT
+        git init -q "$tmp"
+        git -C "$tmp" fetch --depth=1 https://github.com/curl/curl.git "$CURL_REVISION"
+        git -C "$tmp" checkout -q --detach "$CURL_REVISION"
+        mv "$tmp" "$CURL_SOURCE_DIR"
+        trap - EXIT
     fi
-else
+fi
+if [[ ! -e "$CURL_SOURCE_DIR/.git" || ! -f "$CURL_SOURCE_DIR/CMakeLists.txt" ]]; then
     echo "CURL_SOURCE_DIR must be a git checkout at revision $CURL_REVISION." >&2
     exit 2
 fi
+checked_out_revision=$(git -C "$CURL_SOURCE_DIR" rev-parse HEAD)
+if [[ "$checked_out_revision" != "$CURL_REVISION" ]]; then
+    echo "Expected curl revision $CURL_REVISION, got $checked_out_revision." >&2
+    exit 2
+fi
+changes=$(git -C "$CURL_SOURCE_DIR" status --porcelain --untracked-files=normal)
+if [[ -n "$changes" ]]; then
+    echo "Use a clean curl checkout at $CURL_REVISION. Local changes found in $CURL_SOURCE_DIR." >&2
+    exit 2
+fi
 
-make -C "$ROOT" CROSS="$CROSS" user_bin
+# CMake records the absolute source directory in its cache.
+CURL_SOURCE_DIR=$(cd "$CURL_SOURCE_DIR" && pwd -P)
+source_id=$(printf '%s' "$CURL_SOURCE_DIR" | git hash-object --stdin)
+CURL_BUILD_DIR=${CURL_BUILD_DIR:-$ROOT/build_curl/$source_id}
 
 LIBGCC=$($CC -mcpu=cortex-a57 -print-libgcc-file-name)
-USER_OBJECTS=(
-    "$USER_DIR/start.o"
-    "$USER_DIR/libapi.o"
-    "$USER_DIR/lib.o"
-    "$USER_DIR/stdio.o"
-    "$USER_DIR/gfx.o"
-    "$USER_DIR/window.o"
-    "$USER_DIR/font_atlas.o"
-    "$USER_DIR/math.o"
-    "$USER_DIR/stdlib.o"
-    "$USER_DIR/path.o"
-    "$USER_DIR/storage_client.o"
-    "$USER_DIR/app_registry.o"
-    "$USER_DIR/net_client.o"
-    "$USER_DIR/socket.o"
-    "$USER_DIR/time.o"
-)
+USER_OBJECTS=("$@")
 LINK_FLAGS="-nostdlib -Wl,-T,$ROOT/build/user.ld ${USER_OBJECTS[*]}"
 USER_FLAGS="-ffreestanding -fno-builtin -I$ROOT/src/include -include sys/select.h"
 
@@ -129,4 +131,5 @@ CLI_OBJECTS+=("$RENAMED_MAIN")
     "${CLI_OBJECTS[@]}" "$CURL_BUILD_DIR/lib/libcurl.a" "$LIBGCC"
 
 "${CROSS}elfedit" --output-abiversion 1 "$USER_DIR/command_curl.elf"
+cp "$CURL_SOURCE_DIR/COPYING" "$USER_DIR/curl-license.txt"
 echo "Built $USER_DIR/command_curl.elf"

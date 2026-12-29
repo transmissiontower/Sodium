@@ -180,10 +180,11 @@ $(AARCH64_USER_DIR)/command_$(1).elf: $(AARCH64_USER_START_OBJ) $(AARCH64_USER_L
 endef
 $(foreach command,$(USER_COMMAND_NAMES),$(eval $(call USER_COMMAND_template,$(command))))
 
-user_bin: $(USER_APP_ELFS) $(USER_COMMAND_ELFS)
+user_bin: $(USER_APP_ELFS) $(USER_COMMAND_ELFS) curl
 
-curl:
-	CROSS="$(CROSS)" CURL_SOURCE_DIR="$(CURL_SOURCE_DIR)" CURL_BUILD_DIR="$(CURL_BUILD_DIR)" JOBS="$(JOBS)" ./scripts/build-curl-sodium.sh
+curl: $(AARCH64_USER_START_OBJ) $(AARCH64_USER_LIB_OBJ) $(AARCH64_USER_DIR)/command_runtime.o $(USER_LINKER_SCRIPT)
+	CROSS="$(CROSS)" CURL_SOURCE_DIR="$(CURL_SOURCE_DIR)" CURL_BUILD_DIR="$(CURL_BUILD_DIR)" JOBS="$(JOBS)" \
+		./scripts/build-curl-sodium.sh $(abspath $(AARCH64_USER_START_OBJ) $(AARCH64_USER_LIB_OBJ))
 
 src/arch/aarch64/modules.o: src/arch/aarch64/modules.S user_bin
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -228,12 +229,8 @@ disk: $(KERNEL_BIN) $(BOOT_SCRIPT) user_bin $(DISK_FORMATTER)
 	$(foreach n,$(USER_APP_NAMES),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/$(n).elf ::PRG/$(shell echo $(n) | tr '[:lower:]' '[:upper:]').ELF ;)
 	$(foreach n,$(filter-out init,$(USER_APP_NAMES)),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/$(n).elf ::BIN/$(shell echo $(n) | tr '[:lower:]' '[:upper:]').ELF ;)
 	$(foreach n,$(USER_COMMAND_NAMES),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/command_$(n).elf ::BIN/$(shell echo $(n) | tr '[:lower:]' '[:upper:]').ELF ;)
-	@if [ -f $(AARCH64_USER_DIR)/command_curl.elf ]; then \
-		if [ $(AARCH64_USER_DIR)/command_curl.elf -nt $(AARCH64_USER_DIR)/libapi.o ] && \
-		   [ $(AARCH64_USER_DIR)/command_curl.elf -nt $(USER_LINKER_SCRIPT) ]; then \
-			$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/command_curl.elf ::BIN/CURL.ELF; \
-		else echo "Skipping outdated curl. Rebuild it with make curl CURL_SOURCE_DIR=..."; fi; \
-	fi
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/command_curl.elf ::BIN/CURL.ELF
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/curl-license.txt ::SYS/DAT/CURL.TXT
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/config/RESOLV.CFG ::SYS/ETC/RESOLV.CFG
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/images/wallpaper.png ::SYS/DAT/BG.PNG
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/IBMPlexMono-Regular.ttf ::SYS/DAT/PLEX.TTF

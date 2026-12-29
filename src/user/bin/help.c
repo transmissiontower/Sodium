@@ -10,5 +10,6 @@ void command_main(const char *args) {
     tty_print(C_CYAN "  System " C_RESET "  procs  kill <pid>  exec <path>  uptime  clear\n");
     tty_print(C_CYAN "  Network" C_RESET "  net status\n");
     tty_print(C_CYAN "  Network" C_RESET "  ping <host>\n");
+    tty_print(C_CYAN "  Network" C_RESET "  curl http://<host>/\n");
     tty_print(C_CYAN "  Env    " C_RESET "  env  setenv K=V  getenv K\n");
 }
