@@ -16,7 +16,7 @@ static uint8_t get_second(void) {
     return t.second;
 }
 
-int main() {
+int main(void) {
     message_t msg;
     while (1) {
         qk_ipc_recv(&msg);

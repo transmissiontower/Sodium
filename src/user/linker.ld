@@ -6,24 +6,18 @@ ENTRY(_start)
 
 PHDRS
 {
-#ifdef SODIUM_MLIBC
     phdr PT_PHDR PHDRS FLAGS(4);
     text PT_LOAD FILEHDR PHDRS FLAGS(5);
     tls PT_TLS FLAGS(4);
-#else
-    text PT_LOAD FLAGS(5);
-#endif
     data PT_LOAD FLAGS(6);
 }
 
 SECTIONS
 {
     . = USER_IMAGE_BASE;
-#ifdef SODIUM_MLIBC
     /* The static loader reads its program headers directly from __ehdr_start. */
     HIDDEN(__ehdr_start = .);
     . += SIZEOF_HEADERS;
-#endif
 
     .text : {
         KEEP(*(.text.start))
@@ -41,7 +35,6 @@ SECTIONS
         *(.data .data.*)
     } :data
 
-#ifdef SODIUM_MLIBC
     .preinit_array : ALIGN(8) {
         HIDDEN(__preinit_array_start = .);
         KEEP(*(.preinit_array))
@@ -61,7 +54,6 @@ SECTIONS
     } :data
     .tdata : { *(.tdata .tdata.*) } :data :tls
     .tbss : { *(.tbss .tbss.*) *(.tcommon) } :data :tls
-#endif
 
     . = ALIGN(0x1000);
 

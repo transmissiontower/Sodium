@@ -1,15 +1,12 @@
 #include <stdbool.h>
 #include "user/clients/storage_client.h"
-#include "user/runtime/format.h"
+#include <stdio.h>
 #include "user/runtime/libapi.h"
 #include "user/libui/font_atlas.h"
 #include "user/libui/gfx.h"
 #include <stdlib.h>
 #include <string.h>
 
-#define STBI_MALLOC(size) malloc((uint32_t)(size))
-#define STBI_FREE(pointer) free(pointer)
-#define STBI_REALLOC_SIZED(pointer, old, size) realloc(pointer, (uint32_t)(size))
 #define STBI_NO_STDIO
 #define STBI_NO_HDR
 #define STBI_NO_LINEAR
@@ -45,8 +42,6 @@ typedef struct {
     const char *path;
     int pending_pid;
     int owners[DESKTOP_WINDOW_LIMIT];
-    const void *image;
-    uint32_t size;
 } Launcher;
 
 static Launcher launchers[] = {
@@ -117,19 +112,18 @@ static float cubic_sample(float a, float b, float c, float d, float t) {
 
 static void draw_wallpaper(gfx_context_t *root, int storage) {
     uint32_t size;
-    const void *mapped = storage_map_file_pages(storage, "/SYS/DAT/BG.PNG", &size);
-    if (!mapped)
-        return;
-    stbi_uc *file = malloc(size);
+    stbi_uc *file = storage_read_file(storage, "/SYS/DAT/BG.PNG", &size);
     if (!file)
         return;
-    memcpy(file, mapped, size);
     int width, height;
     if (!stbi_info_from_memory(file, (int)size, &width, &height, 0) ||
         width <= 0 || height <= 0 || width > 4096 || height > 4096 ||
-        (uint64_t)width * height > 8u * 1024 * 1024)
+        (uint64_t)width * height > 8u * 1024 * 1024) {
+        free(file);
         return;
+    }
     stbi_uc *image = stbi_load_from_memory(file, (int)size, &width, &height, 0, 4);
+    free(file);
     if (!image)
         return;
 
@@ -213,41 +207,21 @@ static void read_status(PanelStatus *status) {
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
     };
     uint32_t memory, total, cpu;
-    char number[16];
     *status = (PanelStatus){0};
     if (qk_get_stats(&memory, &total, &cpu) == 0) {
-        strcat(status->cpu, "CPU ");
-        int_to_str((int)cpu, number, 10);
-        strcat(status->cpu, number);
-        strcat(status->cpu, "%");
-        strcat(status->memory, "MEM ");
-        uint32_t mib = memory / (1024 * 1024);
+        snprintf(status->cpu, sizeof(status->cpu), "CPU %u%%", cpu);
+        uint32_t mib = memory >> 20;
         if (mib < 1024) {
-            int_to_str(mib, number, 10);
-            strcat(status->memory, number);
-            strcat(status->memory, "M");
+            snprintf(status->memory, sizeof(status->memory), "MEM %uM", mib);
         } else {
             uint32_t tenths = (mib * 10 + 512) / 1024;
-            int_to_str(tenths / 10, number, 10);
-            strcat(status->memory, number);
-            char suffix[] = {'.', '0' + tenths % 10, 'G', 0};
-            strcat(status->memory, suffix);
+            snprintf(status->memory, sizeof(status->memory), "MEM %u.%uG", tenths / 10, tenths % 10);
         }
     }
     qk_time_t now;
     if (qk_get_time(&now) == 0 && now.month >= 1 && now.month <= 12) {
-        strcat(status->clock, weekday_name(now));
-        strcat(status->clock, " ");
-        strcat(status->clock, months[now.month - 1]);
-        strcat(status->clock, " ");
-        int_to_str(now.day, number, 10);
-        strcat(status->clock, number);
-        strcat(status->clock, " ");
-        time_to_str(now.hour, number);
-        strcat(status->clock, number);
-        strcat(status->clock, ":");
-        time_to_str(now.minute, number);
-        strcat(status->clock, number);
+        snprintf(status->clock, sizeof(status->clock), "%s %s %d %02d:%02d",
+                 weekday_name(now), months[now.month - 1], now.day, now.hour, now.minute);
     }
 }
 
@@ -430,18 +404,14 @@ static void press_panel(const Event *event, int display, int storage) {
             Launcher *app = &launchers[hit->index];
             if (app->pending_pid >= 0)
                 return;
-            if (!app->image)
-                app->image = storage_map_file_pages(storage, app->path, &app->size);
-            if (app->image) {
-                for (uint32_t slot = 0; slot < DESKTOP_WINDOW_LIMIT; ++slot) {
-                    if (!app->owners[slot]) {
-                        int pid = qk_spawn((void *)app->image, app->size);
-                        if (pid > 0) {
-                            app->pending_pid = pid;
-                            app->owners[slot] = pid;
-                        }
-                        break;
+            for (uint32_t slot = 0; slot < DESKTOP_WINDOW_LIMIT; ++slot) {
+                if (!app->owners[slot]) {
+                    int pid = storage_spawn(storage, app->path);
+                    if (pid > 0) {
+                        app->pending_pid = pid;
+                        app->owners[slot] = pid;
                     }
+                    break;
                 }
             }
         } else {

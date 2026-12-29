@@ -5,7 +5,7 @@
 #include <string.h>
 #include "user/libui/font_atlas.h"
 #include "user/libui/gfx.h"
-#include "user/runtime/format.h"
+#include <stdio.h>
 #include "user/runtime/libapi.h"
 #include "user/runtime/path.h"
 #include "user/clients/storage_client.h"
@@ -92,20 +92,6 @@ static int dch(int x, int y, char ch, uint32_t c) {
     gfx_context_t ctx = {gfx, (uint32_t)gfx_w, (uint32_t)gfx_h, (uint32_t)gfx_w * 4};
     return draw_char_vector(&ctx, x, y + 15, ch, c);
 }
-static int slen(const char *s) {
-    int n = 0;
-    while (s[n])
-        n++;
-    return n;
-}
-static void scat(char *d, const char *s) {
-    int dl = slen(d), i = 0;
-    while (s[i] && dl + i < 126) {
-        d[dl + i] = s[i];
-        i++;
-    }
-    d[dl + i] = 0;
-}
 static bool is_alpha(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
 }
@@ -123,7 +109,7 @@ static const char *kw[] = {
     "enum",     "union",   "true",   "false",  "NULL",    "null",     0};
 static bool is_keyword(const char *p, int len) {
     for (int i = 0; kw[i]; i++) {
-        int kl = slen(kw[i]);
+        int kl = strlen(kw[i]);
         if (kl != len)
             continue;
         bool ok = true;
@@ -185,7 +171,7 @@ static void delete_selection(void) {
         return;
     int s0 = sel_start < sel_end ? sel_start : sel_end;
     int s1 = sel_start < sel_end ? sel_end : sel_start;
-    int len = slen(tbuf);
+    int len = strlen(tbuf);
     memmove(tbuf + s0, tbuf + s1, len - s1 + 1);
     tcursor = s0;
     sel_start = sel_end = -1;
@@ -241,7 +227,7 @@ static void render(void) {
         char title[80];
         if (tmod) {
             strncpy(title, "* ", 79);
-            int tl = slen(title);
+            int tl = strlen(title);
             strncpy(title + tl, tfile, 79 - tl);
         } else {
             strncpy(title, tfile, 79);
@@ -281,9 +267,9 @@ static void render(void) {
         int ly = text_top + vis * fh;
         {
             char lnbuf[8];
-            int_to_str(lnum + 1, lnbuf, 0);
+            snprintf(lnbuf, sizeof(lnbuf), "%d", lnum + 1);
             int lx = GUTTER_W - 8;
-            for (int ci = slen(lnbuf) - 1; ci >= 0; ci--)
+            for (int ci = (int)strlen(lnbuf) - 1; ci >= 0; ci--)
                 lx -= get_char_width(lnbuf[ci]);
             dstr(lx, ly, lnbuf, (lnum == cline) ? COL_ACCENT : COL_DIM);
         }
@@ -370,18 +356,9 @@ static void render(void) {
     fill(0, sy, gfx_w, STATUS_H, COL_STATUS_BG);
     fill(0, sy, gfx_w, 1, COL_SEP);
     {
-        char sb[128] = "  ";
-        char tmp[16];
-        scat(sb, "Ln ");
-        int_to_str(cline + 1, tmp, 0);
-        scat(sb, tmp);
-        scat(sb, "  Col ");
-        int_to_str(ccol + 1, tmp, 0);
-        scat(sb, tmp);
-        scat(sb, "  \xB7  ");
-        int_to_str(total_lines(), tmp, 0);
-        scat(sb, tmp);
-        scat(sb, " lines");
+        char sb[128];
+        snprintf(sb, sizeof(sb), "  Ln %d  Col %d  \xB7  %d lines",
+                 cline + 1, ccol + 1, total_lines());
         int sb_text_y = sy + (STATUS_H - fh) / 2;
         dstr(8, sb_text_y, sb, COL_DIM);
     }
@@ -394,54 +371,23 @@ static void render(void) {
 static void render(void);
 
 static void load_file(const char *path) {
-    strncpy(tfile, path, 63);
-    tfile[63] = 0;
-    memset(tbuf, 0, BUF_SIZE);
-    tcursor = 0;
+    uint32_t size;
+    char *data = storage_read_file_at(storage_pid, file_disk, 0xFFFFu, path, &size);
+    if (!data)
+        return;
+    if (size >= BUF_SIZE)
+        size = BUF_SIZE - 1;
+    if (path != tfile) {
+        strncpy(tfile, path, sizeof(tfile) - 1);
+        tfile[sizeof(tfile) - 1] = 0;
+    }
+    memcpy(tbuf, data, size);
+    tbuf[size] = 0;
+    free(data);
+    tcursor = (int)size;
     scroll_ln = 0;
     sel_start = sel_end = -1;
     mouse_sel = false;
-    message_t req, resp;
-    memset(&req, 0, sizeof(req));
-    req.type = MSG_FILE_OPEN;
-    req.data1 = 0xFFFF;
-    req.data3 = (uint32_t)file_disk;
-    strncpy((char *)req.payload, path, sizeof(req.payload) - 1);
-    qk_sys_ipc_send(storage_pid, &req);
-    while (1) {
-        qk_ipc_recv(&resp);
-        qk_reap_child_exit(&resp);
-        if (resp.sender_pid == storage_pid)
-            break;
-    }
-    if (resp.type == MSG_FILE_SIZE && resp.data1 > 0) {
-        uint32_t size = resp.data1;
-        if (size > (uint32_t)(BUF_SIZE - 1))
-            size = (uint32_t)(BUF_SIZE - 1);
-        uint32_t off = 0;
-        while (off < size) {
-            memset(&req, 0, sizeof(req));
-            req.type = MSG_REQ_DATA;
-            req.data1 = off;
-            req.data2 = (uint32_t)sizeof(resp.payload);
-            qk_sys_ipc_send(storage_pid, &req);
-            while (1) {
-                qk_ipc_recv(&resp);
-                qk_reap_child_exit(&resp);
-                if (resp.sender_pid == storage_pid && resp.type == MSG_FILE_DATA)
-                    break;
-            }
-            uint32_t got = resp.data1;
-            if (got == 0)
-                break;
-            if (off + got > size)
-                got = size - off;
-            memcpy(tbuf + off, resp.payload, got);
-            off += got;
-        }
-        tbuf[off] = 0;
-        tcursor = (int)off;
-    }
     tmod = false;
 }
 
@@ -537,51 +483,11 @@ int main(void) {
     }
     memset(tbuf, 0, BUF_SIZE);
     if (tfile[0] == '/') {
-        message_t req, resp;
-        memset(&req, 0, sizeof(req));
-        req.type = MSG_FILE_OPEN;
-        req.data1 = 0xFFFF;
-        req.data3 = (uint32_t)file_disk;
-        strncpy((char *)req.payload, tfile, sizeof(req.payload) - 1);
-        qk_sys_ipc_send(storage_pid, &req);
-        while (1) {
-            qk_ipc_recv(&resp);
-            qk_reap_child_exit(&resp);
-            if (resp.sender_pid == storage_pid)
-                break;
-        }
-        if (resp.type == MSG_FILE_SIZE && resp.data1 > 0) {
-            uint32_t size = resp.data1;
-            if (size > (uint32_t)(BUF_SIZE - 1))
-                size = (uint32_t)(BUF_SIZE - 1);
-            uint32_t off = 0;
-            while (off < size) {
-                memset(&req, 0, sizeof(req));
-                req.type = MSG_REQ_DATA;
-                req.data1 = off;
-                req.data2 = (uint32_t)sizeof(resp.payload);
-                qk_sys_ipc_send(storage_pid, &req);
-                while (1) {
-                    qk_ipc_recv(&resp);
-                    qk_reap_child_exit(&resp);
-                    if (resp.sender_pid == storage_pid && resp.type == MSG_FILE_DATA)
-                        break;
-                }
-                uint32_t got = resp.data1;
-                if (got == 0)
-                    break;
-                if (off + got > size)
-                    got = size - off;
-                memcpy(tbuf + off, resp.payload, got);
-                off += got;
-            }
-            tbuf[off] = 0;
-            tcursor = (int)off;
-        }
+        load_file(tfile);
     } else {
         const char *init = "# Welcome to Notepad\n\n";
         strncpy(tbuf, init, BUF_SIZE - 1);
-        tcursor = slen(tbuf);
+        tcursor = strlen(tbuf);
         strncpy(tfile, "untitled.txt", 63);
     }
     render();
@@ -644,7 +550,7 @@ int main(void) {
                 if (sel_start >= 0 && sel_start != sel_end) {
                     tcursor = sel_start < sel_end ? sel_end : sel_start;
                     sel_start = sel_end = -1;
-                } else if (tcursor < slen(tbuf))
+                } else if ((size_t)tcursor < strlen(tbuf))
                     tcursor++;
                 render();
                 continue;
@@ -712,14 +618,14 @@ int main(void) {
                     if (had_sel) {
                         delete_selection();
                     } else if (tcursor > 0) {
-                        int len = slen(tbuf);
+                        int len = strlen(tbuf);
                         memmove(tbuf + tcursor - 1, tbuf + tcursor, len - tcursor + 1);
                         tcursor--;
                     }
                 } else {
                     if (had_sel)
                         delete_selection();
-                    int len = slen(tbuf);
+                    int len = strlen(tbuf);
                     if (len < BUF_SIZE - 1) {
                         memmove(tbuf + tcursor + 1, tbuf + tcursor, len - tcursor + 1);
                         tbuf[tcursor++] = c;

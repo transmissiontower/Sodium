@@ -3,7 +3,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
-#include "user/runtime/format.h"
+#include <stdio.h>
 #include "user/runtime/libapi.h"
 static int send_directory_reply(int pid, message_t *reply) {
     uint32_t started = qk_get_uptime();
@@ -32,12 +32,6 @@ static uint32_t root_dir_lba;
 static uint32_t root_sectors;
 static uint32_t data_start_lba;
 static uint32_t data_cluster_count;
-static uint8_t *current_file_data = 0;
-static uint32_t current_file_size = 0;
-#define SHARED_MAX_PAGES 4096
-static uint32_t current_file_pages[SHARED_MAX_PAGES];
-static uint32_t current_file_page_count = 0;
-static uint32_t current_file_page_offset = 0;
 static uint32_t fat_cached_sector = 0xFFFFFFFFu;
 static uint8_t fat_cache_buf[512];
 static int fat_cache_dirty = 0;
@@ -499,15 +493,13 @@ static uint32_t fat_get_entry(uint32_t cluster) {
         return *(uint32_t *)&fat_cache_buf[offset] & 0x0FFFFFFFu;
     return *(uint16_t *)&fat_cache_buf[offset];
 }
-uint8_t *fat_read_file_server(uint32_t cluster, uint32_t size) {
+static uint8_t *fat_read_file_server(uint32_t cluster, uint32_t size) {
     if (!size || size > UINT32_MAX - fat.bytes_per_cluster - DISK_SECTOR_SIZE)
         return 0;
     uint32_t alloc_size = size + fat.bytes_per_cluster + DISK_SECTOR_SIZE;
     uint8_t *data = malloc(alloc_size);
     if (!data)
         return 0;
-    for (uint64_t i = 0; i < alloc_size; i += 4096)
-        ((volatile uint8_t *)data)[i] = 0;
 
     uint32_t read = 0;
     while (valid_cluster(cluster) && read < size) {
@@ -661,13 +653,14 @@ static int fat_find_entry_lfn(uint32_t dir_cluster, const char *name, fat_dir_en
     return -2;
 }
 
-static int fat_resolve_path(const char *path, uint32_t *out_dir_cluster, char *out_fat_name) {
+static int fat_resolve_path(const char *path, uint32_t *out_dir_cluster, const char **leaf) {
     uint32_t cluster = 0;
     const char *p = path;
     if (*p == '/')
         p++;
     char seg[64];
     while (*p) {
+        const char *start = p;
         int si = 0;
         while (*p && *p != '/') {
             if (si < 63)
@@ -684,10 +677,8 @@ static int fat_resolve_path(const char *path, uint32_t *out_dir_cluster, char *o
             cluster = entry_cluster(&entry);
             p++;
         } else {
-            if (out_dir_cluster)
-                *out_dir_cluster = cluster;
-            if (out_fat_name)
-                to_fat_name(seg, out_fat_name);
+            *out_dir_cluster = cluster;
+            *leaf = start;
             return 0;
         }
     }
@@ -1290,13 +1281,6 @@ static int switch_to_disk(int idx) {
 
     if (fat_cache_flush() != 0)
         return -1;
-    if (current_file_data) {
-        free(current_file_data);
-        current_file_data = 0;
-    }
-    current_file_size = 0;
-    current_file_page_count = 0;
-    current_file_page_offset = 0;
     reset_save_session();
 
     current_disk_idx = idx;
@@ -1308,6 +1292,100 @@ static int switch_to_mounted_disk(int idx) {
     if (idx < 0 || idx >= MAX_DISKS || !disk_mounted[idx])
         return -1;
     return switch_to_disk(idx);
+}
+
+// One snapshot per reader. Never export pages owned by the libc allocator.
+typedef struct {
+    int pid, disk;
+    uint8_t *data;
+    uint32_t size, offset;
+    uint64_t opened;
+} file_read_t;
+#define MAX_FILE_READS 16
+#define READ_LIFETIME_MS 30000u
+static file_read_t reads[MAX_FILE_READS];
+static uint32_t read_budget;
+
+static void close_read(file_read_t *file) {
+    free(file->data);
+    *file = (file_read_t){0};
+}
+
+// Bound retained file bytes and evict the oldest unfinished transfer under pressure.
+static file_read_t *reserve_read(uint32_t size) {
+    if (size > read_budget)
+        return NULL;
+    for (;;) {
+        uint32_t available = read_budget;
+        file_read_t *empty = NULL, *oldest = NULL;
+        for (int i = 0; i < MAX_FILE_READS; ++i) {
+            file_read_t *file = &reads[i];
+            if (!file->data) {
+                empty = file;
+                continue;
+            }
+            available -= file->size;
+            if (!oldest || file->opened < oldest->opened)
+                oldest = file;
+        }
+        if (empty && size <= available)
+            return empty;
+        close_read(oldest);
+    }
+}
+
+static void open_file(const message_t *msg, message_t *reply) {
+    reply->type = MSG_ERROR;
+    uint64_t now = qk_get_uptime();
+    for (int i = 0; i < MAX_FILE_READS; ++i)
+        if (reads[i].data && (reads[i].pid == msg->sender_pid || now - reads[i].opened >= READ_LIFETIME_MS))
+            close_read(&reads[i]);
+    int disk = (int)msg->data3;
+    if (switch_to_mounted_disk(disk) != 0)
+        return;
+    uint32_t dir = msg->data1;
+    const char *leaf = (const char *)msg->payload;
+    if (dir == 0xFFFFu && fat_resolve_path(leaf, &dir, &leaf) != 0)
+        return;
+    fat_dir_entry_t entry;
+    if (fat_find_entry_lfn(dir, leaf, &entry, 0, 0) != 0 || (entry.attributes & 0x10))
+        return;
+    if (entry.file_size) {
+        file_read_t *file = reserve_read(entry.file_size);
+        if (!file)
+            return;
+        uint8_t *data = fat_read_file_server(entry_cluster(&entry), entry.file_size);
+        if (!data)
+            return;
+        *file = (file_read_t){.pid = msg->sender_pid, .disk = disk, .data = data,
+                              .size = entry.file_size, .opened = qk_get_uptime()};
+    }
+    reply->type = MSG_FILE_SIZE;
+    reply->data1 = entry.file_size;
+}
+
+static void read_chunk(const message_t *msg, message_t *reply) {
+    reply->type = MSG_FILE_DATA;
+    for (int i = 0; i < MAX_FILE_READS; ++i) {
+        file_read_t *file = &reads[i];
+        if (!file->data || file->pid != msg->sender_pid)
+            continue;
+        uint32_t offset = msg->data1, len = msg->data2;
+        if (offset != file->offset || !len || qk_get_uptime() - file->opened >= READ_LIFETIME_MS) {
+            close_read(file);
+            return;
+        }
+        if (len > sizeof(reply->payload))
+            len = sizeof(reply->payload);
+        if (len > file->size - offset)
+            len = file->size - offset;
+        memcpy(reply->payload, file->data + offset, len);
+        reply->data1 = len;
+        file->offset += len;
+        if (file->offset == file->size)
+            close_read(file);
+        return;
+    }
 }
 
 static bool disk_is_writable(int idx) {
@@ -1329,7 +1407,12 @@ static void notify_disk_changed(int disk_idx, int mounted) {
         qk_sys_ipc_send(disk_subscribers[i], &m);
     }
 }
-void main() {
+int main(void) {
+    uint32_t used, total, cpu;
+    if (qk_get_stats(&used, &total, &cpu) != 0)
+        return 1;
+    // Leave space for client copies, executable loading and display surfaces.
+    read_budget = total / 8;
     qk_set_proc_name(-1, "storage");
     uint8_t boot_buf[512];
     fat_volume_t volume;
@@ -1365,6 +1448,9 @@ void main() {
             if (idx <= 0 || idx >= MAX_DISKS || (current_disk_idx == idx && switch_to_disk(0) != 0)) {
                 r.type = MSG_ERROR;
             } else {
+                for (int i = 0; i < MAX_FILE_READS; ++i)
+                    if (reads[i].data && reads[i].disk == idx)
+                        close_read(&reads[i]);
                 disk_mounted[idx] = 0;
                 r.type = MSG_OK;
                 notify_disk_changed(idx, 0);
@@ -1411,98 +1497,14 @@ void main() {
             r.data1 = bits;
             qk_sys_ipc_send(msg.sender_pid, &r);
         } else if (msg.type == MSG_FILE_OPEN) {
-            int req_disk2 = (int)msg.data3;
-            if (switch_to_mounted_disk(req_disk2) != 0) {
-                message_t r;
-                memset(&r, 0, sizeof(r));
-                r.type = MSG_ERROR;
-                qk_sys_ipc_send(msg.sender_pid, &r);
-            } else {
-                if (current_file_data) {
-                    free(current_file_data);
-                    current_file_data = 0;
-                }
-                current_file_page_count = 0;
-                current_file_page_offset = 0;
-                char fat_n[11];
-                uint32_t dir_cluster;
-                if (msg.data1 == 0xFFFFu) {
-                    if (fat_resolve_path((char *)msg.payload, &dir_cluster, fat_n) != 0)
-                        dir_cluster = 0xFFFFFFFEu;
-                } else {
-                    to_fat_name((char *)msg.payload, fat_n);
-                    dir_cluster = msg.data1;
-                }
-
-                const char *leaf = (char *)msg.payload;
-                if (msg.data1 == 0xFFFFu) {
-                    const char *sl = leaf;
-                    for (const char *s = leaf; *s; s++)
-                        if (*s == '/')
-                            sl = s + 1;
-                    leaf = sl;
-                }
-                fat_dir_entry_t entry;
-                bool found = false;
-                if (dir_cluster != 0xFFFFFFFEu &&
-                    fat_find_entry_lfn(dir_cluster, leaf, &entry, 0, 0) == 0) {
-                    if (!(entry.attributes & 0x10)) {
-                        current_file_size = entry.file_size;
-                        current_file_data =
-                            fat_read_file_server(entry_cluster(&entry), current_file_size);
-                        found = true;
-                    }
-                }
-                message_t r;
-                memset(&r, 0, sizeof(r));
-                r.type = found ? MSG_FILE_SIZE : MSG_ERROR;
-                r.data1 = current_file_size;
-                uint32_t pages_needed = (current_file_size + 4095) / 4096;
-                if (found && current_file_data && current_file_size > 0 &&
-                    pages_needed <= SHARED_MAX_PAGES) {
-                    int cnt = qk_virt_to_phys_list((uint32_t)(uintptr_t)current_file_data,
-                                                   current_file_size, current_file_pages);
-                    if (cnt > 0 && cnt <= SHARED_MAX_PAGES) {
-                        current_file_page_count = (uint32_t)cnt;
-                        current_file_page_offset = (uint32_t)(uintptr_t)current_file_data & 0xFFF;
-                        r.data2 = current_file_page_count;
-                        r.data3 = current_file_page_offset;
-                        uint32_t first_batch =
-                            current_file_page_count < FILE_PAGE_BATCH_COUNT ? current_file_page_count
-                                                                          : FILE_PAGE_BATCH_COUNT;
-                        memcpy(r.payload, current_file_pages, first_batch * sizeof(uint32_t));
-                    }
-                }
-                qk_sys_ipc_send(msg.sender_pid, &r);
-            }
-        } else if (msg.type == MSG_FILE_GET_PAGES) {
-            message_t r;
-            memset(&r, 0, sizeof(r));
-            uint32_t pg_off = msg.data1;
-            if (pg_off < current_file_page_count) {
-                uint32_t avail = current_file_page_count - pg_off;
-                uint32_t send = avail < FILE_PAGE_BATCH_COUNT ? avail : FILE_PAGE_BATCH_COUNT;
-                memcpy(r.payload, current_file_pages + pg_off, send * sizeof(uint32_t));
-                r.type = MSG_FILE_SIZE;
-                r.data1 = send;
-            } else {
-                r.type = MSG_ERROR;
-            }
-            qk_sys_ipc_send(msg.sender_pid, &r);
+            message_t reply = {0};
+            msg.payload[sizeof(msg.payload) - 1] = 0;
+            open_file(&msg, &reply);
+            qk_sys_ipc_send(msg.sender_pid, &reply);
         } else if (msg.type == MSG_REQ_DATA) {
-            uint32_t off = msg.data1;
-            uint32_t len = msg.data2;
-            if (len > 4088)
-                len = 4088;
-            message_t r = {.type = MSG_FILE_DATA};
-            if (current_file_data && off < current_file_size) {
-                if (off + len > current_file_size)
-                    len = current_file_size - off;
-                memcpy(r.payload, current_file_data + off, len);
-                r.data1 = len;
-            } else
-                r.data1 = 0;
-            qk_sys_ipc_send(msg.sender_pid, &r);
+            message_t reply = {0};
+            read_chunk(&msg, &reply);
+            qk_sys_ipc_send(msg.sender_pid, &reply);
         } else if (msg.type == MSG_DIR_REQ) {
             int req_disk = (int)msg.data3;
             if (switch_to_mounted_disk(req_disk) != 0) {
@@ -1587,14 +1589,12 @@ void main() {
                         lfn_valid = 0;
                         memset(lfn_buf, 0, 64);
                         char info[80];
-                        memset(info, 0, sizeof(info));
-                        int is_d = (e[di].attributes & 0x10) ? 1 : 0;
-                        int n = int_to_str(is_d, info, 0);
-                        info[n++] = '|';
-                        n += int_to_str(entry_cluster(&e[di]), info + n, 0);
-                        info[n++] = '|';
-                        strncpy(info + n, name, 63);
-                        int ilen = strlen(info);
+                        int ilen = snprintf(info, sizeof(info), "%d|%u|%.63s",
+                                            !!(e[di].attributes & 0x10), entry_cluster(&e[di]), name);
+                        if (ilen < 0 || (size_t)ilen >= sizeof(info)) {
+                            send_failed = 1;
+                            break;
+                        }
                         if (lp + ilen + 2 > 127) {
                             memcpy(r.payload, lb, 128);
                             r.data1 = 1;

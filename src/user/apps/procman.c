@@ -2,7 +2,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include "user/libui/icons_def.h"
-#include "user/runtime/format.h"
+#include <stdio.h>
 #include "user/runtime/libapi.h"
 #include "user/libui/window.h"
 #define WIN_W 400
@@ -37,31 +37,19 @@ void render_ui() {
     memcpy(icon.payload + sizeof(icon_id), &icon_size, sizeof(icon_size));
     qk_sys_ipc_send(comp_pid, &icon);
     qk_print_at(42, 32, 0xFFFFFFFF, "System Activity");
-    char up_s[32], t_s[16];
-    int_to_str(uptime, t_s, 10);
-    strncpy(up_s, "UP: ", 5);
-    strcat(up_s, t_s);
-    strcat(up_s, "s");
+    char up_s[32];
+    snprintf(up_s, sizeof(up_s), "UP: %us", uptime);
     qk_print_at(WIN_W - 100, 32, 0xFF666666, up_s);
     int sx = 10, sy = 60, sw = WIN_W - 20;
-    char cpu_s[32], cpu_v[16];
-    int_to_str(cpu_load, cpu_v, 10);
-    strncpy(cpu_s, "CPU Load: ", 12);
-    strcat(cpu_s, cpu_v);
-    strcat(cpu_s, "%");
+    char cpu_s[32];
+    snprintf(cpu_s, sizeof(cpu_s), "CPU Load: %u%%", cpu_load);
     qk_print_at(sx + 15, sy + 27, 0xFFAAAAAA, cpu_s);
     draw_rect_rpc(sx + 15, sy + 32, sw - 30, 8, 0xFF333333);
     int cpu_w = ((sw - 30) * cpu_load) / 100;
     draw_rect_rpc(sx + 15, sy + 32, cpu_w, 8, 0xFF888888);
     uint32_t mem_perc = (total_mem > 0) ? (used_mem * 100 / total_mem) : 0;
-    char mem_s[48], mem_v[16];
-    int_to_str(used_mem / 1024 / 1024, mem_v, 10);
-    strncpy(mem_s, "Memory: ", 10);
-    strcat(mem_s, mem_v);
-    strcat(mem_s, "MB / ");
-    int_to_str(total_mem / 1024 / 1024, mem_v, 10);
-    strcat(mem_s, mem_v);
-    strcat(mem_s, "MB");
+    char mem_s[48];
+    snprintf(mem_s, sizeof(mem_s), "Memory: %uMB / %uMB", used_mem >> 20, total_mem >> 20);
     qk_print_at(sx + 15, sy + 65, 0xFFAAAAAA, mem_s);
     draw_rect_rpc(sx + 15, sy + 68, sw - 30, 8, 0xFF333333);
     int mem_w = ((sw - 30) * (int)mem_perc) / 100;
@@ -81,7 +69,7 @@ void render_ui() {
         uint32_t bg = is_sel ? 0xFF353535 : ((i % 2 == 0) ? 0xFF222222 : 0xFF1E1E1E);
         draw_rect_rpc(10, ry, WIN_W - 20, 20, bg);
         char p_s[12];
-        int_to_str(procs[i].pid, p_s, 10);
+        snprintf(p_s, sizeof(p_s), "%d", procs[i].pid);
         uint32_t n_clr = 0xFFAAAAAA;
         const char *st_s = "WAIT";
         uint32_t st_clr = 0xFF666666;
@@ -120,7 +108,7 @@ void render_ui() {
     draw_rect_rpc(0, WIN_H - 30, WIN_W, 30, 0xFF242424);
     qk_print_at(10, WIN_H - 5, 0xFF666666, "Click a row to select. Press [X] to Kill.");
 }
-int main() {
+int main(void) {
     comp_pid = qk_get_server_pid(QK_SERVER_COMPOSITOR);
     if (comp_pid < 0)
         return 1;

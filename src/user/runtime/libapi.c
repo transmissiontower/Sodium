@@ -72,9 +72,6 @@ int qk_ipc_send_recv(int pid, message_t *msg, message_t *reply) {
 int qk_ipc_send_recv_type(int pid, message_t *msg, message_t *reply) {
     return syscall(QK_SYS_IPC_SEND_RECV_TYPE, pid, (long)msg, (long)reply);
 }
-int qk_sbrk(uint32_t size) {
-    return syscall(QK_SYS_SBRK, (long)size, 0, 0);
-}
 void *qk_map_anon(uint32_t size) {
     return (void *)syscall(QK_SYS_MAP_ANON, size, 0, 0);
 }
@@ -112,12 +109,6 @@ int qk_disk_read(int disk_idx, uint32_t sector, uint32_t count, void *buf) {
 int qk_disk_write(int disk_idx, uint32_t sector, uint32_t count, const void *buf) {
     blk_io_req_t req = {.sector = sector, .count = count, .buf = (void *)buf};
     return (int)syscall(QK_SYS_DISK_WRITE, (long)disk_idx, (long)&req, 0);
-}
-int qk_virt_to_phys_list(uint32_t virt, uint32_t size, uint32_t *out) {
-    return syscall(QK_SYS_VIRT_TO_PHYS_LIST, (long)virt, (long)size, (long)out);
-}
-uint32_t qk_map_phys_list(uint32_t *phys_pages, uint32_t count) {
-    return (uint32_t)syscall(QK_SYS_MAP_PHYS_LIST, (long)phys_pages, (long)count, 0);
 }
 void *qk_map_shared_buffer(int src_pid, uint32_t src_virt, uint32_t size) {
     uint32_t mapped = (uint32_t)syscall(QK_SYS_MAP_SHARED_BUFFER, src_pid, (long)src_virt, (long)size);

@@ -137,7 +137,7 @@ static void process_injected_events(int display_pid) {
     }
 }
 
-void main(void) {
+int main(void) {
     init_mouse_state();
     for (;;) {
         int display_pid = qk_get_server_pid(QK_SERVER_DISPLAY);

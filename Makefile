@@ -29,14 +29,11 @@ MKFS_FAT ?= $(shell command -v mkfs.fat 2>/dev/null || { prefix=$$(brew --prefix
 
 CFLAGS  = -mno-outline-atomics -ffreestanding -Wall -Wextra -O2 -g -mcpu=cortex-a57 -Isrc -Isrc/include -ffunction-sections -fdata-sections -MMD -MP \
            -fno-stack-protector
-USER_LIBC_CFLAGS = -Isrc/include
-USER_CFLAGS = -mno-outline-atomics -ffreestanding -Wall -Wextra -O2 -mcpu=cortex-a57 -mstrict-align -Isrc $(USER_LIBC_CFLAGS) -ffunction-sections -fdata-sections -MMD -MP \
+USER_CFLAGS = -mno-outline-atomics -ffreestanding -Wall -Wextra -O2 -mcpu=cortex-a57 -mstrict-align -Isrc -ffunction-sections -fdata-sections -MMD -MP \
               -fno-stack-protector
 LIBGCC  = $(shell $(CC) -mcpu=cortex-a57 -print-libgcc-file-name)
 KERNEL_LINKER_SCRIPT = build/kernel.ld
-USER_LINKER_SCRIPT = build/user.ld
 LDFLAGS = -T $(KERNEL_LINKER_SCRIPT) --gc-sections -nostdlib
-USER_LDFLAGS = -T $(USER_LINKER_SCRIPT) --gc-sections -nostdlib
 
 ASSETS_DESK := $(wildcard assets/desk/*)
 ASSETS_SYS  := $(filter-out assets/images/wallpaper.png,$(wildcard assets/images/*)) $(wildcard assets/apps/*)
@@ -72,15 +69,14 @@ src/arch/aarch64/vectors.o: src/arch/aarch64/vectors.S
 src/arch/aarch64/context.o: src/arch/aarch64/context.S
 	$(CC) $(CFLAGS) -c $< -o $@
 
-AARCH64_USER_DIR = build_aarch64_user
--include $(wildcard $(AARCH64_USER_DIR)/*.d $(AARCH64_USER_DIR)/runtime/*.d)
-AARCH64_USER_START_OBJ = $(AARCH64_USER_DIR)/start.o
-AARCH64_USER_LIBC_OBJ = $(addprefix $(AARCH64_USER_DIR)/,lib.o math.o stdlib.o)
-AARCH64_USER_RUNTIME_OBJ = $(addprefix $(AARCH64_USER_DIR)/runtime/,libapi.o format.o path.o)
-AARCH64_USER_CLIENT_OBJ = $(addprefix $(AARCH64_USER_DIR)/,storage_client.o app_registry.o gfx.o window.o font_atlas.o)
-AARCH64_USER_LINK_OBJ = $(AARCH64_USER_START_OBJ) $(AARCH64_USER_RUNTIME_OBJ) $(AARCH64_USER_CLIENT_OBJ) $(AARCH64_USER_LIBC_OBJ)
-USER_APP_SRCS := $(wildcard src/user/apps/*.c) src/user/init/init.c
-USER_APP_NAMES := $(basename $(notdir $(USER_APP_SRCS)))
+include src/user/mlibc/mlibc.mk
+
+USER_APPS := $(patsubst src/user/%.c,%,$(wildcard src/user/apps/*.c)) init/init
+USER_SERVICES := servers/display/display_server servers/input/input_server servers/time/time_server \
+                 servers/storage/storage_server desktop/window_manager desktop/shell
+USER_APP_ELFS := $(addprefix $(MLIBC_USER)/,$(addsuffix .elf,$(USER_APPS) $(USER_SERVICES)))
+USER_CLIENTS := $(addprefix $(MLIBC_USER)/,runtime/path.o clients/storage_client.o \
+                 clients/app_registry.o libui/gfx.o libui/window.o libui/font_atlas.o)
 USER_COMMAND_NAMES := help guide ls list cat beam hex dump touch spawn mkdir hatch exec run procs uptime clear purge kill env setenv getenv echo pwd quill nano mnt mount unmnt unmount
 COMMAND_IMPL_guide := help
 COMMAND_IMPL_list := ls
@@ -93,85 +89,28 @@ COMMAND_IMPL_purge := clear
 COMMAND_IMPL_nano := quill
 COMMAND_IMPL_mnt := mount
 COMMAND_IMPL_unmnt := unmount
-USER_SERVICE_NAMES := display_server desktop_wm session_shell input_server time_server storage_server
-USER_APP_ELFS := $(foreach n,$(USER_APP_NAMES) $(USER_SERVICE_NAMES),$(AARCH64_USER_DIR)/$(n).elf)
-AARCH64_USER_LIBGCC = $(shell $(CC) -mcpu=cortex-a57 -print-libgcc-file-name)
-
-$(AARCH64_USER_DIR)/%.o: src/user/apps/%.c
-	@mkdir -p $(AARCH64_USER_DIR)
-	$(CC) $(USER_CFLAGS) -c $< -o $@
-$(AARCH64_USER_START_OBJ): src/user/libc/start.S
-	@mkdir -p $(AARCH64_USER_DIR)
-	$(CC) $(USER_CFLAGS) -c $< -o $@
-$(AARCH64_USER_DIR)/init.o: src/user/init/init.c
-	@mkdir -p $(AARCH64_USER_DIR)
-	$(CC) $(USER_CFLAGS) -c $< -o $@
-USER_EXTRA_OBJS_display_server = $(AARCH64_USER_DIR)/frame.o
-$(AARCH64_USER_DIR)/frame.o: src/user/servers/display/frame.c
-$(AARCH64_USER_DIR)/display_server.o: src/user/servers/display/display_server.c
-$(AARCH64_USER_DIR)/frame.o $(AARCH64_USER_DIR)/display_server.o:
-	@mkdir -p $(AARCH64_USER_DIR)
-	$(CC) $(USER_CFLAGS) -c $< -o $@
-$(AARCH64_USER_DIR)/desktop_wm.o: src/user/desktop/window_manager.c
-	@mkdir -p $(AARCH64_USER_DIR)
-	$(CC) $(USER_CFLAGS) -c $< -o $@
-$(AARCH64_USER_DIR)/session_shell.o: src/user/desktop/shell.c
-	@mkdir -p $(AARCH64_USER_DIR)
-	$(CC) $(USER_CFLAGS) -c $< -o $@
-$(AARCH64_USER_DIR)/input_server.o: src/user/servers/input/input_server.c
-	@mkdir -p $(AARCH64_USER_DIR)
-	$(CC) $(USER_CFLAGS) -c $< -o $@
-$(AARCH64_USER_DIR)/time_server.o: src/user/servers/time/time_server.c
-	@mkdir -p $(AARCH64_USER_DIR)
-	$(CC) $(USER_CFLAGS) -c $< -o $@
-$(AARCH64_USER_DIR)/storage_server.o: src/user/servers/storage/storage_server.c
-	@mkdir -p $(AARCH64_USER_DIR)
-	$(CC) $(USER_CFLAGS) -c $< -o $@
-
-$(AARCH64_USER_DIR)/runtime/%.o: src/user/runtime/%.c
-	@mkdir -p $(dir $@)
-	$(CC) $(USER_CFLAGS) -c $< -o $@
-
-$(AARCH64_USER_DIR)/lib.o: src/user/libc/lib.c
-$(AARCH64_USER_DIR)/storage_client.o: src/user/clients/storage_client.c
-$(AARCH64_USER_DIR)/app_registry.o: src/user/clients/app_registry.c
-$(AARCH64_USER_DIR)/gfx.o: src/user/libui/gfx.c
-$(AARCH64_USER_DIR)/window.o: src/user/libui/window.c
-$(AARCH64_USER_DIR)/font_atlas.o: src/user/libui/font_atlas.c
-$(AARCH64_USER_DIR)/math.o: src/kernel/lib/math.c
-$(AARCH64_USER_DIR)/stdlib.o: src/kernel/lib/kstdlib.c
-$(AARCH64_USER_CLIENT_OBJ) $(AARCH64_USER_LIBC_OBJ):
-	@mkdir -p $(AARCH64_USER_DIR)
-	$(CC) $(USER_CFLAGS) -c $< -o $@
-
-define USER_APP_template
-$(AARCH64_USER_DIR)/$(1).elf: $(AARCH64_USER_LINK_OBJ) $(AARCH64_USER_DIR)/$(1).o $$(USER_EXTRA_OBJS_$(1)) $(USER_LINKER_SCRIPT)
-	$$(LD) $$(USER_LDFLAGS) -o $$@ $$(AARCH64_USER_LINK_OBJ) $$(AARCH64_USER_DIR)/$(1).o $$(USER_EXTRA_OBJS_$(1)) $$(AARCH64_USER_LIBGCC)
-	$$(ELFEDIT) --output-abiversion 1 $$@
-endef
-$(foreach app,$(USER_APP_NAMES),$(eval $(call USER_APP_template,$(app))))
-$(foreach service,$(USER_SERVICE_NAMES),$(eval $(call USER_APP_template,$(service))))
-
-include src/user/mlibc/mlibc.mk
-
 command_elf = $(MLIBC_USER)/bin/$(or $(COMMAND_IMPL_$(1)),$(1)).elf
 USER_COMMAND_ELFS := $(sort $(foreach n,$(USER_COMMAND_NAMES),$(call command_elf,$(n))))
 USER_COMMAND_RUNTIME := $(addprefix $(MLIBC_USER)/,bin/runtime.o runtime/path.o clients/storage_client.o)
-USER_COMMAND_OBJS := $(USER_COMMAND_ELFS:.elf=.o) $(USER_COMMAND_RUNTIME)
--include $(USER_COMMAND_OBJS:.o=.d)
+USER_ELFS := $(USER_APP_ELFS) $(USER_COMMAND_ELFS)
+USER_FRAME := $(MLIBC_USER)/servers/display/frame.o
+USER_OBJS := $(USER_ELFS:.elf=.o) $(USER_CLIENTS) $(USER_FRAME) $(USER_COMMAND_RUNTIME)
+-include $(sort $(USER_OBJS:.o=.d))
 
-$(USER_COMMAND_ELFS): $(MLIBC_USER)/bin/%.elf: $(MLIBC_USER)/bin/%.o $(USER_COMMAND_RUNTIME)
+$(USER_APP_ELFS): $(USER_CLIENTS)
+$(MLIBC_USER)/servers/display/display_server.elf: $(USER_FRAME)
+$(USER_COMMAND_ELFS): $(USER_COMMAND_RUNTIME)
+$(USER_ELFS): $(MLIBC_USER)/%.elf: $(MLIBC_USER)/%.o
 
-user_bin: $(USER_APP_ELFS) $(USER_COMMAND_ELFS)
+user_bin: $(USER_ELFS)
 
-src/arch/aarch64/modules.o: src/arch/aarch64/modules.S user_bin
-	$(CC) $(CFLAGS) -c $< -o $@
+USER_MODULES := $(USER_SERVICES) apps/terminal apps/ttysh init/init
+src/arch/aarch64/modules.o: src/arch/aarch64/modules.S $(addprefix $(MLIBC_USER)/,$(addsuffix .elf,$(USER_MODULES)))
+	$(CC) $(CFLAGS) -DUSER_DIR=$(MLIBC_USER) -c $< -o $@
 
-$(USER_LINKER_SCRIPT): src/user/linker.ld
-$(KERNEL_LINKER_SCRIPT): src/arch/aarch64/kernel.ld
-$(KERNEL_LINKER_SCRIPT) $(USER_LINKER_SCRIPT): src/arch/aarch64/layout.h
+$(KERNEL_LINKER_SCRIPT): src/arch/aarch64/kernel.ld src/arch/aarch64/layout.h
 	@mkdir -p $(dir $@)
-	$(CC) -E -P -x assembler-with-cpp -Isrc $(filter %.ld,$^) -o $@
+	$(CC) -E -P -x assembler-with-cpp -Isrc $< -o $@
 
 $(KERNEL): $(KERNEL_OBJ) $(KERNEL_LINKER_SCRIPT)
 	$(LD) $(LDFLAGS) -o $@ $(KERNEL_OBJ) $(LIBGCC)
@@ -203,9 +142,9 @@ disk: $(KERNEL_BIN) $(BOOT_SCRIPT) user_bin $(DISK_FORMATTER)
 	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::USR/DEFAULT/DESK
 	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::USR/DEFAULT/DOCS ::USR/DEFAULT/DOWNLOAD ::USR/DEFAULT/PICTURES
 	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::TMP
-	$(foreach n,$(USER_APP_NAMES),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/$(n).elf ::PRG/$(shell echo $(n) | tr '[:lower:]' '[:upper:]').ELF ;)
-	$(foreach n,$(filter-out init,$(USER_APP_NAMES)),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/$(n).elf ::BIN/$(shell echo $(n) | tr '[:lower:]' '[:upper:]').ELF ;)
-	set -e; $(foreach n,$(USER_COMMAND_NAMES),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(call command_elf,$(n)) ::BIN/$(shell echo $(n) | tr '[:lower:]' '[:upper:]').ELF ;)
+	set -e; $(foreach n,$(USER_APPS),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(MLIBC_USER)/$(n).elf ::PRG/$(shell echo $(notdir $(n)) | tr '[:lower:]' '[:upper:]').ELF ;)
+	set -e; $(foreach n,$(filter-out init/init,$(USER_APPS)),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(MLIBC_USER)/$(n).elf ::BIN/$(shell echo $(notdir $(n)) | tr '[:lower:]' '[:upper:]').ELF ;)
+	set -e; $(foreach n,$(USER_COMMAND_NAMES),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(call command_elf,$(n)) ::BIN/$(shell echo $(notdir $(n)) | tr '[:lower:]' '[:upper:]').ELF ;)
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/images/wallpaper.png ::SYS/DAT/BG.PNG
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/IBMPlexMono-Regular.ttf ::SYS/DAT/PLEX.TTF
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/IBMPlexMono-Medium.ttf ::SYS/DAT/PLEXMED.TTF
@@ -324,7 +263,7 @@ clean:
 	rm -f boot.log empty.tmp
 	rm -f $(DATA_DISKS)
 	rm -f $(DISK_FORMATTER)
-	rm -rf build_aarch64_user $(MLIBC_USER)
-	rm -f build/*.bin build/*.elf build/logo.bmp $(KERNEL_LINKER_SCRIPT) $(USER_LINKER_SCRIPT)
+	rm -rf $(MLIBC_USER)
+	rm -f build/*.bin build/*.elf build/logo.bmp $(KERNEL_LINKER_SCRIPT)
 
 .PHONY: all clean image disk run run-gui run-hvf run-hvf-multi run-tcg user_bin

@@ -41,40 +41,16 @@ int resolve_target(const char *input, uint32_t *out_dir, char *out_name) {
 }
 
 void *read_file(const char *filename, uint32_t *out_size) {
-    if (storage_pid < 0)
-        return 0;
-    uint32_t dc = current_dir_cluster;
-    char rn[64];
-    message_t req, resp;
-    memset(&req, 0, sizeof(req));
-    req.type = MSG_FILE_OPEN;
-    req.data3 = (uint32_t)current_disk;
+    uint32_t dir = current_dir_cluster;
+    char name[64];
     if (filename[0] == '/') {
-        req.data1 = 0xFFFF;
-        strncpy((char *)req.payload, filename, sizeof(req.payload) - 1);
-    } else {
-        if (strstr(filename, "/")) {
-            if (qk_path_resolve_ext(current_dir_cluster, filename, &dc, rn) != 0)
-                return 0;
-            filename = rn;
-        }
-        req.data1 = dc;
-        strncpy((char *)req.payload, filename, 12);
+        dir = 0xFFFFu;
+    } else if (strchr(filename, '/')) {
+        if (qk_path_resolve_ext(current_dir_cluster, filename, &dir, name) != 0)
+            return 0;
+        filename = name;
     }
-    if (qk_ipc_send_recv(storage_pid, &req, &resp) != 0 || resp.type != MSG_FILE_SIZE)
-        return 0;
-    uint32_t size = resp.data1;
-    if (!size)
-        return 0;
-    uint8_t *buf = malloc(size);
-    if (!buf)
-        return 0;
-    if (storage_read_data(storage_pid, buf, size) != 0) {
-        free(buf);
-        return 0;
-    }
-    *out_size = size;
-    return buf;
+    return storage_read_file_at(storage_pid, current_disk, dir, filename, out_size);
 }
 
 int save_file(const char *path, const char *data, uint32_t size) {

@@ -2,13 +2,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include "user/runtime/libapi.h"
+#include "user/clients/storage_client.h"
+#include <stdio.h>
 #include "user/libui/window.h"
 #define WIN_W 400
 #define WIN_H 300
-#define STBI_MALLOC(sz) malloc((unsigned int)(sz))
-#define STBI_FREE(p) free(p)
-#define STBI_REALLOC_SIZED(p, o, n) realloc((p), (unsigned int)(n))
-#define STBI_REALLOC(p, sz) realloc((p), (unsigned int)(sz))
 #define STBI_NO_STDIO
 #define STBI_NO_HDR
 #define STBI_NO_LINEAR
@@ -37,68 +35,6 @@ typedef struct __attribute__((packed)) {
 static int comp_pid = -1;
 static int store_pid = -1;
 static int file_disk = 0;
-static void *read_file_fast(const char *path, uint32_t *out_size, int *shared_out) {
-    message_t req, resp;
-    memset(&req, 0, sizeof(req));
-    req.type = MSG_FILE_OPEN;
-    req.data1 = 0xFFFF;
-    req.data3 = (uint32_t)file_disk;
-    strncpy((char *)req.payload, path, sizeof(req.payload) - 1);
-    qk_ipc_send_recv(store_pid, &req, &resp);
-    if (resp.type != MSG_FILE_SIZE || resp.data1 == 0)
-        return 0;
-    uint32_t size = resp.data1;
-    uint32_t page_count = resp.data2;
-    uint32_t page_offset = resp.data3;
-    *out_size = size;
-    if (page_count > 0 && page_count <= 4096) {
-        static uint32_t page_list[4096];
-        uint32_t fetched = page_count < 128 ? page_count : 128;
-        memcpy(page_list, resp.payload, fetched * sizeof(uint32_t));
-        while (fetched < page_count) {
-            memset(&req, 0, sizeof(req));
-            req.type = MSG_FILE_GET_PAGES;
-            req.data1 = fetched;
-            qk_ipc_send_recv(store_pid, &req, &resp);
-            if (resp.type != MSG_FILE_SIZE || resp.data1 == 0)
-                break;
-            uint32_t got = resp.data1;
-            if (fetched + got > 4096)
-                got = 4096 - fetched;
-            memcpy(page_list + fetched, resp.payload, got * sizeof(uint32_t));
-            fetched += got;
-        }
-        if (fetched == page_count) {
-            uint32_t virt = qk_map_phys_list(page_list, page_count);
-            if (virt) {
-                if (shared_out)
-                    *shared_out = 1;
-                return (void *)(uintptr_t)(virt + page_offset);
-            }
-        }
-    }
-    if (shared_out)
-        *shared_out = 0;
-    uint8_t *buf = (uint8_t *)malloc(size);
-    if (!buf)
-        return 0;
-    uint32_t off = 0;
-    while (off < size) {
-        memset(&req, 0, sizeof(req));
-        req.type = MSG_REQ_DATA;
-        req.data1 = off;
-        req.data2 = 504;
-        qk_ipc_send_recv(store_pid, &req, &resp);
-        if (resp.type != MSG_FILE_DATA)
-            break;
-        uint32_t got = resp.data1;
-        if (got == 0)
-            break;
-        memcpy(buf + off, resp.payload, got);
-        off += got;
-    }
-    return buf;
-}
 static int char_lower(int c) {
     return (c >= 'A' && c <= 'Z') ? c + 32 : c;
 }
@@ -220,8 +156,7 @@ int main(void) {
     }
     uint32_t t0 = qk_get_uptime();
     uint32_t file_size = 0;
-    int used_shm = 0;
-    void *file_data = read_file_fast(file_path, &file_size, &used_shm);
+    void *file_data = storage_read_file_at(store_pid, file_disk, 0xFFFFu, file_path, &file_size);
     uint32_t load_ms = qk_get_uptime() - t0;
     img_fmt_t fmt = detect_format(file_path);
     int img_w = 0;
@@ -279,49 +214,17 @@ int main(void) {
         else
             win_print_at(4, 4, 0xFFFF4444, "unsupported format");
         if (file_path[0]) {
-            static char tbuf[64];
-            uint32_t i = 0;
-            tbuf[i++] = 'L';
-            tbuf[i++] = ':';
-            uint32_t v = load_ms;
-            if (v == 0) {
-                tbuf[i++] = '0';
-            } else {
-                char tmp[10];
-                int ti = 0;
-                while (v) {
-                    tmp[ti++] = '0' + (v % 10);
-                    v /= 10;
-                }
-                while (ti--)
-                    tbuf[i++] = tmp[ti + 1];
-            }
-            tbuf[i++] = 'm';
-            tbuf[i++] = 's';
-            tbuf[i++] = ' ';
-            tbuf[i++] = 'D';
-            tbuf[i++] = ':';
-            v = decode_ms;
-            if (v == 0) {
-                tbuf[i++] = '0';
-            } else {
-                char tmp[10];
-                int ti = 0;
-                while (v) {
-                    tmp[ti++] = '0' + (v % 10);
-                    v /= 10;
-                }
-                while (ti--)
-                    tbuf[i++] = tmp[ti + 1];
-            }
-            tbuf[i++] = 'm';
-            tbuf[i++] = 's';
-            tbuf[i] = '\0';
+            char tbuf[64];
+            snprintf(tbuf, sizeof(tbuf), "L:%ums D:%ums", load_ms, decode_ms);
             win_print_at(2, 2, 0xFFFFFF00, tbuf);
         }
         qk_win_dirty(comp_pid);
     } else {
         win_print_at(4, 4, 0xFFAAAAAA, "shared buf unavail");
+    }
+    if (fmt != FMT_BMP) {
+        free(file_data);
+        file_data = NULL;
     }
     while (1) {
         message_t ev;

@@ -3,33 +3,6 @@
 #include <string.h>
 #include "user/runtime/libapi.h"
 
-const void *storage_map_file_pages(int storage_pid, const char *path, uint32_t *size_out) {
-    if (!size_out || !path || storage_pid < 0)
-        return 0;
-    *size_out = 0;
-
-    message_t request = {.type = MSG_FILE_OPEN, .data1 = 0xFFFFu};
-    message_t reply = {.type = MSG_FILE_SIZE};
-    strncpy((char *)request.payload, path, sizeof(request.payload) - 1);
-    if (qk_ipc_send_recv_type(storage_pid, &request, &reply) != 0 || reply.type != MSG_FILE_SIZE)
-        return 0;
-
-    uint32_t pages[FILE_PAGE_BATCH_COUNT];
-    uint32_t length = reply.data1;
-    uint32_t count = reply.data2;
-    uint32_t offset = reply.data3;
-    uint64_t extent = (uint64_t)length + offset;
-    if (!length || !count || count > sizeof(pages) / sizeof(pages[0]) || offset >= 4096 ||
-        extent > count * 4096 || extent <= (count - 1) * 4096)
-        return 0;
-    memcpy(pages, reply.payload, count * sizeof(pages[0]));
-    uint32_t base = qk_map_phys_list(pages, count);
-    if (!base)
-        return 0;
-    *size_out = length;
-    return (const void *)(uintptr_t)(base + offset);
-}
-
 int storage_read_data(int storage_pid, uint8_t *data, uint32_t size) {
     uint32_t offset = 0;
     while (offset < size) {
@@ -44,7 +17,8 @@ int storage_read_data(int storage_pid, uint8_t *data, uint32_t size) {
     return 0;
 }
 
-void *storage_read_file(int storage_pid, const char *path, uint32_t *size_out) {
+void *storage_read_file_at(int storage_pid, int disk, uint32_t dir, const char *path,
+                           uint32_t *size_out) {
     if (size_out)
         *size_out = 0;
     if (storage_pid < 0 || !path)
@@ -52,15 +26,19 @@ void *storage_read_file(int storage_pid, const char *path, uint32_t *size_out) {
     message_t req, resp;
     memset(&req, 0, sizeof(req));
     req.type = MSG_FILE_OPEN;
-    req.data1 = 0xFFFFu;
+    req.data1 = dir;
+    req.data3 = (uint32_t)disk;
     strncpy((char *)req.payload, path, sizeof(req.payload) - 1);
     if (qk_ipc_send_recv(storage_pid, &req, &resp) != 0 || resp.type != MSG_FILE_SIZE ||
-        resp.data1 == 0 || resp.data1 == 0xFFFFFFFFu)
+        resp.data1 == UINT32_MAX)
         return 0;
     uint32_t size = resp.data1;
     uint8_t *data = (uint8_t *)malloc(size + 1);
-    if (!data)
+    if (!data) {
+        req = (message_t){.type = MSG_REQ_DATA};
+        qk_ipc_send_recv(storage_pid, &req, &resp);
         return 0;
+    }
     if (storage_read_data(storage_pid, data, size) != 0) {
         free(data);
         return 0;
@@ -69,6 +47,20 @@ void *storage_read_file(int storage_pid, const char *path, uint32_t *size_out) {
     if (size_out)
         *size_out = size;
     return data;
+}
+
+void *storage_read_file(int storage_pid, const char *path, uint32_t *size_out) {
+    return storage_read_file_at(storage_pid, 0, 0xFFFFu, path, size_out);
+}
+
+int storage_spawn(int storage_pid, const char *path) {
+    uint32_t size;
+    void *image = storage_read_file(storage_pid, path, &size);
+    if (!image)
+        return -1;
+    int pid = qk_spawn(image, size);
+    free(image);
+    return pid;
 }
 
 static int wait_for_storage_reply(int storage_pid, message_t *out) {

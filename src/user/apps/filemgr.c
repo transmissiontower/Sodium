@@ -5,7 +5,7 @@
 #include "user/libui/font_atlas.h"
 #include "user/libui/gfx.h"
 #include "user/libui/icons_def.h"
-#include "user/runtime/format.h"
+#include <stdio.h>
 #include "user/runtime/libapi.h"
 #include "user/clients/app_registry.h"
 #include "user/clients/storage_client.h"
@@ -897,8 +897,7 @@ static void render_search_field(gfx_context_t *ctx, int left, int width) {
     } else {
         if (width >= 220) {
             char count[24];
-            int_to_str(entry_count, count, 0);
-            strcat(count, entry_count == 1 ? " result" : " results");
+            snprintf(count, sizeof(count), "%d result%s", entry_count, entry_count == 1 ? "" : "s");
             right -= get_string_width_styled(count, caption);
             draw_string_styled(ctx, right, 25, count, C_DIM, caption);
             right -= 12;
@@ -1182,42 +1181,8 @@ static void render(void) {
 
     window_present_with_header(comp_pid, header.widgets);
 }
-static int spawn_elf(const char *elf_path) {
-    message_t req, resp;
-    memset(&req, 0, sizeof(req));
-    req.type = MSG_FILE_OPEN;
-    req.data1 = 0xFFFF;
-    strncpy((char *)req.payload, elf_path, sizeof(req.payload) - 1);
-    qk_ipc_send_recv(storage_pid, &req, &resp);
-    if (resp.type != MSG_FILE_SIZE || resp.data1 == 0)
-        return -1;
-    uint32_t size = resp.data1;
-    uint8_t *buf = (uint8_t *)malloc(size);
-    if (!buf)
-        return -1;
-    uint32_t off = 0;
-    while (off < size) {
-        memset(&req, 0, sizeof(req));
-        req.type = MSG_REQ_DATA;
-        req.data1 = off;
-        req.data2 = sizeof(resp.payload);
-        qk_ipc_send_recv(storage_pid, &req, &resp);
-        if (resp.type != MSG_FILE_DATA)
-            break;
-        uint32_t got = resp.data1;
-        if (got == 0)
-            break;
-        if (off + got > size)
-            got = size - off;
-        memcpy(buf + off, resp.payload, got);
-        off += got;
-    }
-    int pid = (off > 0) ? qk_spawn(buf, size) : -1;
-    free(buf);
-    return pid;
-}
 static void open_with(const char *app_elf, const char *file_path) {
-    int pid = spawn_elf(app_elf);
+    int pid = storage_spawn(storage_pid, app_elf);
     if (pid < 0)
         return;
     message_t msg;
@@ -1323,7 +1288,7 @@ static void launch_entry(int idx) {
         if (open_associated(e->name, fp))
             return;
         if (str_ends_ext(e->name, "ELF")) {
-            spawn_elf(fp);
+            storage_spawn(storage_pid, fp);
             return;
         }
         if (str_ends_ext(e->name, "TTF") || str_ends_ext(e->name, "BIN"))
@@ -1354,7 +1319,7 @@ static void launch_entry(int idx) {
     if (open_associated(e->name, full_path))
         return;
     if (str_ends_ext(e->name, "ELF")) {
-        spawn_elf(full_path);
+        storage_spawn(storage_pid, full_path);
         return;
     }
     if (str_ends_ext(e->name, "TTF") || str_ends_ext(e->name, "BIN"))
@@ -1875,50 +1840,17 @@ int main(void) {
                         qk_ipc_recv(&reply);
                         qk_reap_child_exit(&reply);
                     } else {
-
-                        message_t req, resp;
-                        memset(&req, 0, sizeof(req));
-                        req.type = MSG_FILE_OPEN;
-                        req.data1 = src_cluster2;
-                        req.data3 = src_disk;
-                        int fnl2 = strlen(drop_fn);
-                        if (fnl2 > 63) fnl2 = 63;
-                        memcpy(req.payload, drop_fn, fnl2);
-                        req.payload[fnl2] = 0;
-                        qk_ipc_send_recv(storage_pid, &req, &resp);
-                        if (resp.type == MSG_FILE_SIZE && resp.data1 > 0) {
-                            uint32_t fsz = resp.data1;
-                            uint8_t *fbuf = (uint8_t *)malloc(fsz);
-                            if (fbuf) {
-                                uint32_t off = 0;
-                                while (off < fsz) {
-                                    memset(&req, 0, sizeof(req));
-                                    req.type = MSG_REQ_DATA;
-                                    req.data1 = off;
-                                    req.data2 = sizeof(resp.payload);
-                                    qk_ipc_send_recv(storage_pid, &req, &resp);
-                                    if (resp.type != MSG_FILE_DATA || resp.data1 == 0)
-                                        break;
-                                    uint32_t got = resp.data1;
-                                    if (off + got > fsz) got = fsz - off;
-                                    memcpy(fbuf + off, resp.payload, got);
-                                    off += got;
-                                }
-                                if (off == fsz &&
-                                    storage_send_file(storage_pid, cur_cluster, drop_fn,
-                                                      fbuf, fsz, fm_disk_idx) == 0) {
-                                    message_t del;
-                                    memset(&del, 0, sizeof(del));
-                                    del.type = MSG_FILE_DELETE;
-                                    del.data1 = src_disk;
-                                    del.data2 = src_cluster2;
-                                    memcpy(del.payload, drop_fn, fnl2);
-                                    del.payload[fnl2] = 0;
-                                    qk_ipc_send_recv(storage_pid, &del, &resp);
-                                }
-                                free(fbuf);
-                            }
+                        uint32_t size;
+                        void *data = storage_read_file_at(storage_pid, src_disk, src_cluster2,
+                                                          drop_fn, &size);
+                        if (data && storage_send_file(storage_pid, cur_cluster, drop_fn,
+                                                      data, size, fm_disk_idx) == 0) {
+                            message_t del = {.type = MSG_FILE_DELETE, .data1 = src_disk,
+                                             .data2 = src_cluster2}, reply;
+                            strncpy((char *)del.payload, drop_fn, 63);
+                            qk_ipc_send_recv(storage_pid, &del, &reply);
                         }
+                        free(data);
                     }
                     load_dir();
 

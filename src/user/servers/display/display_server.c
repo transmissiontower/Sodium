@@ -300,14 +300,8 @@ static bool reserve_pixels(uint32_t **pixels, uint32_t capacity) {
     if (*pixels)
         return true;
 
-    int end = qk_sbrk(0);
-    if (end < 0)
-        return false;
-    uint32_t address = ((uint32_t)end + PAGE_BYTES - 1) & ~(PAGE_BYTES - 1);
-    if (qk_sbrk(address - (uint32_t)end + capacity) != end)
-        return false;
-    *pixels = (uint32_t *)(uintptr_t)address;
-    return true;
+    *pixels = qk_map_anon(capacity);
+    return *pixels != NULL;
 }
 
 static uint32_t slot_position(uint32_t space, uint32_t slot) {

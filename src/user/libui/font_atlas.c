@@ -1,63 +1,10 @@
 #include "user/libui/font_atlas.h"
 #include "user/runtime/libapi.h"
+#include "user/clients/storage_client.h"
 #include <stdlib.h>
 #include <string.h>
-#include <math.h>
 
-typedef struct font_block {
-    struct font_block *next;
-    uint32_t bucket;
-} __attribute__((aligned(16))) font_block_t;
-
-#define FONT_ALLOC_BUCKETS 28
-static font_block_t *font_free_blocks[FONT_ALLOC_BUCKETS];
-
-static void *font_alloc(uint32_t size) {
-    uint32_t capacity = 16;
-    uint32_t bucket = 0;
-    while (capacity < size && bucket + 1 < FONT_ALLOC_BUCKETS) {
-        capacity *= 2;
-        ++bucket;
-    }
-    if (capacity < size || capacity > UINT32_MAX - sizeof(font_block_t))
-        return 0;
-    font_block_t *block = font_free_blocks[bucket];
-    if (block)
-        font_free_blocks[bucket] = block->next;
-    else
-        block = malloc(sizeof(*block) + capacity);
-    if (!block)
-        return 0;
-    block->bucket = bucket;
-    return block + 1;
-}
-
-static void font_free(void *ptr) {
-    if (!ptr)
-        return;
-    font_block_t *block = (font_block_t *)ptr - 1;
-    block->next = font_free_blocks[block->bucket];
-    font_free_blocks[block->bucket] = block;
-}
-
-static double stb_ceil(double x) {
-    int i = (int)x;
-    return (double)i + (x > (double)i ? 1.0 : 0.0);
-}
-static double stb_acos(double x) {
-    return 1.5707963 - (x + x * x * x / 6.0 + x * x * x * x * x * 3.0 / 40.0);
-}
-#define STBTT_ifloor(x) ((int)floor((double)(x)))
-#define STBTT_iceil(x) ((int)stb_ceil((double)(x)))
-#define STBTT_sqrt(x) sqrt((double)(x))
-#define STBTT_pow(x, y) sqrt((double)(x))
-#define STBTT_fmod(x, y) fmod((double)(x), (double)(y))
-#define STBTT_cos(x) cos((double)(x))
-#define STBTT_acos(x) stb_acos((double)(x))
-#define STBTT_fabs(x) fabs((double)(x))
 #define STBTT_assert(x) ((void)0)
-#define STBTT_malloc(x, u) font_alloc(x)
-#define STBTT_free(x, u) font_free(x)
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "third_party/stb/stb_truetype.h"
 
@@ -109,7 +56,7 @@ static CGlyph *glyph_get(FontFace *face, uint32_t cp, int size) {
     if (cp < CACHE_SZ && glyph->size == size)
         return glyph;
     float scale = stbtt_ScaleForPixelHeight(&face->ttf, (float)size);
-    font_free(glyph->bm);
+    free(glyph->bm);
     glyph->bm = stbtt_GetCodepointBitmap(&face->ttf, 0, scale, (int)cp, &glyph->w, &glyph->h,
                                          &glyph->xoff, &glyph->yoff);
     sharpen_coverage(glyph->bm, glyph->w, glyph->h);
@@ -145,7 +92,7 @@ static void ttf_init(uint8_t *data) {
     user_font->glyphs = 0;
     user_font->bitmap = 0;
     for (int i = 0; i < CACHE_SZ; ++i) {
-        font_free(default_face.cache[i].bm);
+        free(default_face.cache[i].bm);
         default_face.cache[i] = (CGlyph){0};
     }
 }
@@ -170,78 +117,9 @@ void font_atlas_init(uint8_t *raw_data) {
     }
 }
 
-static uint8_t *read_file_from_disk(const char *path, uint32_t *out_size) {
-    int storage_pid = qk_get_server_pid(QK_SERVER_STORAGE);
-    if (!path || storage_pid < 0)
-        return 0;
-    message_t req, resp;
-    memset(&req, 0, sizeof(req));
-    req.type = MSG_FILE_OPEN;
-    req.data1 = 0xFFFFu;
-    strncpy((char *)req.payload, path, sizeof(req.payload) - 1);
-    if (qk_ipc_send_recv(storage_pid, &req, &resp) != 0)
-        return 0;
-    if (resp.type != MSG_FILE_SIZE || resp.data1 == 0)
-        return 0;
-    uint32_t size = resp.data1;
-    uint32_t page_count = resp.data2;
-    uint32_t page_offset = resp.data3;
-    uint8_t *data = (uint8_t *)malloc(size);
-    if (!data)
-        return 0;
-    int copied = 0;
-    if (page_count > 0 && page_count <= 4096) {
-        static uint32_t pages[4096];
-        uint32_t fetched = page_count < 128 ? page_count : 128;
-        memcpy(pages, resp.payload, fetched * sizeof(uint32_t));
-        while (fetched < page_count) {
-            memset(&req, 0, sizeof(req));
-            req.type = MSG_FILE_GET_PAGES;
-            req.data1 = fetched;
-            if (qk_ipc_send_recv(storage_pid, &req, &resp) != 0 ||
-                resp.type != MSG_FILE_SIZE || resp.data1 == 0)
-                break;
-            uint32_t got = resp.data1;
-            if (got > page_count - fetched) got = page_count - fetched;
-            memcpy(pages + fetched, resp.payload, got * sizeof(uint32_t));
-            fetched += got;
-        }
-        if (fetched == page_count) {
-            uint32_t mapped = qk_map_phys_list(pages, page_count);
-            if (mapped) {
-                memcpy(data, (void *)(uintptr_t)(mapped + page_offset), size);
-                copied = 1;
-            }
-        }
-    }
-    if (!copied) {
-        uint32_t offset = 0;
-        while (offset < size) {
-            memset(&req, 0, sizeof(req));
-            req.type = MSG_REQ_DATA;
-            req.data1 = offset;
-            req.data2 = sizeof(resp.payload);
-            if (qk_ipc_send_recv(storage_pid, &req, &resp) != 0 ||
-                resp.type != MSG_FILE_DATA || resp.data1 == 0)
-                break;
-            uint32_t chunk = resp.data1;
-            if (chunk > size - offset) chunk = size - offset;
-            memcpy(data + offset, resp.payload, chunk);
-            offset += chunk;
-        }
-        copied = (offset == size);
-    }
-    if (!copied) {
-        free(data);
-        return 0;
-    }
-    *out_size = size;
-    return data;
-}
-
 static uint8_t *read_ttf(const char *path) {
     uint32_t size = 0;
-    uint8_t *data = read_file_from_disk(path, &size);
+    uint8_t *data = storage_read_file(qk_get_server_pid(QK_SERVER_STORAGE), path, &size);
     if (!data || size < 4 || data[0] != 0 || data[1] != 1 || data[2] != 0 || data[3] != 0) {
         free(data);
         return 0;
@@ -478,7 +356,7 @@ static uint8_t *rasterize_icon(uint32_t icon_id, int size) {
     if (count <= 0)
         return 0;
 
-    uint8_t *coverage = font_alloc(size * size);
+    uint8_t *coverage = malloc(size * size);
     if (coverage) {
         memset(coverage, 0, size * size);
         stbtt__bitmap mask = {size, size, size, coverage};
@@ -510,7 +388,7 @@ void draw_icon_sized(gfx_context_t *ctx, AtlasFont *atlas, int x, int y, uint32_
         if (!bitmap)
             return;
         entry = &g_icon_cache[g_icon_cache_next++ % ICON_GLYPH_CACHE_SIZE];
-        font_free(entry->bitmap);
+        free(entry->bitmap);
         entry->codepoint = icon_id;
         entry->size = size;
         entry->bitmap = bitmap;

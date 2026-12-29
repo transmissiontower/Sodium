@@ -6,9 +6,10 @@
 #include "user/libui/font_atlas.h"
 #include "user/libui/gfx.h"
 #include "user/libui/icons_def.h"
-#include "user/runtime/format.h"
+#include <stdio.h>
 #include "user/runtime/libapi.h"
 #include "user/clients/app_registry.h"
+#include "user/clients/storage_client.h"
 #include "user/libui/window.h"
 
 #define WIN_W     480
@@ -242,8 +243,7 @@ static bool try_calc(void) {
     _cskip();
     if (_ce || *_cp != '\0') return false;
 
-    if (r < 0) { calc_result[0] = '-'; int_to_str((int)(-r), calc_result + 1, 10); }
-    else        int_to_str((int)r, calc_result, 10);
+    snprintf(calc_result, sizeof(calc_result), "%ld", r);
     return true;
 }
 static bool icontains(const char *hay, const char *needle) {
@@ -424,7 +424,7 @@ static void render(void) {
     int n_shown = file_mode ? nfile_results : calc_mode ? 1 : nresults;
     if (qlen > 0 && n_shown > 0 && !calc_mode) {
         char cnt[8];
-        int_to_str(n_shown, cnt, 10);
+        snprintf(cnt, sizeof(cnt), "%d", n_shown);
         int cw = get_string_width(cnt);
         int bh = fh + 8;
         int bw = cw + 14;
@@ -551,61 +551,8 @@ static void render(void) {
     qk_win_dirty(comp_pid);
 }
 
-static int spawn_app(const char *elf_path) {
-    message_t req, resp;
-    memset(&req, 0, sizeof(req));
-    req.type  = MSG_FILE_OPEN;
-    req.data1 = 0xFFFF;
-    strncpy((char *)req.payload, elf_path, sizeof(req.payload) - 1);
-    qk_ipc_send_recv(storage_pid, &req, &resp);
-    if (resp.type != MSG_FILE_SIZE || resp.data1 == 0) return -1;
-    uint32_t size = resp.data1;
-    uint32_t pages_n = resp.data2, page_offset = resp.data3;
-    if (pages_n > 0 && pages_n <= 4096) {
-        static uint32_t pages[4096];
-        uint32_t fetched = pages_n < 128 ? pages_n : 128;
-        memcpy(pages, resp.payload, fetched * sizeof(uint32_t));
-        while (fetched < pages_n) {
-            memset(&req, 0, sizeof(req));
-            req.type = MSG_FILE_GET_PAGES;
-            req.data1 = fetched;
-            if (qk_ipc_send_recv(storage_pid, &req, &resp) != 0 ||
-                resp.type != MSG_FILE_SIZE || resp.data1 == 0)
-                break;
-            uint32_t got = resp.data1;
-            if (got > pages_n - fetched) got = pages_n - fetched;
-            memcpy(pages + fetched, resp.payload, got * sizeof(uint32_t));
-            fetched += got;
-        }
-        if (fetched == pages_n) {
-            uint32_t mapped = qk_map_phys_list(pages, pages_n);
-            if (mapped)
-                return qk_spawn((void *)(uintptr_t)(mapped + page_offset), size);
-        }
-    }
-    uint8_t *buf  = (uint8_t *)malloc(size);
-    if (!buf) return -1;
-    uint32_t off = 0;
-    while (off < size) {
-        memset(&req, 0, sizeof(req));
-        req.type  = MSG_REQ_DATA;
-        req.data1 = off;
-        req.data2 = (uint32_t)sizeof(resp.payload);
-        if (qk_ipc_send_recv(storage_pid, &req, &resp) != 0 || resp.type != MSG_FILE_DATA)
-            break;
-        uint32_t got = resp.data1;
-        if (got == 0) break;
-        if (off + got > size) got = size - off;
-        memcpy(buf + off, resp.payload, got);
-        off += got;
-    }
-    int pid = (off > 0) ? qk_spawn(buf, off) : -1;
-    free(buf);
-    return pid;
-}
-
 static void launch(int app_idx) {
-    spawn_app(apps[app_idx].path);
+    storage_spawn(storage_pid, apps[app_idx].path);
 }
 
 
@@ -639,14 +586,14 @@ static void launch_file(int fi) {
             extension[j] = 0;
         }
         if (ext_is(entry->name, n, "ELF")) {
-            spawn_app(entry->path);
+            storage_spawn(storage_pid, entry->path);
             return;
         }
     }
     const char *key = entry->is_dir ? "" : extension;
     if (app_registry_resolve(storage_pid, association_kind, key, app_path, sizeof(app_path)) != 0)
         return;
-    int pid = spawn_app(app_path);
+    int pid = storage_spawn(storage_pid, app_path);
     if (pid <= 0)
         return;
     message_t message;

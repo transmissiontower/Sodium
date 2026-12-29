@@ -29,7 +29,7 @@ $(MLIBC_ROOT)/.installed: $(MLIBC_SRC)/.prepared \
 	echo "[constants]" > $(MLIBC_BUILD)/toolchain.cross
 	echo "cross = '$(CROSS)'" >> $(MLIBC_BUILD)/toolchain.cross
 	echo "linker = '$$(command -v $(LD))'" >> $(MLIBC_BUILD)/toolchain.cross
-	echo "libgcc_dir = '$(dir $(AARCH64_USER_LIBGCC))'" >> $(MLIBC_BUILD)/toolchain.cross
+	echo "libgcc_dir = '$(dir $(LIBGCC))'" >> $(MLIBC_BUILD)/toolchain.cross
 	echo "[properties]" >> $(MLIBC_BUILD)/toolchain.cross
 	echo "sodium_src = '$(abspath src)'" >> $(MLIBC_BUILD)/toolchain.cross
 	meson setup --reconfigure $(MLIBC_BUILD)/clang $(MLIBC_SRC) \
@@ -45,7 +45,7 @@ $(MLIBC_ROOT)/.installed: $(MLIBC_SRC)/.prepared \
 MLIBC_LIB := $(MLIBC_ROOT)/usr/lib
 MLIBC_CRT := $(MLIBC_LIB)/crt1.o
 MLIBC_LD := $(MLIBC_LIB)/sodium.ld
-MLIBC_CFLAGS = $(filter-out $(USER_LIBC_CFLAGS),$(USER_CFLAGS)) -nostdinc \
+MLIBC_CFLAGS = $(USER_CFLAGS) -nostdinc \
 	-isystem $(MLIBC_ROOT)/usr/include -isystem "$(shell clang -print-resource-dir)/include"
 MLIBC_USER := $(MLIBC_BUILD)/user
 MLIBC_RUNTIME := $(MLIBC_USER)/runtime/libapi.o $(MLIBC_USER)/mlibc/guards.o
@@ -60,7 +60,7 @@ $(MLIBC_CRT): $(MLIBC_PORT)/start.S | $(MLIBC_ROOT)/.installed
 	$(CC) -c $< -o $@
 
 $(MLIBC_LD): src/user/linker.ld src/arch/aarch64/layout.h | $(MLIBC_ROOT)/.installed
-	$(CC) -E -P -x c -Isrc -DSODIUM_MLIBC $< -o $@
+	$(CC) -E -P -x c -Isrc $< -o $@
 
 .PHONY: mlibc
 mlibc: $(MLIBC_ROOT)/.installed $(MLIBC_CRT) $(MLIBC_LD) $(MLIBC_RUNTIME)
@@ -68,5 +68,5 @@ mlibc: $(MLIBC_ROOT)/.installed $(MLIBC_CRT) $(MLIBC_LD) $(MLIBC_RUNTIME)
 $(MLIBC_DIR)/%.elf: $(MLIBC_DIR)/%.o $(MLIBC_RUNTIME) $(MLIBC_CRT) $(MLIBC_LD)
 	$(LD) -T $(MLIBC_LD) --gc-sections -nostdlib $(MLIBC_WRAPS) -o $@ $(MLIBC_CRT) \
 		$(shell $(CC) -print-file-name=crtbegin.o) $(filter-out $(MLIBC_CRT),$(filter %.o,$^)) \
-		$(MLIBC_LIB)/libc.a $(AARCH64_USER_LIBGCC) $(shell $(CC) -print-file-name=crtend.o)
+		$(MLIBC_LIB)/libc.a $(LIBGCC) $(shell $(CC) -print-file-name=crtend.o)
 	$(ELFEDIT) --output-abiversion 1 $@
