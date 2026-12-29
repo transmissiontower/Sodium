@@ -227,6 +227,8 @@ disk: $(KERNEL_BIN) $(BOOT_SCRIPT) user_bin $(DISK_FORMATTER)
 
 image: disk
 
+include src/user/mlibc/mlibc.mk
+
 run: $(UBOOT) disk
 	qemu-system-aarch64 \
 		-M virt,gic-version=3 \

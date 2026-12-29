@@ -1,0 +1,29 @@
+[constants]
+target = ['--target=aarch64-none-elf']
+arch_flags = ['-mcpu=cortex-a57', '-mno-outline-atomics', '-mstrict-align', '-ffunction-sections', '-fdata-sections']
+link_flags = ['--rtlib=libgcc', '-B' + libgcc_dir]
+
+[binaries]
+c = ['clang'] + target
+cpp = ['clang++'] + target
+c_ld = linker
+cpp_ld = linker
+ar = cross + 'ar'
+strip = cross + 'strip'
+
+[host_machine]
+# mlibc dispatches ports by a fixed list of names. Supply Sodium's sysdeps
+# in place of its example port when extracting the upstream archive.
+system = 'demo'
+cpu_family = 'aarch64'
+cpu = 'cortex-a57'
+endian = 'little'
+
+[properties]
+needs_exe_wrapper = true
+
+[built-in options]
+c_args = arch_flags
+cpp_args = arch_flags + ['-nostdinc++', '-D_GNU_SOURCE']
+c_link_args = link_flags
+cpp_link_args = link_flags
