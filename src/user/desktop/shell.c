@@ -1,16 +1,12 @@
+#include <stdbool.h>
 #include "user/clients/storage_client.h"
-#include "user/libc/libapi.h"
+#include "user/runtime/format.h"
+#include "user/runtime/libapi.h"
 #include "user/libui/font_atlas.h"
 #include "user/libui/gfx.h"
-#include "stdlib.h"
-#include "string.h"
+#include <stdlib.h>
+#include <string.h>
 
-#define _STDDEF_H
-#define _STDDEF_H_
-#define _ANSI_STDDEF_H
-#define _GCC_WRAP_STDINT_H
-#define _STDINT_H
-#define _SYS_STDINT_H_
 #define STBI_MALLOC(size) malloc((uint32_t)(size))
 #define STBI_FREE(pointer) free(pointer)
 #define STBI_REALLOC_SIZED(pointer, old, size) realloc(pointer, (uint32_t)(size))

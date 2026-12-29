@@ -14,4 +14,8 @@ void *memcpy(void *dest, const void *src, unsigned int n);
 int memcmp(const void *s1, const void *s2, unsigned int n);
 void *memmove(void *dest, const void *src, unsigned int n);
 unsigned int strlen(const char *str);
+int strcmp(const char *s1, const char *s2);
+char *strncpy(char *dest, const char *src, uint32_t n);
+char *strstr(const char *haystack, const char *needle);
+char *strcat(char *dest, const char *src);
 #endif

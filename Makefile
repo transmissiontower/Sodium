@@ -29,7 +29,8 @@ MKFS_FAT ?= $(shell command -v mkfs.fat 2>/dev/null || { prefix=$$(brew --prefix
 
 CFLAGS  = -mno-outline-atomics -ffreestanding -Wall -Wextra -O2 -g -mcpu=cortex-a57 -Isrc -Isrc/include -ffunction-sections -fdata-sections -MMD -MP \
            -fno-stack-protector
-USER_CFLAGS = -mno-outline-atomics -ffreestanding -Wall -Wextra -O2 -mcpu=cortex-a57 -mstrict-align -Isrc -Isrc/include -ffunction-sections -fdata-sections -MMD -MP \
+USER_LIBC_CFLAGS = -Isrc/include
+USER_CFLAGS = -mno-outline-atomics -ffreestanding -Wall -Wextra -O2 -mcpu=cortex-a57 -mstrict-align -Isrc $(USER_LIBC_CFLAGS) -ffunction-sections -fdata-sections -MMD -MP \
               -fno-stack-protector
 LIBGCC  = $(shell $(CC) -mcpu=cortex-a57 -print-libgcc-file-name)
 KERNEL_LINKER_SCRIPT = build/kernel.ld
@@ -50,7 +51,7 @@ KERNEL_C = src/kernel/core/kernel.c src/kernel/core/tick.c src/kernel/lib/util.c
  src/arch/aarch64/platform.c src/kernel/core/klog.c
 KERNEL_OBJ = $(KERNEL_C:.c=.o) src/arch/aarch64/boot.o src/arch/aarch64/vectors.o src/arch/aarch64/context.o src/arch/aarch64/modules.o
 DEPS := $(KERNEL_OBJ:.o=.d)
--include $(DEPS) $(wildcard build_aarch64_user/*.d)
+-include $(DEPS)
 
 .DEFAULT_GOAL := all
 all: image
@@ -72,8 +73,12 @@ src/arch/aarch64/context.o: src/arch/aarch64/context.S
 	$(CC) $(CFLAGS) -c $< -o $@
 
 AARCH64_USER_DIR = build_aarch64_user
+-include $(wildcard $(AARCH64_USER_DIR)/*.d $(AARCH64_USER_DIR)/runtime/*.d)
 AARCH64_USER_START_OBJ = $(AARCH64_USER_DIR)/start.o
-AARCH64_USER_LIB_OBJ = $(addprefix $(AARCH64_USER_DIR)/,libapi.o lib.o gfx.o window.o font_atlas.o math.o stdlib.o path.o storage_client.o app_registry.o)
+AARCH64_USER_LIBC_OBJ = $(addprefix $(AARCH64_USER_DIR)/,lib.o math.o stdlib.o)
+AARCH64_USER_RUNTIME_OBJ = $(addprefix $(AARCH64_USER_DIR)/runtime/,libapi.o format.o path.o)
+AARCH64_USER_CLIENT_OBJ = $(addprefix $(AARCH64_USER_DIR)/,storage_client.o app_registry.o gfx.o window.o font_atlas.o)
+AARCH64_USER_LINK_OBJ = $(AARCH64_USER_START_OBJ) $(AARCH64_USER_RUNTIME_OBJ) $(AARCH64_USER_CLIENT_OBJ) $(AARCH64_USER_LIBC_OBJ)
 USER_APP_SRCS := $(wildcard src/user/apps/*.c) src/user/init/init.c
 USER_APP_NAMES := $(basename $(notdir $(USER_APP_SRCS)))
 USER_COMMAND_NAMES := help guide ls list cat beam hex dump touch spawn mkdir hatch exec run procs uptime clear purge kill env setenv getenv echo pwd quill nano mnt mount unmnt unmount
@@ -124,9 +129,11 @@ $(AARCH64_USER_DIR)/storage_server.o: src/user/servers/storage/storage_server.c
 	@mkdir -p $(AARCH64_USER_DIR)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
-$(AARCH64_USER_DIR)/libapi.o: src/user/libc/libapi.c
+$(AARCH64_USER_DIR)/runtime/%.o: src/user/runtime/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+
 $(AARCH64_USER_DIR)/lib.o: src/user/libc/lib.c
-$(AARCH64_USER_DIR)/path.o: src/user/libc/path.c
 $(AARCH64_USER_DIR)/storage_client.o: src/user/clients/storage_client.c
 $(AARCH64_USER_DIR)/app_registry.o: src/user/clients/app_registry.c
 $(AARCH64_USER_DIR)/gfx.o: src/user/libui/gfx.c
@@ -134,13 +141,13 @@ $(AARCH64_USER_DIR)/window.o: src/user/libui/window.c
 $(AARCH64_USER_DIR)/font_atlas.o: src/user/libui/font_atlas.c
 $(AARCH64_USER_DIR)/math.o: src/kernel/lib/math.c
 $(AARCH64_USER_DIR)/stdlib.o: src/kernel/lib/kstdlib.c
-$(AARCH64_USER_LIB_OBJ):
+$(AARCH64_USER_CLIENT_OBJ) $(AARCH64_USER_LIBC_OBJ):
 	@mkdir -p $(AARCH64_USER_DIR)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
 define USER_APP_template
-$(AARCH64_USER_DIR)/$(1).elf: $(AARCH64_USER_START_OBJ) $(AARCH64_USER_LIB_OBJ) $(AARCH64_USER_DIR)/$(1).o $$(USER_EXTRA_OBJS_$(1)) $(USER_LINKER_SCRIPT)
-	$$(LD) $$(USER_LDFLAGS) -o $$@ $$(AARCH64_USER_START_OBJ) $$(AARCH64_USER_LIB_OBJ) $$(AARCH64_USER_DIR)/$(1).o $$(USER_EXTRA_OBJS_$(1)) $$(AARCH64_USER_LIBGCC)
+$(AARCH64_USER_DIR)/$(1).elf: $(AARCH64_USER_LINK_OBJ) $(AARCH64_USER_DIR)/$(1).o $$(USER_EXTRA_OBJS_$(1)) $(USER_LINKER_SCRIPT)
+	$$(LD) $$(USER_LDFLAGS) -o $$@ $$(AARCH64_USER_LINK_OBJ) $$(AARCH64_USER_DIR)/$(1).o $$(USER_EXTRA_OBJS_$(1)) $$(AARCH64_USER_LIBGCC)
 	$$(ELFEDIT) --output-abiversion 1 $$@
 endef
 $(foreach app,$(USER_APP_NAMES),$(eval $(call USER_APP_template,$(app))))
@@ -154,8 +161,8 @@ define USER_COMMAND_template
 $(AARCH64_USER_DIR)/command_$(1).o: src/user/bin/$(if $(COMMAND_IMPL_$(1)),$(COMMAND_IMPL_$(1)),$(1)).c src/user/bin/command.h
 	@mkdir -p $(AARCH64_USER_DIR)
 	$$(CC) $$(USER_CFLAGS) -c $$< -o $$@
-$(AARCH64_USER_DIR)/command_$(1).elf: $(AARCH64_USER_START_OBJ) $(AARCH64_USER_LIB_OBJ) $(AARCH64_USER_DIR)/command_runtime.o $(AARCH64_USER_DIR)/command_$(1).o $(USER_LINKER_SCRIPT)
-	$$(LD) $$(USER_LDFLAGS) -o $$@ $$(AARCH64_USER_START_OBJ) $$(AARCH64_USER_LIB_OBJ) $$(AARCH64_USER_DIR)/command_runtime.o $$(AARCH64_USER_DIR)/command_$(1).o $$(AARCH64_USER_LIBGCC)
+$(AARCH64_USER_DIR)/command_$(1).elf: $(AARCH64_USER_LINK_OBJ) $(AARCH64_USER_DIR)/command_runtime.o $(AARCH64_USER_DIR)/command_$(1).o $(USER_LINKER_SCRIPT)
+	$$(LD) $$(USER_LDFLAGS) -o $$@ $$(AARCH64_USER_LINK_OBJ) $$(AARCH64_USER_DIR)/command_runtime.o $$(AARCH64_USER_DIR)/command_$(1).o $$(AARCH64_USER_LIBGCC)
 	$$(ELFEDIT) --output-abiversion 1 $$@
 endef
 $(foreach command,$(USER_COMMAND_NAMES),$(eval $(call USER_COMMAND_template,$(command))))

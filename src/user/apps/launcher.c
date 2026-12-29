@@ -1,11 +1,13 @@
 #include "abi/events.h"
 #include "abi/ipc.h"
-#include "stdbool.h"
-#include "stdlib.h"
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
 #include "user/libui/font_atlas.h"
 #include "user/libui/gfx.h"
 #include "user/libui/icons_def.h"
-#include "user/libc/libapi.h"
+#include "user/runtime/format.h"
+#include "user/runtime/libapi.h"
 #include "user/clients/app_registry.h"
 #include "user/libui/window.h"
 

@@ -4,12 +4,9 @@
 #include "abi/events.h"
 #include "abi/input.h"
 #include "abi/ipc.h"
-#include "stdint.h"
+#include <stdint.h>
 #include "abi/syscalls.h"
 #include "abi/process.h"
-#define STDIN_FILENO 0
-#define STDOUT_FILENO 1
-#define STDERR_FILENO 2
 #define QK_FD_TTY 1
 #define QK_FD_PIPE_READ 2
 #define QK_FD_PIPE_WRITE 3
@@ -86,19 +83,8 @@ int qk_read(int fd, void *buf, uint32_t count);
 int qk_write(int fd, const void *buf, uint32_t count);
 int qk_tty_input(uint8_t ch);
 int qk_fd_set(int pid, int fd, int object, int kind);
-int read(int fd, void *buf, unsigned int count);
-int write(int fd, const void *buf, unsigned int count);
 int qk_set_alarm(uint32_t ms);
 int qk_setenv(const char *kv);
 int qk_getenv(const char *key, char *out, uint32_t maxlen);
 int qk_signal_send(int pid, int signum);
-void *malloc(uint32_t size);
-void *realloc(void *ptr, uint32_t new_size);
-void free(void *ptr);
-void *memcpy(void *dest, const void *src, uint32_t n);
-void *memmove(void *dest, const void *src, uint32_t n);
-void *memset(void *s, int c, uint32_t n);
-int memcmp(const void *s1, const void *s2, uint32_t n);
-void memcpy32(void *dest, const void *src, uint32_t count_bytes);
-void memset32(void *dest, uint32_t val, uint32_t count_dwords);
 #endif

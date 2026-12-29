@@ -1,7 +1,8 @@
 #include "user/libui/font_atlas.h"
-#include "user/libc/libapi.h"
-#include "stdlib.h"
-#include "kernel/lib/math.h"
+#include "user/runtime/libapi.h"
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
 
 typedef struct font_block {
     struct font_block *next;

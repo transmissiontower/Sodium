@@ -8,7 +8,6 @@
 #include "kernel/lib/util.h"
 #include "abi/ipc.h"
 #include "kernel/core/process.h"
-#include "stdlib.h"
 #include "kernel/mm/kmalloc.h"
 #include "kernel/mm/memory.h"
 extern uint32_t _kernel_end;

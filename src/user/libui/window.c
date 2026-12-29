@@ -1,11 +1,11 @@
 #include "user/libui/window.h"
 #include "abi/input.h"
-#include "kernel/lib/math.h"
-#include "stdbool.h"
-#include "stdlib.h"
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
 #include "user/libui/font_atlas.h"
 #include "user/libui/icons_def.h"
-#include "user/libc/libapi.h"
+#include "user/runtime/libapi.h"
 
 WindowHeader window_header_reserve(int width, uint32_t left, uint32_t right) {
     if (width < WINDOW_CONTROLS_WIDTH + WINDOW_BUTTON_SIZE)

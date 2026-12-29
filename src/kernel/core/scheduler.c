@@ -2,7 +2,6 @@
 #include "drivers/video/framebuffer.h"
 #include "kernel/core/klog.h"
 #include "kernel/core/process.h"
-#include "stdlib.h"
 #include "abi/syscalls.h"
 #include "kernel/mm/kmalloc.h"
 #include "kernel/mm/memory.h"

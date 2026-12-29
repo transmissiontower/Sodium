@@ -5,7 +5,6 @@
 #include "kernel/core/tick.h"
 #include "abi/ipc.h"
 #include "kernel/core/process.h"
-#include "stdlib.h"
 #include "kernel/mm/memory.h"
 #include "kernel/mm/shared_buffer.h"
 #include "kernel/lib/util.h"

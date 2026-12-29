@@ -1,6 +1,6 @@
 #ifndef UGFX_H
 #define UGFX_H
-#include "stdint.h"
+#include <stdint.h>
 typedef struct {
     uint32_t *buffer;
     uint32_t width;
@@ -10,6 +10,9 @@ typedef struct {
 typedef struct {
     int x, y;
 } gfx_point_t;
+
+void memcpy32(void *dest, const void *src, uint32_t count_bytes);
+void memset32(void *dest, uint32_t val, uint32_t count_dwords);
 
 void gfx_rect_fill(gfx_context_t *ctx, int x, int y, int w, int h, uint32_t color);
 void gfx_rect_rounded_fill(gfx_context_t *ctx, int x, int y, int w, int h, int r, uint32_t color);

@@ -1,6 +1,5 @@
 #include "drivers/video/framebuffer.h"
 #include "stdint.h"
-#include "stdlib.h"
 #include "kernel/mm/memory.h"
 #include "kernel/lib/util.h"
 #include "arch/aarch64/platform.h"

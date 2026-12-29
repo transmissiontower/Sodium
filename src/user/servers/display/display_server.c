@@ -1,10 +1,10 @@
-#include "user/libc/libapi.h"
+#include "user/runtime/libapi.h"
 #include "user/libui/gfx.h"
 #include "user/libui/font_atlas.h"
 #include "user/libui/icons_def.h"
 #include "frame.h"
-#include "stdbool.h"
-#include "string.h"
+#include <stdbool.h>
+#include <string.h>
 
 #define PAGE_BYTES 4096u
 #define MAX_SURFACE_BYTES (16u * 1024 * 1024)

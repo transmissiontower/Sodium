@@ -1,8 +1,8 @@
 #include "app_registry.h"
-#include "stdlib.h"
-#include "string.h"
+#include <stdlib.h>
+#include <string.h>
 #include "user/clients/storage_client.h"
-#include "user/libc/libapi.h"
+#include "user/runtime/libapi.h"
 
 static int folded_equal(const char *a, const char *b) {
     while (*a && *b) {

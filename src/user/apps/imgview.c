@@ -1,21 +1,10 @@
 #include "abi/ipc.h"
-#include "stdlib.h"
-#include "user/libc/libapi.h"
+#include <stdlib.h>
+#include <string.h>
+#include "user/runtime/libapi.h"
 #include "user/libui/window.h"
 #define WIN_W 400
 #define WIN_H 300
-#define _STDDEF_H
-#define _STDDEF_H_
-#define _ANSI_STDDEF_H
-#define _GCC_WRAP_STDINT_H
-#define _STDINT_H
-#define _SYS_STDINT_H_
-#ifndef NULL
-#define NULL ((void *)0)
-#endif
-#ifndef abs
-#define abs(x) ((x) < 0 ? -(x) : (x))
-#endif
 #define STBI_MALLOC(sz) malloc((unsigned int)(sz))
 #define STBI_FREE(p) free(p)
 #define STBI_REALLOC_SIZED(p, o, n) realloc((p), (unsigned int)(n))

@@ -2,12 +2,15 @@
 #define SODIUM_COMMAND_H
 
 #include "abi/ipc.h"
-#include "stdbool.h"
-#include "stdlib.h"
-#include "user/libc/libapi.h"
-#include "user/libc/path.h"
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+#include "user/runtime/format.h"
+#include "user/runtime/libapi.h"
+#include "user/runtime/path.h"
 #include "user/clients/storage_client.h"
 #include <stddef.h>
+#include <unistd.h>
 
 #define C_RESET "\033[0m"
 #define C_DIM "\033[2m"

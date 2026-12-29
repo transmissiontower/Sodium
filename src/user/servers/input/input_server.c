@@ -1,4 +1,5 @@
-#include "user/libc/libapi.h"
+#include <stdbool.h>
+#include "user/runtime/libapi.h"
 
 #define MOUSE_SPEED_MULTIPLIER 2
 

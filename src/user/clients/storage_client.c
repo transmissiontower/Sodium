@@ -1,6 +1,7 @@
 #include "user/clients/storage_client.h"
-#include "stdlib.h"
-#include "user/libc/libapi.h"
+#include <stdlib.h>
+#include <string.h>
+#include "user/runtime/libapi.h"
 
 const void *storage_map_file_pages(int storage_pid, const char *path, uint32_t *size_out) {
     if (!size_out || !path || storage_pid < 0)

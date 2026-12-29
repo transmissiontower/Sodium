@@ -1,8 +1,8 @@
 #ifndef WINDOW_H
 #define WINDOW_H
 #include "abi/events.h"
-#include "stdbool.h"
-#include "stdint.h"
+#include <stdbool.h>
+#include <stdint.h>
 #include "user/libui/gfx.h"
 #include "user/libui/icons_def.h"
 #define MAX_WINDOWS 32

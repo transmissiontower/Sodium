@@ -1,5 +1,8 @@
-#include "stdint.h"
-#include "user/libc/libapi.h"
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "user/runtime/libapi.h"
 // AArch64 malloc results must also suit types with 16-byte alignment.
 typedef struct __attribute__((aligned(16))) {
     uint32_t capacity;
@@ -50,18 +53,13 @@ void *realloc(void *ptr, uint32_t new_size) {
     return replacement;
 }
 
-void memcpy32(void *dest, const void *src, uint32_t count_bytes) {
-    uint32_t *d = (uint32_t *)dest;
-    const uint32_t *s = (const uint32_t *)src;
-    uint32_t n = count_bytes / 4;
-    while (n--)
-        *d++ = *s++;
+int read(int fd, void *buf, unsigned int count) {
+    return qk_read(fd, buf, count);
 }
-void memset32(void *dest, uint32_t val, uint32_t count_dwords) {
-    uint32_t *d = (uint32_t *)dest;
-    while (count_dwords--)
-        *d++ = val;
+int write(int fd, const void *buf, unsigned int count) {
+    return qk_write(fd, buf, count);
 }
+
 int memcmp(const void *s1, const void *s2, uint32_t n) {
     const uint8_t *p1 = s1, *p2 = s2;
     while (n--) {

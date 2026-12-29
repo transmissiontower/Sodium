@@ -1,4 +1,4 @@
-#include "kernel/lib/math.h"
+#include <math.h>
 #include "stdint.h"
 double fabs(double x) {
     return (x < 0) ? -x : x;

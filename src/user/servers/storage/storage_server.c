@@ -1,9 +1,10 @@
 #include "user/servers/storage/fat.h"
 #include "abi/ipc.h"
-#include "stdbool.h"
-#include "stdlib.h"
-#include "string.h"
-#include "user/libc/libapi.h"
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+#include "user/runtime/format.h"
+#include "user/runtime/libapi.h"
 static int send_directory_reply(int pid, message_t *reply) {
     uint32_t started = qk_get_uptime();
     for (;;) {
@@ -1515,7 +1516,7 @@ void main() {
                 message_t r = {.type = MSG_DIR_REPLY, .data2 = msg.data2};
                 int lp = 0;
                 char lb[128];
-                bzero(lb, 128);
+                memset(lb, 0, sizeof(lb));
                 char lfn_buf[64];
                 int lfn_valid = 0;
                 memset(lfn_buf, 0, 64);
@@ -1586,7 +1587,7 @@ void main() {
                         lfn_valid = 0;
                         memset(lfn_buf, 0, 64);
                         char info[80];
-                        bzero(info, 80);
+                        memset(info, 0, sizeof(info));
                         int is_d = (e[di].attributes & 0x10) ? 1 : 0;
                         int n = int_to_str(is_d, info, 0);
                         info[n++] = '|';
@@ -1602,7 +1603,7 @@ void main() {
                                 break;
                             }
                             lp = 0;
-                            bzero(lb, 128);
+                            memset(lb, 0, sizeof(lb));
                         }
                         memcpy(lb + lp, info, ilen);
                         lp += ilen;

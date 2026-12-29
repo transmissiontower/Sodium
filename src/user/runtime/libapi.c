@@ -1,6 +1,6 @@
 #include "libapi.h"
-#include "stdlib.h"
-#include "stdbool.h"
+#include <string.h>
+#include <stdbool.h>
 static inline long syscall(long number, long arg0, long arg1, long arg2) {
     register long x8 asm("x8") = number;
     register long x0 asm("x0") = arg0;
@@ -314,12 +314,6 @@ int qk_tty_input(uint8_t ch) {
 }
 int qk_fd_set(int pid, int fd, int object, int kind) {
     return (int)syscall(QK_SYS_FD_SET, pid, (fd & 0xff) | ((kind & 0xff) << 8), object);
-}
-int read(int fd, void *buf, unsigned int count) {
-    return qk_read(fd, buf, count);
-}
-int write(int fd, const void *buf, unsigned int count) {
-    return qk_write(fd, buf, count);
 }
 int qk_set_alarm(uint32_t ms) {
     return syscall(QK_SYS_SET_ALARM, (long)ms, 0, 0);

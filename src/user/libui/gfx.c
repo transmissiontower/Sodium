@@ -1,7 +1,20 @@
 #include "user/libui/gfx.h"
-#include "stdlib.h"
-#include "kernel/lib/math.h"
-#include "user/libc/libapi.h"
+#include <stdlib.h>
+#include <math.h>
+
+void memcpy32(void *dest, const void *src, uint32_t count_bytes) {
+    uint32_t *d = (uint32_t *)dest;
+    const uint32_t *s = (const uint32_t *)src;
+    uint32_t n = count_bytes / 4;
+    while (n--)
+        *d++ = *s++;
+}
+void memset32(void *dest, uint32_t val, uint32_t count_dwords) {
+    uint32_t *d = (uint32_t *)dest;
+    while (count_dwords--)
+        *d++ = val;
+}
+
 static uint32_t local_isqrt64(uint64_t n) {
     uint64_t res = 0;
     uint64_t bit = 1ULL << 62;

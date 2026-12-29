@@ -1,7 +1,7 @@
-#include "stdlib.h"
+#include <string.h>
 #include "user/libui/font_atlas.h"
 #include "user/libui/gfx.h"
-#include "user/libc/libapi.h"
+#include "user/runtime/libapi.h"
 #include "user/libui/window.h"
 #define VKBD_KEY_W 36
 #define VKBD_KEY_H 34
