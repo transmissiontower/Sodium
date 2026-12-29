@@ -22,13 +22,16 @@ $(MLIBC_SRC)/.prepared: $(MLIBC_ARCHIVE) $(MLIBC_PORT)/mlibc.mk
 	touch $@
 
 $(MLIBC_ROOT)/.installed: $(MLIBC_SRC)/.prepared \
-		$(MLIBC_PORT)/aarch64.cross $(MLIBC_PORT)/meson.build $(MLIBC_PORT)/include/mlibc/sysdeps.hpp
-	cp $(MLIBC_PORT)/meson.build $(MLIBC_SRC)/sysdeps/demo/
+		$(MLIBC_PORT)/aarch64.cross $(MLIBC_PORT)/meson.build $(MLIBC_PORT)/include/mlibc/sysdeps.hpp \
+		$(MLIBC_PORT)/sysdeps.cpp src/user/runtime/libapi.h $(wildcard src/abi/*.h)
+	cp $(MLIBC_PORT)/meson.build $(MLIBC_PORT)/sysdeps.cpp $(MLIBC_SRC)/sysdeps/demo/
 	cp $(MLIBC_PORT)/include/mlibc/sysdeps.hpp $(MLIBC_SRC)/sysdeps/demo/include/mlibc/
 	echo "[constants]" > $(MLIBC_BUILD)/toolchain.cross
 	echo "cross = '$(CROSS)'" >> $(MLIBC_BUILD)/toolchain.cross
 	echo "linker = '$$(command -v $(LD))'" >> $(MLIBC_BUILD)/toolchain.cross
 	echo "libgcc_dir = '$(dir $(AARCH64_USER_LIBGCC))'" >> $(MLIBC_BUILD)/toolchain.cross
+	echo "[properties]" >> $(MLIBC_BUILD)/toolchain.cross
+	echo "sodium_src = '$(abspath src)'" >> $(MLIBC_BUILD)/toolchain.cross
 	meson setup --reconfigure $(MLIBC_BUILD)/clang $(MLIBC_SRC) \
 		--cross-file $(MLIBC_BUILD)/toolchain.cross --cross-file $(MLIBC_PORT)/aarch64.cross \
 		--prefix=/usr --libdir=lib --default-library=static --buildtype=release \
