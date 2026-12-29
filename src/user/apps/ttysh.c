@@ -1,6 +1,6 @@
 #include "abi/ipc.h"
 #include <stdbool.h>
-#include <stdlib.h>
+#include "user/clients/storage_client.h"
 #include <string.h>
 #include "user/runtime/libapi.h"
 #include <stddef.h>
@@ -277,19 +277,13 @@ static void *read_file(const char *path, uint32_t *size_out) {
     }
     if (qk_ipc_send_recv(storage_pid, &req, &resp) || resp.type != MSG_FILE_SIZE) return 0;
     uint32_t size = resp.data1;
-    if (!size) return 0;
-    uint8_t *buf = malloc(size);
+    if (!size || size > 0x4000000U - 8 * 1024 * 1024 - 20) return 0;
+    uint8_t *buf = qk_map_anon(size);
     if (!buf) return 0;
-    uint32_t off = 0;
-    while (off < size) {
-        memset(&req, 0, sizeof(req));
-        req.type = MSG_REQ_DATA; req.data1 = off; req.data2 = sizeof(resp.payload);
-        if (qk_ipc_send_recv(storage_pid, &req, &resp) || resp.type != MSG_FILE_DATA || !resp.data1) break;
-        uint32_t got = resp.data1;
-        if (got > size - off) got = size - off;
-        memcpy(buf + off, resp.payload, got); off += got;
+    if (storage_read_data(storage_pid, buf, size) != 0) {
+        qk_unmap_anon(buf, size);
+        return 0;
     }
-    if (off != size) { free(buf); return 0; }
     *size_out = size;
     return buf;
 }
@@ -352,13 +346,10 @@ static int start_binary_in_dir(const char *name, const char *args,
     if (!path[0]) return -1;
     uint32_t size = 0;
     uint8_t *binary = read_file(path, &size);
-    if (!binary || size > 0x4000000U - 8 * 1024 * 1024 - 20) {
-        free(binary);
-        return -1;
-    }
+    if (!binary) return -1;
 
     int pid = launch_input_pipe < 0 ? qk_spawn_foreground(binary, size) : qk_spawn(binary, size);
-    free(binary);
+    qk_unmap_anon(binary, size);
     if (pid < 0) return -1;
     if ((launch_input_pipe >= 0 &&
          qk_fd_set(pid, STDIN_FILENO, launch_input_pipe, QK_FD_PIPE_READ) != 0) ||

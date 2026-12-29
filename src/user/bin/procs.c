@@ -28,14 +28,10 @@ void command_main(const char *args) {
             st = "wait_pid";
             sc = C_DIM;
         }
-        char ps[8];
-        int_to_str(info[i].pid, ps, 0);
-        char pid3[4] = {' ', ' ', ' ', 0};
-        int pl = strlen(ps);
-        for (int j = 0; j < pl && j < 3; j++)
-            pid3[3 - pl + j] = ps[j];
+        char pid[16];
+        snprintf(pid, sizeof(pid), "%3d", info[i].pid);
         tty_print("  ");
-        tty_print(pid3);
+        tty_print(pid);
         tty_print("   ");
         tty_print(sc);
         tty_print(st);

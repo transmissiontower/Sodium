@@ -30,6 +30,20 @@ const void *storage_map_file_pages(int storage_pid, const char *path, uint32_t *
     return (const void *)(uintptr_t)(base + offset);
 }
 
+int storage_read_data(int storage_pid, uint8_t *data, uint32_t size) {
+    uint32_t offset = 0;
+    while (offset < size) {
+        message_t req = {.type = MSG_REQ_DATA, .data1 = offset, .data2 = sizeof(req.payload)};
+        message_t resp;
+        if (qk_ipc_send_recv(storage_pid, &req, &resp) != 0 || resp.type != MSG_FILE_DATA ||
+            !resp.data1 || resp.data1 > sizeof(resp.payload) || resp.data1 > size - offset)
+            return -1;
+        memcpy(data + offset, resp.payload, resp.data1);
+        offset += resp.data1;
+    }
+    return 0;
+}
+
 void *storage_read_file(int storage_pid, const char *path, uint32_t *size_out) {
     if (size_out)
         *size_out = 0;
@@ -41,28 +55,13 @@ void *storage_read_file(int storage_pid, const char *path, uint32_t *size_out) {
     req.data1 = 0xFFFFu;
     strncpy((char *)req.payload, path, sizeof(req.payload) - 1);
     if (qk_ipc_send_recv(storage_pid, &req, &resp) != 0 || resp.type != MSG_FILE_SIZE ||
-        resp.data1 == 0)
+        resp.data1 == 0 || resp.data1 == 0xFFFFFFFFu)
         return 0;
     uint32_t size = resp.data1;
     uint8_t *data = (uint8_t *)malloc(size + 1);
     if (!data)
         return 0;
-    uint32_t offset = 0;
-    while (offset < size) {
-        memset(&req, 0, sizeof(req));
-        req.type = MSG_REQ_DATA;
-        req.data1 = offset;
-        req.data2 = sizeof(resp.payload);
-        if (qk_ipc_send_recv(storage_pid, &req, &resp) != 0 || resp.type != MSG_FILE_DATA ||
-            resp.data1 == 0)
-            break;
-        uint32_t chunk = resp.data1;
-        if (chunk > size - offset)
-            chunk = size - offset;
-        memcpy(data + offset, resp.payload, chunk);
-        offset += chunk;
-    }
-    if (offset != size) {
+    if (storage_read_data(storage_pid, data, size) != 0) {
         free(data);
         return 0;
     }

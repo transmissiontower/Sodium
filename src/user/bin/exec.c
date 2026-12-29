@@ -20,7 +20,7 @@ void command_main(const char *path) {
         return;
     }
     char nb[32];
-    int_to_str(pid, nb, 0);
+    snprintf(nb, sizeof(nb), "%d", pid);
     tty_print("exec: pid ");
     tty_print(nb);
     tty_print("\n");

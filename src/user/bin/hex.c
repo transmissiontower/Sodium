@@ -16,14 +16,9 @@ void command_main(const char *fn) {
     const char *hc = "0123456789ABCDEF";
     for (uint32_t off = 0; off < sz; off += 16) {
         char line[80];
-        int li = 0;
-        char hx[16];
-        uint_to_hex(off, hx);
-        int hl = strlen(hx);
-        for (int k = 0; k < hl; k++)
-            line[li++] = hx[k];
-        line[li++] = ':';
-        line[li++] = ' ';
+        int li = snprintf(line, sizeof(line), "0x%08X: ", off);
+        if (li != 12)
+            break;
         for (int i = 0; i < 16; i++) {
             if (off + i < sz) {
                 uint8_t b = data[off + i];

@@ -1,7 +1,7 @@
 #include "user/bin/command.h"
 
 void command_main(const char *fn) {
-    if (!*fn || my_strcmp(fn, "-") == 0) {
+    if (!*fn || strcmp(fn, "-") == 0) {
         char buf[256];
         int n;
         while ((n = read(STDIN_FILENO, buf, sizeof(buf))) > 0)

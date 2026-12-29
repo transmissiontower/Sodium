@@ -38,7 +38,8 @@ $(MLIBC_ROOT)/.installed: $(MLIBC_SRC)/.prepared \
 		--wrap-mode=forcefallback -Duse_freestnd_hdrs=enabled -Dlibgcc_dependency=enabled
 	meson compile -C $(MLIBC_BUILD)/clang -j $(JOBS)
 	meson install -C $(MLIBC_BUILD)/clang --quiet --no-rebuild --destdir "$(abspath $(MLIBC_ROOT))"
-	cp $(MLIBC_SRC)/LICENSE $(MLIBC_ROOT)/usr/MLIBC-LICENSE
+	cat $(MLIBC_SRC)/LICENSE $(addprefix $(MLIBC_SRC)/subprojects/,frigg/LICENSE libsmarter/LICENSE \
+		freestanding-c-hdrs/LICENSE freestanding-cxx-hdrs/LICENSE) > $(MLIBC_ROOT)/usr/MLIBC-LICENSE
 	touch $@
 
 MLIBC_LIB := $(MLIBC_ROOT)/usr/lib
@@ -46,15 +47,14 @@ MLIBC_CRT := $(MLIBC_LIB)/crt1.o
 MLIBC_LD := $(MLIBC_LIB)/sodium.ld
 MLIBC_CFLAGS = $(filter-out $(USER_LIBC_CFLAGS),$(USER_CFLAGS)) -nostdinc \
 	-isystem $(MLIBC_ROOT)/usr/include -isystem "$(shell clang -print-resource-dir)/include"
-MLIBC_RUNTIME := $(MLIBC_BUILD)/runtime/libapi.o $(MLIBC_BUILD)/runtime/guards.o
+MLIBC_USER := $(MLIBC_BUILD)/user
+MLIBC_RUNTIME := $(MLIBC_USER)/runtime/libapi.o $(MLIBC_USER)/mlibc/guards.o
 MLIBC_WRAPS := $(addprefix --wrap=,malloc calloc realloc aligned_alloc posix_memalign pthread_create thrd_create)
 
 -include $(MLIBC_RUNTIME:.o=.d)
-$(MLIBC_BUILD)/runtime/libapi.o: src/user/runtime/libapi.c
-$(MLIBC_BUILD)/runtime/guards.o: $(MLIBC_PORT)/guards.c
-$(MLIBC_RUNTIME): $(MLIBC_ROOT)/.installed
+$(MLIBC_USER)/%.o: src/user/%.c $(MLIBC_ROOT)/.installed
 	@mkdir -p $(dir $@)
-	clang --target=aarch64-none-elf $(MLIBC_CFLAGS) -c $(filter %.c,$^) -o $@
+	clang --target=aarch64-none-elf $(MLIBC_CFLAGS) -c $< -o $@
 
 $(MLIBC_CRT): $(MLIBC_PORT)/start.S | $(MLIBC_ROOT)/.installed
 	$(CC) -c $< -o $@
@@ -65,9 +65,8 @@ $(MLIBC_LD): src/user/linker.ld src/arch/aarch64/layout.h | $(MLIBC_ROOT)/.insta
 .PHONY: mlibc
 mlibc: $(MLIBC_ROOT)/.installed $(MLIBC_CRT) $(MLIBC_LD) $(MLIBC_RUNTIME)
 
-# Opt-in programs use the same ABI marker as the legacy userland.
 $(MLIBC_DIR)/%.elf: $(MLIBC_DIR)/%.o $(MLIBC_RUNTIME) $(MLIBC_CRT) $(MLIBC_LD)
 	$(LD) -T $(MLIBC_LD) --gc-sections -nostdlib $(MLIBC_WRAPS) -o $@ $(MLIBC_CRT) \
-		$(shell $(CC) -print-file-name=crtbegin.o) $< $(MLIBC_RUNTIME) \
+		$(shell $(CC) -print-file-name=crtbegin.o) $(filter-out $(MLIBC_CRT),$(filter %.o,$^)) \
 		$(MLIBC_LIB)/libc.a $(AARCH64_USER_LIBGCC) $(shell $(CC) -print-file-name=crtend.o)
 	$(ELFEDIT) --output-abiversion 1 $@

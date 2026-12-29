@@ -2,11 +2,7 @@
 
 void command_main(const char *args) {
     (void)args;
-    char path[128];
-    if (qk_getenv("PWD", path, sizeof(path)) == 0) {
-        write(STDOUT_FILENO, path, strlen(path));
-        write(STDOUT_FILENO, "\n", 1);
-    } else {
-        write(STDOUT_FILENO, "/\n", 2);
-    }
+    const char *path = getenv("PWD");
+    tty_print(path ? path : "/");
+    tty_print("\n");
 }

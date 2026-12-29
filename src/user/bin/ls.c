@@ -8,41 +8,12 @@ void command_main(const char *args) {
             disk_info_t info;
             if (qk_disk_info(i, &info) != 0)
                 continue;
-            tty_print("  " C_CYAN "d" C_RESET "  sd");
-            char idx_c[4];
-            idx_c[0] = '0' + (char)i;
-            idx_c[1] = 0;
-            tty_print(idx_c);
-            tty_print("  " C_DIM);
-            tty_print(info.read_only ? "read-only" : "disk");
             uint32_t mb = info.capacity_lo / 2048;
-            char num[16];
-            int ni = 0;
-            uint32_t val = mb;
-            const char *unit = " MB";
-            if (val >= 1024) {
-                val /= 1024;
-                unit = " GB";
-            }
-            if (val == 0)
-                num[ni++] = '0';
-            else {
-                uint32_t t = val;
-                while (t) {
-                    num[ni++] = '0' + (t % 10);
-                    t /= 10;
-                }
-                for (int a = 0; a < ni / 2; a++) {
-                    char c = num[a];
-                    num[a] = num[ni - 1 - a];
-                    num[ni - 1 - a] = c;
-                }
-            }
-            tty_print(" ");
-            num[ni] = 0;
-            tty_print(num);
-            tty_print(unit);
-            tty_print(C_RESET "\n");
+            char line[80];
+            snprintf(line, sizeof(line), "  " C_CYAN "d" C_RESET "  sd%d  " C_DIM "%s %u %s" C_RESET "\n",
+                     i, info.read_only ? "read-only" : "disk", mb >= 1024 ? mb / 1024 : mb,
+                     mb >= 1024 ? "GB" : "MB");
+            tty_print(line);
         }
         return;
     }

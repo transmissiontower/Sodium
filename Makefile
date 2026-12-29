@@ -94,7 +94,6 @@ COMMAND_IMPL_nano := quill
 COMMAND_IMPL_mnt := mount
 COMMAND_IMPL_unmnt := unmount
 USER_SERVICE_NAMES := display_server desktop_wm session_shell input_server time_server storage_server
-USER_COMMAND_ELFS := $(foreach n,$(USER_COMMAND_NAMES),$(AARCH64_USER_DIR)/command_$(n).elf)
 USER_APP_ELFS := $(foreach n,$(USER_APP_NAMES) $(USER_SERVICE_NAMES),$(AARCH64_USER_DIR)/$(n).elf)
 AARCH64_USER_LIBGCC = $(shell $(CC) -mcpu=cortex-a57 -print-libgcc-file-name)
 
@@ -153,19 +152,15 @@ endef
 $(foreach app,$(USER_APP_NAMES),$(eval $(call USER_APP_template,$(app))))
 $(foreach service,$(USER_SERVICE_NAMES),$(eval $(call USER_APP_template,$(service))))
 
-$(AARCH64_USER_DIR)/command_runtime.o: src/user/bin/runtime.c src/user/bin/command.h
-	@mkdir -p $(AARCH64_USER_DIR)
-	$(CC) $(USER_CFLAGS) -c $< -o $@
+include src/user/mlibc/mlibc.mk
 
-define USER_COMMAND_template
-$(AARCH64_USER_DIR)/command_$(1).o: src/user/bin/$(if $(COMMAND_IMPL_$(1)),$(COMMAND_IMPL_$(1)),$(1)).c src/user/bin/command.h
-	@mkdir -p $(AARCH64_USER_DIR)
-	$$(CC) $$(USER_CFLAGS) -c $$< -o $$@
-$(AARCH64_USER_DIR)/command_$(1).elf: $(AARCH64_USER_LINK_OBJ) $(AARCH64_USER_DIR)/command_runtime.o $(AARCH64_USER_DIR)/command_$(1).o $(USER_LINKER_SCRIPT)
-	$$(LD) $$(USER_LDFLAGS) -o $$@ $$(AARCH64_USER_LINK_OBJ) $$(AARCH64_USER_DIR)/command_runtime.o $$(AARCH64_USER_DIR)/command_$(1).o $$(AARCH64_USER_LIBGCC)
-	$$(ELFEDIT) --output-abiversion 1 $$@
-endef
-$(foreach command,$(USER_COMMAND_NAMES),$(eval $(call USER_COMMAND_template,$(command))))
+command_elf = $(MLIBC_USER)/bin/$(or $(COMMAND_IMPL_$(1)),$(1)).elf
+USER_COMMAND_ELFS := $(sort $(foreach n,$(USER_COMMAND_NAMES),$(call command_elf,$(n))))
+USER_COMMAND_RUNTIME := $(addprefix $(MLIBC_USER)/,bin/runtime.o runtime/path.o clients/storage_client.o)
+USER_COMMAND_OBJS := $(USER_COMMAND_ELFS:.elf=.o) $(USER_COMMAND_RUNTIME)
+-include $(USER_COMMAND_OBJS:.o=.d)
+
+$(USER_COMMAND_ELFS): $(MLIBC_USER)/bin/%.elf: $(MLIBC_USER)/bin/%.o $(USER_COMMAND_RUNTIME)
 
 user_bin: $(USER_APP_ELFS) $(USER_COMMAND_ELFS)
 
@@ -210,7 +205,7 @@ disk: $(KERNEL_BIN) $(BOOT_SCRIPT) user_bin $(DISK_FORMATTER)
 	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::TMP
 	$(foreach n,$(USER_APP_NAMES),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/$(n).elf ::PRG/$(shell echo $(n) | tr '[:lower:]' '[:upper:]').ELF ;)
 	$(foreach n,$(filter-out init,$(USER_APP_NAMES)),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/$(n).elf ::BIN/$(shell echo $(n) | tr '[:lower:]' '[:upper:]').ELF ;)
-	$(foreach n,$(USER_COMMAND_NAMES),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(AARCH64_USER_DIR)/command_$(n).elf ::BIN/$(shell echo $(n) | tr '[:lower:]' '[:upper:]').ELF ;)
+	set -e; $(foreach n,$(USER_COMMAND_NAMES),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(call command_elf,$(n)) ::BIN/$(shell echo $(n) | tr '[:lower:]' '[:upper:]').ELF ;)
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/images/wallpaper.png ::SYS/DAT/BG.PNG
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/IBMPlexMono-Regular.ttf ::SYS/DAT/PLEX.TTF
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/IBMPlexMono-Medium.ttf ::SYS/DAT/PLEXMED.TTF
@@ -220,14 +215,13 @@ disk: $(KERNEL_BIN) $(BOOT_SCRIPT) user_bin $(DISK_FORMATTER)
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/IBM-Plex-OFL.txt ::SYS/DAT/PLEX-OFL.TXT
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/JetBrains-Mono-OFL.txt ::SYS/DAT/JET-OFL.TXT
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/Material-Symbols-Apache-2.0.txt ::SYS/DAT/ICONS.TXT
+	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(MLIBC_ROOT)/usr/MLIBC-LICENSE ::SYS/DAT/MLIBC.TXT
 	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/NOTICE.txt ::SYS/DAT/NOTICE.TXT
 	$(foreach f,$(ASSETS_SYS),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(f) ::SYS/DAT/$(shell echo $(notdir $(f)) | tr '[:lower:]' '[:upper:]') ;)
 	$(foreach f,$(ASSETS_DESK),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(f) ::USR/DEFAULT/DESK/$(shell echo $(notdir $(f)) | tr '[:lower:]' '[:upper:]') ;)
 	touch empty.tmp && $(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) empty.tmp ::TMP/.KEEP
 
 image: disk
-
-include src/user/mlibc/mlibc.mk
 
 run: $(UBOOT) disk
 	qemu-system-aarch64 \
@@ -330,7 +324,7 @@ clean:
 	rm -f boot.log empty.tmp
 	rm -f $(DATA_DISKS)
 	rm -f $(DISK_FORMATTER)
-	rm -rf build_aarch64_user
+	rm -rf build_aarch64_user $(MLIBC_USER)
 	rm -f build/*.bin build/*.elf build/logo.bmp $(KERNEL_LINKER_SCRIPT) $(USER_LINKER_SCRIPT)
 
 .PHONY: all clean image disk run run-gui run-hvf run-hvf-multi run-tcg user_bin

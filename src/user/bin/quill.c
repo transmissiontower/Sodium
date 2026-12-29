@@ -45,14 +45,14 @@ void command_main(const char *name) {
         int r = read_line_blocking(line, sizeof(line));
         if (r < 0)
             break;
-        if (my_strcmp(line, ".save") == 0 || my_strcmp(line, ".safe") == 0) {
+        if (strcmp(line, ".save") == 0 || strcmp(line, ".safe") == 0) {
             if (save_file(name, buffer, strlen(buffer)) == 0)
                 tty_print("quill: saved.\n");
             else
                 tty_print("quill: save failed.\n");
-        } else if (my_strcmp(line, ".quit") == 0) {
+        } else if (strcmp(line, ".quit") == 0) {
             break;
-        } else if (my_strcmp(line, ".clear") == 0) {
+        } else if (strcmp(line, ".clear") == 0) {
             buffer[0] = 0;
         } else {
             int bl = strlen(buffer), ll2 = strlen(line);

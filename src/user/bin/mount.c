@@ -9,47 +9,9 @@ void command_main(const char *args) {
                 continue;
             uint32_t mb = info.capacity_lo / 2048;
             char line[80];
-            int p = 0;
-            line[p++] = ' ';
-            line[p++] = ' ';
-            line[p++] = 's';
-            line[p++] = 'd';
-            line[p++] = '0' + (char)i;
-            line[p++] = ' ';
-            const char *ts = info.read_only ? "Read-only" : "Disk";
-            for (int j = 0; ts[j] && p < 60; j++)
-                line[p++] = ts[j];
-            line[p++] = ' ';
-
-            uint32_t val = mb;
-            const char *unit = "MB";
-            if (val >= 1024) {
-                val /= 1024;
-                unit = "GB";
-            }
-            char num[12];
-            int ni = 0;
-            if (val == 0)
-                num[ni++] = '0';
-            else {
-                uint32_t t = val;
-                while (t) {
-                    num[ni++] = '0' + (t % 10);
-                    t /= 10;
-                }
-                for (int a = 0; a < ni / 2; a++) {
-                    char c = num[a];
-                    num[a] = num[ni - 1 - a];
-                    num[ni - 1 - a] = c;
-                }
-            }
-            for (int j = 0; j < ni && p < 70; j++)
-                line[p++] = num[j];
-            line[p++] = ' ';
-            for (int j = 0; unit[j] && p < 74; j++)
-                line[p++] = unit[j];
-            line[p++] = '\n';
-            line[p] = 0;
+            snprintf(line, sizeof(line), "  sd%d %s %u %s\n",
+                     i, info.read_only ? "Read-only" : "Disk", mb >= 1024 ? mb / 1024 : mb,
+                     mb >= 1024 ? "GB" : "MB");
             tty_print(line);
         }
         return;

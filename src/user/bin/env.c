@@ -2,20 +2,14 @@
 
 void command_main(const char *args) {
     (void)args;
-    char val[128];
-    if (qk_getenv("HOME", val, sizeof(val)) == 0) {
-        tty_print("HOME=");
-        tty_print(val);
-        tty_print("\n");
-    }
-    if (qk_getenv("PATH", val, sizeof(val)) == 0) {
-        tty_print("PATH=");
-        tty_print(val);
-        tty_print("\n");
-    }
-    if (qk_getenv("SHELL", val, sizeof(val)) == 0) {
-        tty_print("SHELL=");
-        tty_print(val);
-        tty_print("\n");
+    const char *keys[] = {"HOME", "PATH", "SHELL"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        const char *value = getenv(keys[i]);
+        if (value) {
+            tty_print(keys[i]);
+            tty_print("=");
+            tty_print(value);
+            tty_print("\n");
+        }
     }
 }

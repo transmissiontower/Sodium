@@ -5,8 +5,8 @@ void command_main(const char *args) {
         tty_print("getenv: need a key.\n");
         return;
     }
-    char val[128];
-    if (qk_getenv(args, val, sizeof(val)) == 0) {
+    const char *val = getenv(args);
+    if (val) {
         tty_print(args);
         tty_print("=");
         tty_print(val);

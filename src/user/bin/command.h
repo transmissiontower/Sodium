@@ -5,7 +5,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
-#include "user/runtime/format.h"
+#include <stdio.h>
 #include "user/runtime/libapi.h"
 #include "user/runtime/path.h"
 #include "user/clients/storage_client.h"
@@ -27,7 +27,6 @@ extern int current_disk;
 
 void tty_print(const char *text);
 void tty_clear(void);
-int my_strcmp(const char *a, const char *b);
 int resolve_target(const char *input, uint32_t *out_dir, char *out_name);
 void *read_file(const char *filename, uint32_t *out_size);
 int save_file(const char *path, const char *data, uint32_t size);
