@@ -2,11 +2,8 @@
 #include <stdbool.h>
 #include <string.h>
 #include "user/runtime/libapi.h"
-typedef struct {
-    int is_dir;
-    uint32_t cluster;
-    char name[64];
-} dir_entry_info_t;
+#include "user/clients/storage_client.h"
+
 static int upcase(char c) {
     if (c >= 'a' && c <= 'z')
         return c - 32;
@@ -24,7 +21,7 @@ static int name_equals(const char *a, const char *b) {
     return (*a == 0 && *b == 0);
 }
 static int dir_lookup(int storage_pid, int disk, uint32_t dir_cluster, const char *target,
-                      dir_entry_info_t *out_entry) {
+                      storage_entry_t *out_entry) {
     if (!target || !*target)
         return -1;
     message_t req;
@@ -39,29 +36,9 @@ static int dir_lookup(int storage_pid, int disk, uint32_t dir_cluster, const cha
         qk_ipc_recv(&resp);
         if (resp.sender_pid != storage_pid || resp.type != MSG_DIR_REPLY)
             continue;
-        char *ptr = (char *)resp.payload;
-        while (*ptr) {
-            dir_entry_info_t entry;
-            entry.is_dir = (*ptr == '1') ? 1 : 0;
-            while (*ptr && *ptr != '|')
-                ptr++;
-            if (*ptr == '|')
-                ptr++;
-            int cluster = 0;
-            while (*ptr >= '0' && *ptr <= '9') {
-                cluster = cluster * 10 + (*ptr - '0');
-                ptr++;
-            }
-            entry.cluster = (uint32_t)cluster;
-            if (*ptr == '|')
-                ptr++;
-            int ni = 0;
-            while (*ptr && *ptr != '\n' && ni < 63) {
-                entry.name[ni++] = *ptr++;
-            }
-            entry.name[ni] = 0;
-            if (*ptr == '\n')
-                ptr++;
+        size_t offset = 0;
+        storage_entry_t entry;
+        while (storage_next_entry(&resp, &offset, &entry)) {
             if (!found && ((resp.data3 & DIR_CASE_SENSITIVE) ? !strcmp(entry.name, target)
                                                            : name_equals(entry.name, target))) {
                 if (out_entry)
@@ -80,7 +57,7 @@ int qk_path_resolve_ext(int disk, uint32_t start_cluster, const char *path, uint
     if (storage_pid < 0)
         return -1;
     uint32_t current_cluster = start_cluster;
-    char segment[64];
+    char segment[QK_NAME_SIZE];
     int si = 0;
     const char *p = path;
     if (*p == '/') {
@@ -98,13 +75,13 @@ int qk_path_resolve_ext(int disk, uint32_t start_cluster, const char *path, uint
     while (*p) {
         si = 0;
         while (*p && *p != '/') {
-            if (si == 63)
+            if (si == QK_NAME_SIZE - 1)
                 return -1;
             segment[si++] = *p++;
         }
         segment[si] = 0;
         if (*p == '/') {
-            dir_entry_info_t entry;
+            storage_entry_t entry;
             if (dir_lookup(storage_pid, disk, current_cluster, segment, &entry) != 0 || !entry.is_dir) {
                 return -1;
             }
@@ -114,10 +91,8 @@ int qk_path_resolve_ext(int disk, uint32_t start_cluster, const char *path, uint
         } else {
             if (out_dir_cluster)
                 *out_dir_cluster = current_cluster;
-            if (out_name) {
-                strncpy(out_name, segment, 63);
-                out_name[63] = 0;
-            }
+            if (out_name)
+                memcpy(out_name, segment, si + 1);
             return 0;
         }
     }

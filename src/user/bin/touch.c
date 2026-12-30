@@ -6,7 +6,7 @@ void command_main(const char *path) {
         return;
     }
     uint32_t dc = current_dir_cluster;
-    char en[64];
+    char en[QK_NAME_SIZE];
     if (resolve_target(path, &dc, en) != 0) {
         tty_print("touch: bad path.\n");
         return;

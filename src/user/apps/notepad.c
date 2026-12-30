@@ -43,7 +43,7 @@ static int storage_pid = -1;
 static char tbuf[BUF_SIZE];
 static int tcursor = 0;
 static int scroll_ln = 0;
-static char tfile[128] = "untitled.txt";
+static char tfile[QK_PATH_SIZE] = "untitled.txt";
 static bool tmod = false;
 static bool confirm_close;
 static uint32_t *gfx = 0;
@@ -395,7 +395,7 @@ static void load_file(int disk, const char *path) {
 
 static void save_file_to(int disk, const char *path) {
     uint32_t dir_cluster;
-    char fname[64];
+    char fname[QK_NAME_SIZE];
     if (strlen(path) >= sizeof(tfile) ||
         qk_path_resolve_ext(disk, 0, path, &dir_cluster, fname) != 0 ||
         storage_send_file(storage_pid, dir_cluster, fname, (const uint8_t *)tbuf,
@@ -410,18 +410,9 @@ static void save_file_to(int disk, const char *path) {
 static void spawn_picker(int save_mode);
 
 static void save_file(void) {
-    {
-        const char *u = "untitled.txt";
-        int match = 1;
-        for (int i = 0; u[i]; i++)
-            if (tfile[i] != u[i]) {
-                match = 0;
-                break;
-            }
-        if (match && tfile[12] == 0) {
-            spawn_picker(1);
-            return;
-        }
+    if (!strcmp(tfile, "untitled.txt")) {
+        spawn_picker(1);
+        return;
     }
     save_file_to(file_disk, tfile);
 }
@@ -430,7 +421,7 @@ static void spawn_picker(int save_mode) {
     if (picker_pid >= 0)
         return;
 
-    char picker_path[96];
+    char picker_path[QK_PATH_SIZE];
     if (app_registry_resolve(storage_pid, "PICKER", "", picker_path, sizeof(picker_path)) != 0)
         return;
     uint32_t size = 0;
@@ -458,7 +449,7 @@ int main(void) {
     storage_pid = qk_get_server_pid(QK_SERVER_STORAGE);
     if (comp_pid < 0 || storage_pid < 0)
         return 1;
-    font_atlas_load_from_disk("/SYS/DAT/PLEX.TTF");
+    font_atlas_load_from_disk("/system/data/IBMPlexMono-Regular.ttf");
     message_t msg;
     win_id = qk_win_create(comp_pid, WIN_W, WIN_H, "Notepad");
     if (win_id < 0) return 1;
@@ -484,7 +475,7 @@ int main(void) {
         const char *init = "# Welcome to Notepad\n\n";
         strncpy(tbuf, init, BUF_SIZE - 1);
         tcursor = strlen(tbuf);
-        strncpy(tfile, "untitled.txt", 63);
+        strcpy(tfile, "untitled.txt");
     }
     render();
     while (1) {
@@ -671,7 +662,7 @@ int main(void) {
                         strncpy(tbuf, blank, BUF_SIZE - 1);
                         tcursor = strlen(tbuf);
                         scroll_ln = 0;
-                        strncpy(tfile, "untitled.txt", 63);
+                        strcpy(tfile, "untitled.txt");
                         tmod = false;
                         sel_start = sel_end = -1;
                         render();

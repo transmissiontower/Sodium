@@ -28,38 +28,14 @@ void command_main(const char *args) {
         qk_ipc_recv(&resp);
         if (resp.sender_pid != storage_pid || resp.type != MSG_DIR_REPLY)
             continue;
-        char *ptr = (char *)resp.payload;
-        while (*ptr) {
-            char line[80];
-            int li = 0;
-            while (*ptr && *ptr != '\n' && li < 79)
-                line[li++] = *ptr++;
-            line[li] = 0;
-            if (*ptr == '\n')
-                ptr++;
-            if (!li)
-                continue;
-            int is_dir = (line[0] == '1');
-            const char *name = line;
-            while (*name && *name != '|')
-                name++;
-            if (*name == '|')
-                name++;
-            while (*name && *name != '|')
-                name++;
-            if (*name == '|')
-                name++;
-
-            char lname[64];
-            int li2 = 0;
-            for (const char *s = name; *s && li2 < 63; s++)
-                lname[li2++] = (*s >= 'A' && *s <= 'Z') ? *s + 32 : *s;
-            lname[li2] = 0;
-            if (is_dir)
+        size_t offset = 0;
+        storage_entry_t entry;
+        while (storage_next_entry(&resp, &offset, &entry)) {
+            if (entry.is_dir)
                 tty_print("  " C_CYAN "d" C_RESET "  ");
             else
                 tty_print(C_DIM "  -  " C_RESET);
-            tty_print(resp.data3 & DIR_CASE_SENSITIVE ? name : lname);
+            tty_print(entry.name);
             tty_print("\n");
         }
         if (resp.data1 == 0)

@@ -2,7 +2,7 @@
 
 void command_main(const char *args) {
     (void)args;
-    const char *path = getenv("PWD");
+    const char *path = current_path ? current_path : getenv("PWD");
     tty_print(path ? path : "/");
     tty_print("\n");
 }

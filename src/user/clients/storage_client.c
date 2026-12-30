@@ -3,6 +3,37 @@
 #include <string.h>
 #include "user/runtime/libapi.h"
 
+// Each directory reply contains complete "directory|id|name\n" records.
+bool storage_next_entry(const message_t *reply, size_t *offset, storage_entry_t *out) {
+    const uint8_t *data = reply->payload;
+    size_t i = *offset, size = sizeof(reply->payload);
+    if (i > size - 4 || (data[i] != '0' && data[i] != '1') || data[i + 1] != '|')
+        return false;
+    out->is_dir = data[i] == '1';
+    i += 2;
+    uint32_t id = 0;
+    if (data[i] < '0' || data[i] > '9')
+        return false;
+    while (i < size && data[i] >= '0' && data[i] <= '9') {
+        unsigned digit = data[i++] - '0';
+        if (id > (UINT32_MAX - digit) / 10)
+            return false;
+        id = id * 10 + digit;
+    }
+    if (i == size || data[i++] != '|')
+        return false;
+    size_t start = i;
+    while (i < size && data[i] && data[i] != '\n')
+        i++;
+    if (i == size || data[i] != '\n' || i == start || i - start >= sizeof(out->name))
+        return false;
+    out->cluster = id;
+    memcpy(out->name, data + start, i - start);
+    out->name[i - start] = 0;
+    *offset = i + 1;
+    return true;
+}
+
 int storage_read_data(int storage_pid, uint8_t *data, uint32_t size) {
     uint32_t offset = 0;
     while (offset < size) {
@@ -28,7 +59,9 @@ void *storage_read_file_at(int storage_pid, int disk, uint32_t dir, const char *
     req.type = MSG_FILE_OPEN;
     req.data1 = dir;
     req.data3 = (uint32_t)disk;
-    strncpy((char *)req.payload, path, sizeof(req.payload) - 1);
+    if (strlen(path) >= sizeof(req.payload))
+        return NULL;
+    strcpy((char *)req.payload, path);
     if (qk_ipc_send_recv(storage_pid, &req, &resp) != 0 || resp.type != MSG_FILE_SIZE ||
         resp.data1 == UINT32_MAX)
         return 0;
@@ -76,7 +109,7 @@ static int wait_for_storage_reply(int storage_pid, message_t *out) {
 }
 int storage_send_file(int storage_pid, uint32_t dir_cluster, const char *filename,
                       const uint8_t *data, uint32_t size, int disk_idx) {
-    if (storage_pid < 0 || !filename)
+    if (storage_pid < 0 || !filename || strlen(filename) >= QK_NAME_SIZE)
         return -1;
     if (size > 0 && !data)
         return -1;
@@ -86,7 +119,7 @@ int storage_send_file(int storage_pid, uint32_t dir_cluster, const char *filenam
     msg.data1 = dir_cluster;
     msg.data2 = size;
     msg.data3 = (uint32_t)disk_idx;
-    strncpy((char *)msg.payload, filename, 63);
+    strcpy((char *)msg.payload, filename);
     qk_sys_ipc_send(storage_pid, &msg);
     if (wait_for_storage_reply(storage_pid, 0) != MSG_OK)
         return -1;

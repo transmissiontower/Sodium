@@ -6,7 +6,7 @@ void command_main(const char *path) {
         return;
     }
     uint32_t dc = current_dir_cluster;
-    char en[64];
+    char en[QK_NAME_SIZE];
     if (resolve_target(path, &dc, en) != 0) {
         tty_print("mkdir: bad path.\n");
         return;
@@ -16,8 +16,7 @@ void command_main(const char *path) {
     msg.type = MSG_DIR_CREATE;
     msg.data1 = dc;
     msg.data3 = (uint32_t)current_disk;
-    strncpy((char *)msg.payload, en, 63);
-    msg.payload[63] = 0;
+    strcpy((char *)msg.payload, en);
     qk_sys_ipc_send(storage_pid, &msg);
     message_t resp;
     while (1) {

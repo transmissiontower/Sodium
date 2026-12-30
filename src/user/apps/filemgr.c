@@ -18,7 +18,7 @@
 #define NAV_LEFT (WINDOW_CONTROLS_WIDTH + NAV_PADDING)
 #define VIEW_WIDTH 26
 #define SEARCH_WIDTH (HEADER_H + 1)
-#define DOCUMENTS_PATH "/USR/DEFAULT/DOCS"
+#define DOCUMENTS_PATH "/home/default/Documents"
 #define SIDEBAR_MAX_WIDTH 173
 #define SIDEBAR_MIN_WIDTH 48
 #define CONTENT_RADIUS 3
@@ -52,18 +52,14 @@ static int gfx_h = 0;
 static int win_id = -1;
 #define MAX_DEPTH 12
 static uint32_t dir_stack[MAX_DEPTH];
-static char dir_names[MAX_DEPTH][64];
+static char dir_names[MAX_DEPTH][QK_NAME_SIZE];
 static int dir_depth = 0;
 static int forward_depth;
 static uint32_t cur_cluster = 0;
-static char cur_path[128] = "/";
+static char cur_path[QK_PATH_SIZE] = "/";
 static int fm_disk_idx = 0;
 #define MAX_ENTRIES 128
-typedef struct {
-    int is_dir;
-    uint32_t cluster;
-    char name[64];
-} fm_entry_t;
+typedef storage_entry_t fm_entry_t;
 static fm_entry_t entries[MAX_ENTRIES];
 static int entry_count = 0;
 #define STASH_SIZE 8
@@ -86,16 +82,16 @@ static int cross_drop_active = 0;
 static int comp_drag_started = 0;
 static int reload_pending = 0;
 static int path_editing = 0;
-static char edit_buf[128];
+static char edit_buf[QK_PATH_SIZE];
 static int edit_len = 0;
 static bool search_active;
-static char search_buf[64];
+static char search_buf[QK_NAME_SIZE];
 static int search_len = 0;
 
 typedef struct {
     fm_entry_t entry;
     uint32_t parent_cluster;
-    char location[96];
+    char location[QK_PATH_SIZE];
 } SearchEntry;
 
 static SearchEntry search_cache[MAX_ENTRIES];
@@ -104,8 +100,8 @@ static int search_cache_count = 0;
 
 static int picker_mode = 0;
 static int requester_pid = -1;
-static char initial_nav_path[96] = {0};
-static char picker_filename[64];
+static char initial_nav_path[QK_PATH_SIZE] = {0};
+static char picker_filename[QK_NAME_SIZE];
 static int picker_fn_len = 0;
 static int picker_fn_editing = 0;
 static int pfn_cursor = 0;
@@ -129,10 +125,10 @@ typedef struct {
 #define SB_STATIC 6
 static SidebarItem sb[SB_STATIC + SB_MAX_DISKS] = {
     {"Pinned", 0, SECTION, 0, PINNED, -1},
-    {"Downloads", "/USR/DEFAULT/DOWNLOAD", SHORTCUT, ICON_DOWNLOAD, PINNED, -1},
+    {"Downloads", "/home/default/Downloads", SHORTCUT, ICON_DOWNLOAD, PINNED, -1},
     {"Documents", DOCUMENTS_PATH, SHORTCUT, ICON_DOCUMENTS, PINNED, -1},
-    {"Pictures", "/USR/DEFAULT/PICTURES", SHORTCUT, ICON_PICTURES, PINNED, -1},
-    {"Apps", "/PRG", SHORTCUT, ICON_APPS, PINNED, -1},
+    {"Pictures", "/home/default/Pictures", SHORTCUT, ICON_PICTURES, PINNED, -1},
+    {"Apps", "/apps", SHORTCUT, ICON_APPS, PINNED, -1},
     {"Drives", 0, SECTION, 0, DRIVES, -1},
 };
 static int sb_count = SB_STATIC;
@@ -222,21 +218,6 @@ static int char_width(char ch) {
 static int str_w(const char *s) {
     return get_string_width_styled(s, regular);
 }
-static bool str_ends_ext(const char *n, const char *ext3) {
-    int l = 0;
-    while (n[l])
-        l++;
-    if (l < 4 || n[l - 4] != '.')
-        return false;
-    for (int i = 0; i < 3; i++) {
-        char c = n[l - 3 + i];
-        if (c >= 'a' && c <= 'z')
-            c -= 32;
-        if (c != ext3[i])
-            return false;
-    }
-    return true;
-}
 static int str_contains_ci(const char *hay, const char *needle) {
     if (!needle[0])
         return 1;
@@ -269,6 +250,11 @@ static int str_eq_ci(const char *a, const char *b) {
             return 1;
     }
 }
+static bool str_ends_ext(const char *name, const char *extension) {
+    const char *dot = strrchr(name, '.');
+    return dot && str_eq_ci(dot + 1, extension);
+}
+
 static void rebuild_path(void) {
     if (dir_depth == 0) {
         cur_path[0] = '/';
@@ -278,9 +264,9 @@ static void rebuild_path(void) {
     int pos = 0;
     cur_path[0] = 0;
     for (int i = 1; i <= dir_depth; i++) {
-        if (pos < 126)
+        if (pos < QK_PATH_SIZE - 1)
             cur_path[pos++] = '/';
-        for (int j = 0; dir_names[i][j] && pos < 126; j++)
+        for (int j = 0; dir_names[i][j] && pos < QK_PATH_SIZE - 1; j++)
             cur_path[pos++] = dir_names[i][j];
     }
     cur_path[pos] = 0;
@@ -308,50 +294,30 @@ static void load_dir(void) {
                 stash_buf[stash_count++] = resp;
             continue;
         }
-        char *ptr = (char *)resp.payload;
-        while (*ptr && entry_count < MAX_ENTRIES) {
-            fm_entry_t e;
-            e.is_dir = (*ptr == '1') ? 1 : 0;
-            while (*ptr && *ptr != '|')
-                ptr++;
-            if (*ptr == '|')
-                ptr++;
-            int cl = 0;
-            while (*ptr >= '0' && *ptr <= '9') {
-                cl = cl * 10 + (*ptr - '0');
-                ptr++;
-            }
-            e.cluster = (uint32_t)cl;
-            if (*ptr == '|')
-                ptr++;
-            int ni = 0;
-            while (*ptr && *ptr != '\n' && ni < 63)
-                e.name[ni++] = *ptr++;
-            e.name[ni] = 0;
-            if (*ptr == '\n')
-                ptr++;
-            if (ni > 0 && !(e.name[0] == '.' && (ni == 1 || (ni == 2 && e.name[1] == '.'))))
-                entries[entry_count++] = e;
-        }
+        size_t offset = 0;
+        while (entry_count < MAX_ENTRIES && storage_next_entry(&resp, &offset, &entries[entry_count]))
+            entry_count++;
         if (resp.data1 == 0)
             break;
     }
 }
 static int navigate_to_path(const char *path) {
-    if (!path || path[0] != '/')
+    if (!path || path[0] != '/' || strlen(path) >= sizeof(cur_path))
         return 0;
     int depth = 0;
     uint32_t clusters[MAX_DEPTH] = {0};
-    char names[MAX_DEPTH][64] = {{0}};
+    char names[MAX_DEPTH][QK_NAME_SIZE] = {{0}};
     const char *p = path + 1;
     while (*p) {
-        char seg[64];
+        if (depth == MAX_DEPTH - 1)
+            return 0;
+        char seg[QK_NAME_SIZE];
         int si = 0;
-        while (*p && *p != '/' && si < 63)
+        while (*p && *p != '/' && si < QK_NAME_SIZE - 1)
             seg[si++] = *p++;
-        seg[si] = 0;
         if (*p && *p != '/')
             return 0;
+        seg[si] = 0;
         while (*p == '/')
             p++;
         if (si == 0)
@@ -374,40 +340,22 @@ static int navigate_to_path(const char *path) {
                     stash_buf[stash_count++] = resp;
                 continue;
             }
-            char *rp = (char *)resp.payload;
-            while (*rp && !found) {
-                int is_d = (*rp == '1');
-                while (*rp && *rp != '|')
-                    rp++;
-                if (*rp == '|')
-                    rp++;
-                int cl = 0;
-                while (*rp >= '0' && *rp <= '9') {
-                    cl = cl * 10 + (*rp - '0');
-                    rp++;
-                }
-                if (*rp == '|')
-                    rp++;
-                char nm[64];
-                int ni = 0;
-                while (*rp && *rp != '\n' && ni < 63)
-                    nm[ni++] = *rp++;
-                nm[ni] = 0;
-                if (*rp == '\n')
-                    rp++;
-                if (is_d && ni > 0 && ((resp.data3 & DIR_CASE_SENSITIVE)
-                                           ? !strcmp(seg, nm) : str_eq_ci(seg, nm))) {
+            size_t offset = 0;
+            storage_entry_t e;
+            while (!found && storage_next_entry(&resp, &offset, &e)) {
+                if (e.is_dir && ((resp.data3 & DIR_CASE_SENSITIVE)
+                                     ? !strcmp(seg, e.name) : str_eq_ci(seg, e.name))) {
                     found = 1;
-                    fc = (uint32_t)cl;
+                    fc = e.cluster;
+                    strcpy(names[depth + 1], e.name);
                 }
             }
             if (resp.data1 == 0)
                 break;
         }
-        if (!found || depth == MAX_DEPTH - 1)
+        if (!found)
             return 0;
         clusters[++depth] = fc;
-        memcpy(names[depth], seg, si);
     }
     dir_depth = forward_depth = depth;
     cur_cluster = clusters[depth];
@@ -455,7 +403,7 @@ static void build_search_cache(void) {
     search_cache_count = 0;
 
     static uint32_t q_cls[64];
-    static char q_path[64][96];
+    static char q_path[64][QK_PATH_SIZE];
     int qh = 0, qt = 0;
     q_cls[0] = 0;
     q_path[0][0] = '/';
@@ -464,9 +412,8 @@ static void build_search_cache(void) {
 
     while (qh != qt && search_cache_count < MAX_ENTRIES) {
         uint32_t cls = q_cls[qh];
-        char dir_path[96];
-        strncpy(dir_path, q_path[qh], 95);
-        dir_path[95] = 0;
+        char dir_path[QK_PATH_SIZE];
+        strcpy(dir_path, q_path[qh]);
         qh = (qh + 1) % 64;
 
         message_t req;
@@ -486,31 +433,10 @@ static void build_search_cache(void) {
                     stash_buf[stash_count++] = resp;
                 continue;
             }
-            char *ptr = (char *)resp.payload;
-            while (*ptr && search_cache_count < MAX_ENTRIES) {
-                fm_entry_t e;
-                e.is_dir = (*ptr == '1') ? 1 : 0;
-                while (*ptr && *ptr != '|')
-                    ptr++;
-                if (*ptr == '|')
-                    ptr++;
-                int cl = 0;
-                while (*ptr >= '0' && *ptr <= '9') {
-                    cl = cl * 10 + (*ptr - '0');
-                    ptr++;
-                }
-                e.cluster = (uint32_t)cl;
-                if (*ptr == '|')
-                    ptr++;
-                int ni = 0;
-                while (*ptr && *ptr != '\n' && ni < 63)
-                    e.name[ni++] = *ptr++;
-                e.name[ni] = 0;
-                if (*ptr == '\n')
-                    ptr++;
-                if (ni == 0 || (e.name[0] == '.' && (ni == 1 || (ni == 2 && e.name[1] == '.'))))
-                    continue;
-
+            size_t offset = 0;
+            fm_entry_t e;
+            while (search_cache_count < MAX_ENTRIES && storage_next_entry(&resp, &offset, &e)) {
+                int ni = strlen(e.name);
                 int length = strlen(dir_path);
                 if (length + (length > 1) + ni >= (int)sizeof(dir_path))
                     continue;
@@ -793,6 +719,18 @@ static Breadcrumb breadcrumb_at(int depth) {
     if (!depth)
         return (Breadcrumb){disk_labels[fm_disk_idx], ICON_HARD_DRIVE};
     const char *name = dir_names[depth];
+    if (!fm_disk_idx && !strcmp(dir_names[1], "home")) {
+        if (depth == 1)
+            return (Breadcrumb){name, ICON_USERS};
+        if (depth == 2)
+            return (Breadcrumb){name, ICON_USER};
+        if (depth == 3 && !strcmp(dir_names[2], "default")) {
+            if (!strcmp(name, "Desktop")) return (Breadcrumb){name, ICON_MONITOR};
+            if (!strcmp(name, "Documents")) return (Breadcrumb){name, ICON_DOCUMENTS};
+            if (!strcmp(name, "Downloads")) return (Breadcrumb){name, ICON_DOWNLOAD};
+            if (!strcmp(name, "Pictures")) return (Breadcrumb){name, ICON_PICTURES};
+        }
+    }
     if (!fm_disk_idx && str_eq_ci(dir_names[1], "USR")) {
         if (depth == 1)
             return (Breadcrumb){"users", ICON_USERS};
@@ -955,7 +893,8 @@ static EntryStyle entry_style(const fm_entry_t *entry) {
         return (EntryStyle){"Application", ICON_TERMINAL};
     if (str_ends_ext(name, "BIN"))
         return (EntryStyle){"Binary", ICON_BINARY};
-    if (str_ends_ext(name, "BMP") || str_ends_ext(name, "PNG") || str_ends_ext(name, "JPG"))
+    if (str_ends_ext(name, "BMP") || str_ends_ext(name, "PNG") || str_ends_ext(name, "JPG") ||
+        str_ends_ext(name, "JPEG"))
         return (EntryStyle){"Image", ICON_IMAGE};
     if (str_ends_ext(name, "TTF"))
         return (EntryStyle){"Font", ICON_FILE_TEXT};
@@ -1195,24 +1134,11 @@ static void open_with(const char *app_elf, const char *file_path) {
 }
 
 static int open_associated(const char *filename, const char *file_path) {
-    const char *base = filename;
-    for (const char *p = filename; *p; ++p)
-        if (*p == '/') base = p + 1;
-    const char *dot = 0;
-    for (const char *p = base; *p; ++p)
-        if (*p == '.') dot = p;
+    const char *dot = strrchr(filename, '.');
     if (!dot || !dot[1])
         return 0;
-    char extension[8];
-    uint32_t n = 0;
-    for (const char *p = dot + 1; *p && n < sizeof(extension) - 1; ++p) {
-        char c = *p;
-        if (c >= 'a' && c <= 'z') c -= 32;
-        extension[n++] = c;
-    }
-    extension[n] = 0;
-    char app_path[96];
-    if (app_registry_resolve(storage_pid, "OPEN", extension, app_path, sizeof(app_path)) != 0)
+    char app_path[QK_PATH_SIZE];
+    if (app_registry_resolve(storage_pid, "OPEN", dot + 1, app_path, sizeof(app_path)) != 0)
         return 0;
     open_with(app_path, file_path);
     return 1;
@@ -1255,7 +1181,7 @@ static void launch_entry(int idx) {
     fm_entry_t *e = &entries[idx];
 
     if (picker_mode == 1 && !e->is_dir) {
-        char fp[128];
+        char fp[QK_PATH_SIZE];
         if (search_active)
             search_path(fp, matches[idx]);
         else
@@ -1266,8 +1192,7 @@ static void launch_entry(int idx) {
     if (picker_mode == 2 && !e->is_dir) {
         if (search_active && !navigate_to_path(matches[idx]->location))
             return;
-        strncpy(picker_filename, e->name, 63);
-        picker_filename[63] = 0;
+        strcpy(picker_filename, e->name);
         picker_fn_len = strlen(picker_filename);
         pfn_cursor = picker_fn_len;
         pfn_sel_start = pfn_sel_end = -1;
@@ -1285,7 +1210,7 @@ static void launch_entry(int idx) {
         return;
 
     if (search_active) {
-        char fp[96];
+        char fp[QK_PATH_SIZE];
         search_path(fp, matches[idx]);
         if (e->is_dir) {
             if (navigate_to_path(fp)) {
@@ -1305,7 +1230,7 @@ static void launch_entry(int idx) {
         return;
     }
     if (e->is_dir) {
-        if (dir_depth < MAX_DEPTH - 1 && strlen(cur_path) + strlen(e->name) + 1 <= 126) {
+        if (dir_depth < MAX_DEPTH - 1 && strlen(cur_path) + strlen(e->name) + 1 < QK_PATH_SIZE) {
             dir_depth++;
             forward_depth = dir_depth;
             dir_stack[dir_depth] = e->cluster;
@@ -1317,7 +1242,7 @@ static void launch_entry(int idx) {
         render();
         return;
     }
-    char full_path[128];
+    char full_path[QK_PATH_SIZE];
     build_file_path(full_path, sizeof(full_path), e->name);
     if (!full_path[0]) return;
     if (open_associated(e->name, full_path))
@@ -1335,9 +1260,8 @@ int main(void) {
     if (comp_pid < 0 || storage_pid < 0)
         return 1;
     init_disk_sidebar();
-
-    regular.face = font_face_load("/SYS/DAT/PLEX.TTF");
-    heading.face = font_face_load("/SYS/DAT/PLEXMED.TTF");
+    regular.face = font_face_load("/system/data/IBMPlexMono-Regular.ttf");
+    heading.face = font_face_load("/system/data/IBMPlexMono-Medium.ttf");
     caption.face = regular.face;
     icon_font_load_from_disk(ICON_FONT_PATH);
     {
@@ -1354,11 +1278,16 @@ int main(void) {
             if (probe.type == MSG_PICKER_OPEN) {
                 requester_pid = probe.sender_pid;
                 picker_mode = (probe.data1 == 1) ? 2 : 1;
-                if (probe.payload[0])
-                    strncpy(picker_filename, (char *)probe.payload, 63);
-                else
-                    strncpy(picker_filename, "UNTITLED.TXT", 63);
-                picker_filename[63] = 0;
+                const char *initial = (char *)probe.payload;
+                if (memchr(initial, 0, sizeof(probe.payload))) {
+                    const char *slash = strrchr(initial, '/');
+                    if (slash)
+                        initial = slash + 1;
+                    if (strlen(initial) < sizeof(picker_filename))
+                        strcpy(picker_filename, initial);
+                }
+                if (!picker_filename[0])
+                    strcpy(picker_filename, "untitled.txt");
                 picker_fn_len = strlen(picker_filename);
                 pfn_cursor = picker_fn_len;
                 if (picker_mode == 2)
@@ -1366,8 +1295,8 @@ int main(void) {
                 break;
             }
             if (probe.type == MSG_FILEMGR_NAVIGATE && probe.payload[0]) {
-                strncpy(initial_nav_path, (char *)probe.payload, 95);
-                initial_nav_path[95] = 0;
+                if (memchr(probe.payload, 0, sizeof(initial_nav_path)))
+                    strcpy(initial_nav_path, (char *)probe.payload);
                 break;
             }
             if (stash_count < STASH_SIZE)
@@ -1384,14 +1313,20 @@ int main(void) {
     gfx = (uint32_t *)qk_win_map_buffer(comp_pid, win_id, &gfx_w, &gfx_h);
     if (!gfx) return 1;
     qk_set_proc_name(-1, "filemgr");
-    dir_depth = forward_depth = 0;
-    dir_stack[0] = 0;
-    cur_cluster = 0;
-    rebuild_path();
+    bool legacy_layout = !navigate_to_path("/home/default") && navigate_to_path("/USR/DEFAULT");
+    if (legacy_layout) {
+        sb[1].path = "/USR/DEFAULT/DOWNLOAD";
+        sb[2].path = "/USR/DEFAULT/DOCS";
+        sb[3].path = "/USR/DEFAULT/PICTURES";
+        sb[4].path = "/PRG";
+    }
+
+    if (picker_mode || initial_nav_path[0])
+        navigate_to_path("/");
     if (initial_nav_path[0])
         navigate_to_path(initial_nav_path);
-    else if (!picker_mode && !navigate_to_path(DOCUMENTS_PATH))
-        navigate_to_path("/USR/DEFAULT");
+    else if (!picker_mode && !navigate_to_path(sb[2].path))
+        navigate_to_path(legacy_layout ? "/USR/DEFAULT" : "/home/default");
     load_dir();
     render();
     while (1) {
@@ -1478,14 +1413,13 @@ int main(void) {
                                 drag_active = 1;
 
                                 if (!entries[mouse_held_idx].is_dir) {
-                                    uint8_t dpayload[4 + 4 + 64];
+                                    uint8_t dpayload[4 + 4 + QK_NAME_SIZE];
                                     uint32_t d = (uint32_t)fm_disk_idx;
                                     uint32_t c = entry_parent(mouse_held_idx);
                                     memcpy(dpayload, &d, 4);
                                     memcpy(dpayload + 4, &c, 4);
                                     const char *fn = entries[mouse_held_idx].name;
                                     int fnl = strlen(fn);
-                                    if (fnl > 63) fnl = 63;
                                     memcpy(dpayload + 8, fn, fnl);
                                     dpayload[8 + fnl] = 0;
                                     drag_start(1, dpayload, 8 + fnl + 1);
@@ -1575,7 +1509,7 @@ int main(void) {
                             if (search_active || picker_mode == 1) {
                                 launch_entry(selected);
                             } else if (picker_mode == 2 && picker_filename[0]) {
-                                char fp[128];
+                                char fp[QK_PATH_SIZE];
                                 build_file_path(fp, sizeof(fp), picker_filename);
                                 picker_send_result(fp);
                             }
@@ -1651,7 +1585,7 @@ int main(void) {
                             needs_render = 1;
                         } else if (sc == KEY_ENTER) {
                             if (picker_filename[0]) {
-                                char fp[128];
+                                char fp[QK_PATH_SIZE];
                                 build_file_path(fp, sizeof(fp), picker_filename);
                                 picker_send_result(fp);
                             }
@@ -1687,7 +1621,7 @@ int main(void) {
                                     pfn_cursor = ps0;
                                     pfn_sel_start = pfn_sel_end = -1;
                                 }
-                                if (picker_fn_len < 63) {
+                                if (picker_fn_len < QK_NAME_SIZE - 1) {
                                     memmove(picker_filename + pfn_cursor + 1,
                                             picker_filename + pfn_cursor,
                                             picker_fn_len - pfn_cursor + 1);
@@ -1715,7 +1649,7 @@ int main(void) {
                             }
                         } else {
                             char ch = qk_key_to_char(sc, msg.data2);
-                            if (ch && edit_len < 126) {
+                            if (ch && edit_len < QK_PATH_SIZE - 1) {
                                 edit_buf[edit_len++] = ch;
                                 edit_buf[edit_len] = 0;
                                 needs_render = 1;
@@ -1740,7 +1674,7 @@ int main(void) {
                             }
                         } else {
                             char ch = qk_key_to_char(sc, msg.data2);
-                            if (ch && search_len < 63) {
+                            if (ch && search_len < QK_NAME_SIZE - 1) {
                                 search_buf[search_len++] = ch;
                                 search_buf[search_len] = 0;
                                 do_global_search();
@@ -1824,7 +1758,7 @@ int main(void) {
                 memcpy(&src_cluster2, msg.payload + 4, 4);
                 const char *drop_fn = (const char *)(msg.payload + 8);
                 int drop_src_pid = (int)msg.data3;
-                if (drop_fn[0]) {
+                if (drop_fn[0] && memchr(drop_fn, 0, QK_NAME_SIZE)) {
                     bool same_disk = (int)src_disk == fm_disk_idx;
                     if (same_disk) {
 
@@ -1834,7 +1768,6 @@ int main(void) {
                         mv.data1 = src_disk;
                         mv.data2 = src_cluster2;
                         int fnl = strlen(drop_fn);
-                        if (fnl > 63) fnl = 63;
                         memcpy(mv.payload, drop_fn, fnl);
                         mv.payload[fnl] = 0;
                         int dpl = strlen(cur_path);

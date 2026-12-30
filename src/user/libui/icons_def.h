@@ -1,7 +1,7 @@
 #ifndef ICONS_DEF_H
 #define ICONS_DEF_H
 
-#define ICON_FONT_PATH "/SYS/DAT/ICONS.TTF"
+#define ICON_FONT_PATH "/system/data/MaterialSymbolsSharp.ttf"
 
 #define ICON_CLOSE 0xE5CD
 #define ICON_UP 0xE5CE

@@ -39,14 +39,14 @@ static FontStyle focused_font = {.size = PANEL_FONT_SIZE};
 
 typedef struct {
     const char *label;
-    const char *path;
+    const char *path, *legacy_path;
     int pending_pid;
     int owners[DESKTOP_WINDOW_LIMIT];
 } Launcher;
 
 static Launcher launchers[] = {
-    {.label = "Files", .path = "/BIN/FILEMGR.ELF", .pending_pid = -1},
-    {.label = "Paint", .path = "/BIN/PAINT.ELF", .pending_pid = -1},
+    {.label = "Files", .path = "/apps/filemgr.elf", .legacy_path = "/BIN/FILEMGR.ELF", .pending_pid = -1},
+    {.label = "Paint", .path = "/apps/paint.elf", .legacy_path = "/BIN/PAINT.ELF", .pending_pid = -1},
 };
 
 #define LAUNCHER_COUNT (sizeof(launchers) / sizeof(launchers[0]))
@@ -112,7 +112,9 @@ static float cubic_sample(float a, float b, float c, float d, float t) {
 
 static void draw_wallpaper(gfx_context_t *root, int storage) {
     uint32_t size;
-    stbi_uc *file = storage_read_file(storage, "/SYS/DAT/BG.PNG", &size);
+    stbi_uc *file = storage_read_file(storage, "/system/data/wallpaper.png", &size);
+    if (!file)
+        file = storage_read_file(storage, "/SYS/DAT/BG.PNG", &size);
     if (!file)
         return;
     int width, height;
@@ -407,6 +409,8 @@ static void press_panel(const Event *event, int display, int storage) {
             for (uint32_t slot = 0; slot < DESKTOP_WINDOW_LIMIT; ++slot) {
                 if (!app->owners[slot]) {
                     int pid = storage_spawn(storage, app->path);
+                    if (pid < 0)
+                        pid = storage_spawn(storage, app->legacy_path);
                     if (pid > 0) {
                         app->pending_pid = pid;
                         app->owners[slot] = pid;
@@ -453,9 +457,9 @@ int main(void) {
     gfx_context_t panel = {panel_pixels, screen.width, DESKTOP_PANEL_HEIGHT, screen.width * 4};
     gfx_rect_fill(&root, 0, 0, width, screen.height, DESKTOP_COLOR);
     draw_wallpaper(&root, storage);
-    font_atlas_load_from_disk("/SYS/DAT/PLEX.TTF");
-    status_font.face = font_face_load("/SYS/DAT/PLEXMED.TTF");
-    focused_font.face = font_face_load("/SYS/DAT/PLEXBOLD.TTF");
+    font_atlas_load_from_disk("/system/data/IBMPlexMono-Regular.ttf");
+    status_font.face = font_face_load("/system/data/IBMPlexMono-Medium.ttf");
+    focused_font.face = font_face_load("/system/data/IBMPlexMono-Bold.ttf");
     PanelStatus status;
     read_status(&status);
     read_windows(display);

@@ -371,7 +371,7 @@ int main(void) {
     if (win_id < 0)
         return 1;
 
-    terminal_font.face = font_face_load("/SYS/DAT/JETBRAI.TTF");
+    terminal_font.face = font_face_load("/system/data/JetBrainsMono-Regular.ttf");
     if (!terminal_font.face)
         return 1;
 

@@ -3,7 +3,7 @@ Third-party visual assets
 
 IBM Plex Mono Regular, Medium and Bold, version 2.3
 Copyright 2017 IBM Corp. All rights reserved.
-Licensed under the SIL Open Font License 1.1; see PLEX-OFL.TXT.
+Licensed under the SIL Open Font License 1.1; see IBM-Plex-OFL.txt.
 Source: https://github.com/google/fonts/tree/main/ofl/ibmplexmono
 Regular SHA-256: 6a3412f058c7d8dfd9170c41e85ade48e5156ecb89356110ca57a0a27734af46
 Medium SHA-256: a9b4c49bb299e05b5f6c481e7fb5e78943d2793249a0c8874ab574a2d1ea6755
@@ -11,13 +11,13 @@ Bold SHA-256: ac27abd6450a64dd94467580a02fe6235156d5b92f2926ebbc8e7489df64e0be
 
 JetBrains Mono Regular, version 2.305
 Copyright 2020 The JetBrains Mono Project Authors.
-Licensed under the SIL Open Font License 1.1; see JET-OFL.TXT.
+Licensed under the SIL Open Font License 1.1; see JetBrains-Mono-OFL.txt.
 Source: https://github.com/JetBrains/JetBrainsMono
 SHA-256: e6fd0d7e91550b3ed2b735d4312474362c4716edc4fc0577a0f61ed782d5aed1
 
 Material Symbols Sharp Light, version 2.989
 Copyright 2026 Google LLC. All Rights Reserved.
-Licensed under the Apache License, Version 2.0. See ICONS.TXT.
+Licensed under the Apache License, Version 2.0. See Material-Symbols-Apache-2.0.txt.
 Source: https://github.com/google/material-design-icons
 The desktop uses a Google Fonts subset of 33 symbols, including the
 pointer. Weight 300, optical size 24, fill 0, grade 0.

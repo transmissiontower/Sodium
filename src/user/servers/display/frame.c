@@ -11,7 +11,7 @@ static FontStyle title_style;
 void frame_init(void) {
     outer_mask = corner_mask_texture(RADIUS);
     inner_mask = corner_mask_texture(RADIUS - 1);
-    title_style = (FontStyle){font_face_load("/SYS/DAT/PLEX.TTF"), 14};
+    title_style = (FontStyle){font_face_load("/system/data/IBMPlexMono-Regular.ttf"), 14};
     icon_font_load_from_disk(ICON_FONT_PATH);
 }
 

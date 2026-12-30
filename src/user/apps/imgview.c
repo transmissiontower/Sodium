@@ -40,26 +40,16 @@ static int char_lower(int c) {
 }
 typedef enum { FMT_BMP, FMT_PNG, FMT_JPEG, FMT_GIF, FMT_UNKNOWN } img_fmt_t;
 static img_fmt_t detect_format(const char *path) {
-    const char *dot = 0;
-    for (const char *p = path; *p; p++)
-        if (*p == '.')
-            dot = p;
-    if (!dot)
+    const char *dot = strrchr(path, '.');
+    if (!dot || strlen(dot + 1) > 4)
         return FMT_UNKNOWN;
-    const char *ext = dot + 1;
     char low[5] = {0};
-    for (int i = 0; i < 4 && ext[i]; i++)
-        low[i] = (char)char_lower((unsigned char)ext[i]);
-    if (low[0] == 'b' && low[1] == 'm' && low[2] == 'p')
-        return FMT_BMP;
-    if (low[0] == 'p' && low[1] == 'n' && low[2] == 'g')
-        return FMT_PNG;
-    if (low[0] == 'j' && low[1] == 'p' && low[2] == 'g')
-        return FMT_JPEG;
-    if (low[0] == 'j' && low[1] == 'p' && low[2] == 'e' && low[3] == 'g')
-        return FMT_JPEG;
-    if (low[0] == 'g' && low[1] == 'i' && low[2] == 'f')
-        return FMT_GIF;
+    for (int i = 0; dot[i + 1]; i++)
+        low[i] = char_lower(dot[i + 1]);
+    if (!strcmp(low, "bmp")) return FMT_BMP;
+    if (!strcmp(low, "png")) return FMT_PNG;
+    if (!strcmp(low, "jpg") || !strcmp(low, "jpeg")) return FMT_JPEG;
+    if (!strcmp(low, "gif")) return FMT_GIF;
     return FMT_UNKNOWN;
 }
 static void decode_bmp_to_buf(uint32_t *gfx_buf, int buf_w, int buf_h, void *bmp_data,
@@ -134,7 +124,7 @@ static void win_print_at(int x, int y, uint32_t color, const char *s) {
 }
 int main(void) {
     qk_set_proc_name(-1, "imgview");
-    static char file_path[128];
+    static char file_path[QK_PATH_SIZE];
     file_path[0] = '\0';
     int retries = 0;
     while ((comp_pid = qk_get_server_pid(QK_SERVER_COMPOSITOR)) < 0 ||
@@ -146,7 +136,7 @@ int main(void) {
     {
         message_t probe;
         while (qk_ipc_recv_nb(&probe) == 0) {
-            if (probe.type == MSG_FILE_OPEN && probe.payload[0] != '\0') {
+            if (probe.type == MSG_FILE_OPEN && memchr(probe.payload, 0, sizeof(file_path)) && probe.payload[0] != '\0') {
                 strncpy(file_path, (char *)probe.payload, sizeof(file_path) - 1);
                 file_path[sizeof(file_path) - 1] = '\0';
                 file_disk = (int)probe.data3;

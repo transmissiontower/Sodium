@@ -31,6 +31,11 @@ static int read_inode(const ext2_volume_t *fs, uint32_t ino, ext2_inode_t *out) 
     out->size = u32(p + 4);
     if (u32(p + 20) || !u16(p + 26) || (out->mode == REGULAR && u32(p + 108)))
         return -1; // Deleted inode or file larger than the IPC size field.
+    uint32_t xattr_sectors = u32(p + 104) ? fs->block_size / SECTOR : 0;
+    out->inline_link = out->mode == SYMLINK && u32(p + 28) == xattr_sectors;
+    if (out->mode == SYMLINK && !out->inline_link &&
+        u32(p + 28) != xattr_sectors + fs->block_size / SECTOR)
+        return -1;
     memcpy(out->blocks, p + 40, sizeof(out->blocks));
     return 0;
 }
@@ -133,13 +138,41 @@ uint8_t *ext2_read(const ext2_volume_t *fs, const ext2_inode_t *file) {
     return data;
 }
 
-int ext2_list(const ext2_volume_t *fs, uint32_t dir, ext2_emit_t emit, void *ctx) {
+static int link_target(const ext2_volume_t *fs, const ext2_inode_t *inode, char *out, size_t size) {
+    if (inode->mode != SYMLINK || !inode->size || inode->size >= size || inode->size >= fs->block_size)
+        return -1;
+    if (inode->inline_link) {
+        if (inode->size >= sizeof(inode->blocks))
+            return -1;
+        memcpy(out, inode->blocks, inode->size);
+    } else {
+        uint8_t buf[MAX_BLOCK];
+        if (read_data(fs, inode, 0, buf))
+            return -1;
+        memcpy(out, buf, inode->size);
+    }
+    out[inode->size] = 0;
+    return memchr(out, 0, inode->size) ? -1 : 0;
+}
+
+static int resolve(const ext2_volume_t *fs, uint32_t dir, const char *path, uint32_t *ino,
+                   ext2_inode_t *inode, uint32_t *budget);
+
+// Lookup needs the actual directory record. Only listings follow directory
+// links for navigation and hide entries the IPC name field cannot represent.
+static int walk(const ext2_volume_t *fs, uint32_t dir, const char *key, size_t len,
+                uint32_t *found, ext2_emit_t emit, void *ctx, uint32_t *budget) {
     ext2_inode_t inode;
     if (read_inode(fs, dir, &inode) || inode.mode != DIRECTORY || !inode.size ||
-        inode.size % fs->block_size || inode.size > 4 * 1024 * 1024)
+        inode.size % fs->block_size || inode.size > MAX_DIR_BYTES)
         return -1;
     uint8_t buf[MAX_BLOCK];
     for (uint32_t i = 0; i < inode.size / fs->block_size; i++) {
+        if (key && budget) {
+            if (!*budget)
+                return -1;
+            --*budget;
+        }
         if (read_data(fs, &inode, i, buf))
             return -1;
         for (uint32_t off = 0; off < fs->block_size;) {
@@ -147,79 +180,132 @@ int ext2_list(const ext2_volume_t *fs, uint32_t dir, ext2_emit_t emit, void *ctx
             int rec = dir_record(fs, p, fs->block_size - off);
             if (rec < 0)
                 return -1;
-            uint32_t ino = u32(p), len = p[6];
             off += rec;
-            if (!ino || !visible_name(p + 8, len))
+            uint32_t ino = u32(p);
+            if (!ino)
                 continue;
-            unsigned type = fs->filetype ? p[7] : 0;
+            if (key) {
+                if (p[6] == len && !memcmp(p + 8, key, len)) {
+                    *found = ino;
+                    return 0;
+                }
+                continue;
+            }
+            if (!visible_name(p + 8, p[6]))
+                continue;
+            char name[256];
+            memcpy(name, p + 8, p[6]);
+            name[p[6]] = 0;
+            uint8_t type = fs->filetype ? p[7] : 0;
+            ext2_inode_t child;
             if (!type) {
-                ext2_inode_t child;
                 if (read_inode(fs, ino, &child))
                     return -1;
-                type = child.mode == DIRECTORY ? 2 : child.mode == REGULAR ? 1 : 0;
+                type = child.mode == DIRECTORY ? 2 : child.mode == REGULAR ? 1 :
+                       child.mode == SYMLINK ? 7 : 0;
             }
-            if (type != 1 && type != 2)
+            if (type == 7) {
+                uint32_t target;
+                if (*budget && (!p[7] || !read_inode(fs, ino, &child)) &&
+                    !resolve(fs, dir, NULL, &target, &child, budget) && child.mode == DIRECTORY) {
+                    ino = target;
+                    type = 2;
+                }
+            } else if (type != 1 && type != 2) {
                 continue;
-            char name[64];
-            memcpy(name, p + 8, len);
-            name[len] = 0;
+            }
             int status = emit(ctx, type == 2, ino, name);
             if (status)
                 return status;
         }
     }
-    return 0;
+    return key ? -1 : 0;
 }
 
-typedef struct {
-    const char *name;
-    size_t len;
+int ext2_list(const ext2_volume_t *fs, uint32_t dir, ext2_emit_t emit, void *ctx) {
+    // Share one extra directory scan across link previews. Remaining links
+    // still appear as files and explicit lookup can follow them normally.
+    uint32_t budget = MAX_DIR_BYTES / fs->block_size;
+    return walk(fs, dir, NULL, 0, NULL, emit, ctx, &budget);
+}
+
+int ext2_readlink(const ext2_volume_t *fs, uint32_t dir, const char *name, char *out, size_t size) {
     uint32_t ino;
-} lookup_t;
-
-static int match_name(void *ctx, bool directory, uint32_t ino, const char *name) {
-    (void)directory;
-    lookup_t *lookup = ctx;
-    if (strlen(name) != lookup->len || memcmp(name, lookup->name, lookup->len))
-        return 0;
-    lookup->ino = ino;
-    return 1;
+    ext2_inode_t inode;
+    if (walk(fs, dir, name, strlen(name), &ino, NULL, NULL, NULL) || read_inode(fs, ino, &inode))
+        return -1;
+    return link_target(fs, &inode, out, size);
 }
 
-static int resolve(const ext2_volume_t *fs, uint32_t dir, const char *path, uint32_t *ino) {
-    if (*path == '/')
-        dir = EXT2_ROOT;
-    while (*path == '/')
-        path++;
-    for (unsigned depth = 0; *path; depth++) {
-        if (depth == 64)
+static int resolve(const ext2_volume_t *fs, uint32_t dir, const char *path, uint32_t *ino,
+                   ext2_inode_t *inode, uint32_t *budget) {
+    char pending[MAX_BLOCK];
+    unsigned links = 0;
+    if (path) {
+        size_t len = strlen(path);
+        if (!dir || !len || len >= sizeof(pending))
             return -1;
-        const char *end = strchr(path, '/');
-        lookup_t lookup = {.name = path, .len = end ? (size_t)(end - path) : strlen(path)};
-        if (ext2_list(fs, dir, match_name, &lookup) != 1)
+        memcpy(pending, path, len + 1);
+    } else {
+        // A listing already has the symlink inode. Start at its target.
+        if (link_target(fs, inode, pending, sizeof(pending)))
             return -1;
-        dir = lookup.ino;
-        if (!end)
-            break;
-        path = end;
-        while (*path == '/')
-            path++;
+        links = 1;
     }
-    *ino = dir;
-    return 0;
+    char *part = pending;
+    for (unsigned depth = 0; depth < 256; ++depth) {
+        if (*part == '/')
+            dir = EXT2_ROOT;
+        while (*part == '/')
+            part++;
+        if (!*part) {
+            *ino = dir;
+            return !read_inode(fs, dir, inode) && inode->mode == DIRECTORY ? 0 : -1;
+        }
+        char *end = part;
+        while (*end && *end != '/')
+            end++;
+        if (end - part > 255 || walk(fs, dir, part, end - part, ino, NULL, NULL, budget) ||
+            read_inode(fs, *ino, inode))
+            return -1;
+        if (inode->mode == SYMLINK) {
+            // Keep the containing directory for relative targets. An absolute
+            // target restarts at this volume's root, never on another disk.
+            size_t suffix = strlen(end);
+            if (++links > LINK_LIMIT || inode->size >= sizeof(pending) - suffix)
+                return -1;
+            memmove(pending + inode->size, end, suffix + 1);
+            char separator = pending[inode->size];
+            if (link_target(fs, inode, pending, sizeof(pending)))
+                return -1;
+            pending[inode->size] = separator;
+            part = pending;
+            continue;
+        }
+        if (!*end)
+            return 0;
+        if (inode->mode != DIRECTORY)
+            return -1;
+        dir = *ino;
+        part = end;
+        while (*part == '/')
+            part++;
+    }
+    return -1;
+}
+
+int ext2_lookup(const ext2_volume_t *fs, uint32_t dir, const char *path, uint32_t *ino,
+                ext2_inode_t *inode) {
+    return resolve(fs, dir, path, ino, inode, NULL);
 }
 
 int ext2_open(const ext2_volume_t *fs, uint32_t dir, const char *path, ext2_inode_t *file) {
     uint32_t ino;
-    size_t len = strlen(path);
-    if (!len || path[len - 1] == '/' || resolve(fs, dir, path, &ino))
-        return -1;
-    return read_inode(fs, ino, file) == 0 && file->mode == REGULAR ? 0 : -1;
+    return !ext2_lookup(fs, dir, path, &ino, file) && file->mode == REGULAR ? 0 : -1;
 }
 
 int ext2_resolve_dir(const ext2_volume_t *fs, const char *path, uint32_t *ino) {
     ext2_inode_t dir;
-    if (*path != '/' || resolve(fs, EXT2_ROOT, path, ino))
-        return -1;
-    return read_inode(fs, *ino, &dir) == 0 && dir.mode == DIRECTORY ? 0 : -1;
+    return *path == '/' && !ext2_lookup(fs, EXT2_ROOT, path, ino, &dir) &&
+           dir.mode == DIRECTORY ? 0 : -1;
 }

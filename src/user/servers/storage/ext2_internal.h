@@ -7,8 +7,11 @@
 #define SECTOR 512u
 #define MAX_BLOCK 4096u
 #define TYPE_MASK 0xf000u
-#define DIRECTORY 0x4000u
+#define DIRECTORY EXT2_DIRECTORY
 #define REGULAR 0x8000u
+#define SYMLINK 0xa000u
+#define MAX_DIR_BYTES (4u * 1024 * 1024)
+#define LINK_LIMIT 40u
 #define FEATURE_FILETYPE 0x02u
 
 // Mount checks the entire filesystem fits the partition and 32-bit disk ABI.
@@ -29,9 +32,9 @@ static inline uint32_t u32(const uint8_t *p) {
     return v;
 }
 
-// MSG_DIR_REPLY contains newline-separated entries with 64-byte name buffers.
+// MSG_DIR_REPLY contains newline-separated entries with printable names.
 static inline bool visible_name(const uint8_t *name, uint32_t len) {
-    if (!len || len > 63 || (name[0] == '.' && (len == 1 || (len == 2 && name[1] == '.'))))
+    if (!len || len > 255 || (name[0] == '.' && (len == 1 || (len == 2 && name[1] == '.'))))
         return false;
     for (uint32_t i = 0; i < len; i++)
         if (name[i] < 32 || name[i] == '/' || name[i] == 127)

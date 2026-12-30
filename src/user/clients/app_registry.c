@@ -19,7 +19,12 @@ int app_registry_resolve(int storage_pid, const char *kind, const char *key, cha
     if (!kind || !key || !path || path_capacity < 6)
         return -1;
     uint32_t size = 0;
-    char *registry = storage_read_file(storage_pid, "/SYS/DAT/OPENWITH.CFG", &size);
+    const char *prefix = "/apps/";
+    char *registry = storage_read_file(storage_pid, "/system/data/open-with.cfg", &size);
+    if (!registry) {
+        prefix = "/PRG/";
+        registry = storage_read_file(storage_pid, "/SYS/DAT/OPENWITH.CFG", &size);
+    }
     if (!registry)
         return -1;
     registry[size] = 0;
@@ -39,9 +44,9 @@ int app_registry_resolve(int storage_pid, const char *kind, const char *key, cha
         char *binary = third;
         while (*binary && *binary != '|') binary++;
         *binary = 0;
-        if (folded_equal(first, kind) && folded_equal(second, key) && *third) {
-            static const char prefix[] = "/PRG/";
-            uint32_t prefix_len = sizeof(prefix) - 1;
+        if (folded_equal(first, kind) && folded_equal(second, key) && *third &&
+            !strchr(third, '/') && strcmp(third, ".") && strcmp(third, "..")) {
+            uint32_t prefix_len = (uint32_t)strlen(prefix);
             uint32_t name_len = (uint32_t)strlen(third);
             if (prefix_len + name_len + 1 <= path_capacity) {
                 memcpy(path, prefix, prefix_len);

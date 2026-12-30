@@ -68,7 +68,7 @@ typedef struct {
     uint32_t dir_cluster;
     uint32_t expected_size;
     uint32_t received_size;
-    char filename[64];
+    char filename[QK_NAME_SIZE];
     uint8_t *buffer;
 } save_session_t;
 static save_session_t save_session;
@@ -351,24 +351,48 @@ static uint8_t lfn_checksum(const char *short_name_11) {
     return sum;
 }
 
-static void lfn_extract_chars(const fat_lfn_entry_t *lfn, int seq_index, char *out_name,
-                              int max_len) {
-    int base = seq_index * 13;
-    const uint8_t *parts[] = {lfn->name1, lfn->name2, lfn->name3};
-    const int lens[] = {5, 6, 2};
-    int pos = base;
+// Keep partial, unsupported or malformed long names from aliasing a prefix.
+// A valid chain runs from LAST|n down to 1 and belongs to the next short name.
+#define FAT_LONG_NAME_MAX (4 * 13)
+typedef struct {
+    char text[FAT_LONG_NAME_MAX + 1];
+    uint8_t checksum, remaining;
+    bool active;
+} fat_long_name_t;
+
+static void lfn_part(fat_long_name_t *name, const fat_lfn_entry_t *part) {
+    unsigned seq = part->sequence & 0x3f;
+    if (part->sequence & 0x40)
+        *name = (fat_long_name_t){.active = true, .remaining = seq, .checksum = part->checksum};
+    if (!name->active || !seq || seq > 4 || seq != name->remaining ||
+        name->checksum != part->checksum || (part->sequence & 0x80)) {
+        name->active = false;
+        return;
+    }
+    name->remaining--;
+    const uint8_t *pieces[] = {part->name1, part->name2, part->name3};
+    const int lengths[] = {5, 6, 2};
+    unsigned pos = (seq - 1) * 13;
+    bool ended = false;
     for (int p = 0; p < 3; p++) {
-        for (int i = 0; i < lens[p]; i++) {
-            uint16_t ch = parts[p][i * 2] | (parts[p][i * 2 + 1] << 8);
-            if (pos < max_len - 1) {
-                if (ch == 0x0000 || ch == 0xFFFF)
-                    out_name[pos] = 0;
-                else
-                    out_name[pos] = (char)(ch & 0x7F);
+        for (int i = 0; i < lengths[p]; i++) {
+            uint16_t ch = pieces[p][2 * i] | (pieces[p][2 * i + 1] << 8);
+            if (!ch || ch == 0xffff) {
+                if (!(part->sequence & 0x40))
+                    name->active = false;
+                ended = true;
+            } else if (ended || ch < 32 || ch > 126 || ch == '/') {
+                name->active = false;
+            } else {
+                name->text[pos++] = (char)ch;
             }
-            pos++;
         }
     }
+}
+
+static bool lfn_complete(const fat_long_name_t *name, const fat_dir_entry_t *entry) {
+    return name->active && !name->remaining && name->text[0] &&
+           name->checksum == lfn_checksum((const char *)entry->filename);
 }
 
 static void lfn_build_entry(fat_lfn_entry_t *lfn, int seq_num, int is_last, const char *long_name,
@@ -402,25 +426,23 @@ static void lfn_build_entry(fat_lfn_entry_t *lfn, int seq_num, int is_last, cons
     }
 }
 
-static int needs_lfn(const char *name) {
-    int len = strlen(name);
-    int dot_pos = -1;
-    for (int i = 0; i < len; i++) {
-        if (name[i] == '.')
-            dot_pos = i;
-        if (name[i] >= 'a' && name[i] <= 'z')
-            return 1;
-        if (name[i] == ' ')
-            return 1;
-    }
-    int base_len = (dot_pos >= 0) ? dot_pos : len;
-    int ext_len = (dot_pos >= 0) ? len - dot_pos - 1 : 0;
-    if (base_len > 8 || ext_len > 3)
-        return 1;
-    return 0;
+static bool fits_short_name(const char *name) {
+    const char *dot = strchr(name, '.');
+    size_t base = dot ? (size_t)(dot - name) : strlen(name);
+    return base && base <= 8 && !strchr(name, ' ') &&
+           (!dot || (dot[1] && strlen(dot + 1) <= 3 && !strchr(dot + 1, '.')));
 }
 
-static void generate_short_name(const char *long_name, uint32_t dir_cluster, char *out_11) {
+static bool needs_lfn(const char *name) {
+    if (!fits_short_name(name))
+        return true;
+    for (; *name; name++)
+        if (*name >= 'a' && *name <= 'z')
+            return true;
+    return false;
+}
+
+static int generate_short_name(const char *long_name, uint32_t dir_cluster, char *out_11) {
     memset(out_11, ' ', 11);
     int len = strlen(long_name);
     int dot_pos = -1;
@@ -456,9 +478,13 @@ static void generate_short_name(const char *long_name, uint32_t dir_cluster, cha
         out_11[6] = '~';
         out_11[7] = '0' + n;
         fat_dir_entry_t tmp;
-        if (fat_find_entry_in_dir(dir_cluster, out_11, &tmp) != 0)
-            return;
+        int lookup = fat_find_entry_in_dir(dir_cluster, out_11, &tmp);
+        if (lookup == -1)
+            return 0;
+        if (lookup != 0)
+            return -1;
     }
+    return -1;
 }
 
 void to_fat_name(const char *src, char *dest) {
@@ -583,7 +609,7 @@ static int fat_find_entry_in_dir(uint32_t dir_cluster, const char *fat_name,
     if (scnt > DIR_BULK_MAX_SECTORS)
         scnt = DIR_BULK_MAX_SECTORS;
     if (virtio_read_sectors(lba, scnt, dir_bulk_buf) != 0)
-        return -1;
+        return -2;
     fat_dir_entry_t *e = (fat_dir_entry_t *)dir_bulk_buf;
     uint32_t total_entries = scnt * 16;
     for (uint32_t i = 0; i < total_entries; i++) {
@@ -605,9 +631,7 @@ static int fat_find_entry_lfn(uint32_t dir_cluster, const char *name, fat_dir_en
     if (is_fat32 && dir_cluster == 0)
         dir_cluster = root_cluster;
     int fat16_root = (!is_fat32 && dir_cluster == 0);
-    char lfn_buf[64];
-    int lfn_valid = 0;
-    memset(lfn_buf, 0, 64);
+    fat_long_name_t lfn = {0};
     uint32_t cur_cluster = dir_cluster;
     for (uint32_t remaining = data_cluster_count; remaining > 0; remaining--) {
         uint32_t lba = fat16_root ? root_dir_lba
@@ -625,25 +649,20 @@ static int fat_find_entry_lfn(uint32_t dir_cluster, const char *name, fat_dir_en
             if (fc == 0)
                 return -1;
             if (fc == 0xE5) {
-                lfn_valid = 0;
-                memset(lfn_buf, 0, 64);
+                lfn.active = false;
                 continue;
             }
             if ((e[i].attributes & 0x0F) == 0x0F) {
-                fat_lfn_entry_t *lfn = (fat_lfn_entry_t *)&e[i];
-                int seq = lfn->sequence & 0x3F;
-                if (lfn->sequence & 0x40) {
-                    memset(lfn_buf, 0, 64);
-                    lfn_valid = 1;
-                }
-                if (lfn_valid && seq >= 1 && seq <= 4)
-                    lfn_extract_chars(lfn, seq - 1, lfn_buf, 64);
+                lfn_part(&lfn, (const fat_lfn_entry_t *)&e[i]);
                 continue;
             }
-
-            if (lfn_valid && lfn_buf[0]) {
+            if (e[i].attributes & 0x08) {
+                lfn.active = false;
+                continue;
+            }
+            if (lfn_complete(&lfn, &e[i])) {
                 int match = 1;
-                const char *a = name, *b = lfn_buf;
+                const char *a = name, *b = lfn.text;
                 while (*a && *b) {
                     char ca = *a, cb = *b;
                     if (ca >= 'a' && ca <= 'z')
@@ -669,9 +688,10 @@ static int fat_find_entry_lfn(uint32_t dir_cluster, const char *name, fat_dir_en
                     return 0;
                 }
             }
-            lfn_valid = 0;
-            memset(lfn_buf, 0, 64);
+            lfn.active = false;
 
+            if (!fits_short_name(name))
+                continue;
             char fat_n[11];
             to_fat_name(name, fat_n);
             if (memcmp(e[i].filename, fat_n, 11) == 0) {
@@ -709,9 +729,9 @@ static int fat_resolve_path(const char *path, uint32_t *out_dir_cluster, const c
         const char *start = p;
         int si = 0;
         while (*p && *p != '/') {
-            if (si < 63)
-                seg[si++] = *p;
-            p++;
+            if (si == FAT_LONG_NAME_MAX)
+                return -1;
+            seg[si++] = *p++;
         }
         seg[si] = 0;
         if (*p == '/') {
@@ -843,35 +863,6 @@ static uint32_t dir_sector_count(uint32_t dir_cluster) {
         dir_cluster = root_cluster;
     return (!is_fat32 && dir_cluster == 0) ? root_sectors : fat.sectors_per_cluster;
 }
-static int fat_lookup_entry_with_location(uint32_t dir_cluster, const char *fat_name,
-                                          fat_dir_entry_t *out_entry, uint32_t *out_lba,
-                                          int *out_index) {
-    uint32_t lba = dir_first_lba(dir_cluster);
-    uint32_t scnt = dir_sector_count(dir_cluster);
-    if (scnt > DIR_BULK_MAX_SECTORS)
-        scnt = DIR_BULK_MAX_SECTORS;
-    if (virtio_read_sectors(lba, scnt, dir_bulk_buf) != 0)
-        return -1;
-    fat_dir_entry_t *entries = (fat_dir_entry_t *)dir_bulk_buf;
-    uint32_t total_entries = scnt * 16;
-    for (uint32_t i = 0; i < total_entries; i++) {
-        uint8_t first_char = (uint8_t)entries[i].filename[0];
-        if (first_char == 0)
-            return -1;
-        if (first_char == 0xE5)
-            continue;
-        if (memcmp(entries[i].filename, fat_name, 11) == 0) {
-            if (out_entry)
-                memcpy(out_entry, &entries[i], sizeof(fat_dir_entry_t));
-            if (out_lba)
-                *out_lba = lba + (i / 16);
-            if (out_index)
-                *out_index = (int)(i % 16);
-            return 0;
-        }
-    }
-    return -1;
-}
 static int fat_find_free_entry_slot(uint32_t dir_cluster, uint32_t *out_lba, int *out_index) {
     uint32_t lba = dir_first_lba(dir_cluster);
     uint32_t scnt = dir_sector_count(dir_cluster);
@@ -950,6 +941,11 @@ static int fat_save_file_to_dir(uint32_t dir_cluster, const char *filename, cons
         return -1;
 
     int name_len = strlen(filename);
+    if (!name_len || name_len > FAT_LONG_NAME_MAX)
+        return -1;
+    for (const unsigned char *p = (const unsigned char *)filename; *p; p++)
+        if (*p < 32 || *p > 126 || strchr("\\/:*?\"<>|", *p))
+            return -1;
     int long_slots = 0;
     char fat_name[11];
     if (found) {
@@ -957,7 +953,8 @@ static int fat_save_file_to_dir(uint32_t dir_cluster, const char *filename, cons
     } else {
         if (needs_lfn(filename)) {
             long_slots = (name_len + 12) / 13;
-            generate_short_name(filename, dir_cluster, fat_name);
+            if (generate_short_name(filename, dir_cluster, fat_name))
+                return -1;
         } else {
             to_fat_name(filename, fat_name);
         }
@@ -1014,10 +1011,10 @@ static void prepare_special_entry(fat_dir_entry_t *entry, const char *name, uint
     entry->first_cluster_high = (cluster >> 16) & 0xFFFF;
 }
 static int fat_create_directory_entry(uint32_t parent_cluster, const char *name) {
+    if (!fits_short_name(name) || fat_find_entry_lfn(parent_cluster, name, NULL, NULL, NULL) != -1)
+        return -1;
     char fat_name[11];
     to_fat_name(name, fat_name);
-    if (fat_lookup_entry_with_location(parent_cluster, fat_name, 0, 0, 0) == 0)
-        return -1;
     uint32_t new_cluster = fat_find_free_cluster();
     if (new_cluster == FAT_BAD_CLUSTER)
         return -1;
@@ -1063,9 +1060,9 @@ static uint32_t fat_resolve_dir_cluster(const char *path) {
     while (*p) {
         int si = 0;
         while (*p && *p != '/') {
-            if (si < 63)
-                seg[si++] = *p;
-            p++;
+            if (si == FAT_LONG_NAME_MAX)
+                return FAT_BAD_CLUSTER;
+            seg[si++] = *p++;
         }
         seg[si] = 0;
         if (*p == '/')
@@ -1083,7 +1080,8 @@ static uint32_t fat_resolve_dir_cluster(const char *path) {
 }
 static int fat_move_file_in_dir(uint32_t src_dir_cluster, uint32_t dst_dir_cluster,
                                 const char *filename) {
-    if (src_dir_cluster == dst_dir_cluster)
+    if (src_dir_cluster == dst_dir_cluster ||
+        fat_find_entry_lfn(dst_dir_cluster, filename, NULL, NULL, NULL) != -1)
         return -1;
     uint32_t src_lba = dir_first_lba(src_dir_cluster);
     uint32_t src_scnt = dir_sector_count(src_dir_cluster);
@@ -1097,36 +1095,26 @@ static int fat_move_file_in_dir(uint32_t src_dir_cluster, uint32_t dst_dir_clust
     to_fat_name(filename, fat_name);
     int found_idx = -1;
     int lfn_seq_start = -1;
-    int in_lfn = 0;
-    char lfn_buf[64];
-    memset(lfn_buf, 0, 64);
+    fat_long_name_t lfn = {0};
     for (uint32_t i = 0; i < total; i++) {
         uint8_t fc = (uint8_t)entries[i].filename[0];
         if (fc == 0)
             break;
         if (fc == 0xE5) {
-            in_lfn = 0;
+            lfn.active = false;
             lfn_seq_start = -1;
-            memset(lfn_buf, 0, 64);
             continue;
         }
         if ((entries[i].attributes & 0x0F) == 0x0F) {
-            fat_lfn_entry_t *lfn = (fat_lfn_entry_t *)&entries[i];
-            if (lfn->sequence & 0x40) {
+            const fat_lfn_entry_t *part = (const fat_lfn_entry_t *)&entries[i];
+            if (part->sequence & 0x40)
                 lfn_seq_start = (int)i;
-                in_lfn = 1;
-                memset(lfn_buf, 0, 64);
-            }
-            if (in_lfn) {
-                int seq = lfn->sequence & 0x3F;
-                if (seq >= 1 && seq <= 4)
-                    lfn_extract_chars(lfn, seq - 1, lfn_buf, 64);
-            }
+            lfn_part(&lfn, part);
             continue;
         }
         int is_match = 0;
-        if (in_lfn && lfn_buf[0]) {
-            const char *a = filename, *b = lfn_buf;
+        if (lfn_complete(&lfn, &entries[i])) {
+            const char *a = filename, *b = lfn.text;
             int match = 1;
             while (*a && *b) {
                 char ca = *a, cb = *b;
@@ -1144,35 +1132,41 @@ static int fat_move_file_in_dir(uint32_t src_dir_cluster, uint32_t dst_dir_clust
             if (!*a && !*b)
                 is_match = match;
         }
-        if (!is_match && memcmp(entries[i].filename, fat_name, 11) == 0)
+        if (!is_match && fits_short_name(filename) && memcmp(entries[i].filename, fat_name, 11) == 0)
             is_match = 1;
         if (is_match) {
+            if ((entries[i].attributes & 0x18) ||
+                (lfn_seq_start >= 0 && !lfn_complete(&lfn, &entries[i])))
+                return -1;
             found_idx = (int)i;
             break;
         }
-        in_lfn = 0;
+        lfn.active = false;
         lfn_seq_start = -1;
-        memset(lfn_buf, 0, 64);
     }
     if (found_idx < 0)
         return -1;
-    int first_src = (lfn_seq_start >= 0 && in_lfn) ? lfn_seq_start : found_idx;
+    int first_src = (lfn_seq_start >= 0) ? lfn_seq_start : found_idx;
     int nc = found_idx - first_src + 1;
     if (nc > 8)
-        nc = 8;
+        return -1;
     fat_dir_entry_t copy_buf[8];
     for (int k = 0; k < nc; k++)
         copy_buf[k] = entries[first_src + k];
+    // The caller may have used the short alias. Both names must be free.
+    if ((lfn_seq_start >= 0 && strcmp(lfn.text, filename) &&
+         fat_find_entry_lfn(dst_dir_cluster, lfn.text, NULL, NULL, NULL) != -1) ||
+        fat_find_entry_in_dir(dst_dir_cluster, (const char *)&copy_buf[nc - 1], NULL) != -1)
+        return -1;
     int del_first = first_src;
     int del_last = found_idx;
     uint32_t dst_slot_lba;
     int dst_slot_idx;
     if (fat_find_free_entry_slots(dst_dir_cluster, nc, &dst_slot_lba, &dst_slot_idx) != 0)
         return -1;
-    uint32_t dst_base_lba = dir_first_lba(dst_dir_cluster);
     for (int k = 0; k < nc; k++) {
         int abs_dst = dst_slot_idx + k;
-        uint32_t dlba = dst_base_lba + (abs_dst / 16);
+        uint32_t dlba = dst_slot_lba + (abs_dst / 16);
         int didx = abs_dst % 16;
         if (fat_write_entry_at(dlba, didx, &copy_buf[k]) != 0)
             return -1;
@@ -1202,36 +1196,26 @@ static int fat_delete_file_in_dir(uint32_t dir_cluster, const char *filename) {
     to_fat_name(filename, fat_name);
     int found_idx = -1;
     int lfn_seq_start = -1;
-    int in_lfn = 0;
-    char lfn_buf[64];
-    memset(lfn_buf, 0, 64);
+    fat_long_name_t lfn = {0};
     for (uint32_t i = 0; i < total; i++) {
         uint8_t fc = (uint8_t)entries[i].filename[0];
         if (fc == 0)
             break;
         if (fc == 0xE5) {
-            in_lfn = 0;
+            lfn.active = false;
             lfn_seq_start = -1;
-            memset(lfn_buf, 0, 64);
             continue;
         }
         if ((entries[i].attributes & 0x0F) == 0x0F) {
-            fat_lfn_entry_t *lfn = (fat_lfn_entry_t *)&entries[i];
-            if (lfn->sequence & 0x40) {
+            const fat_lfn_entry_t *part = (const fat_lfn_entry_t *)&entries[i];
+            if (part->sequence & 0x40)
                 lfn_seq_start = (int)i;
-                in_lfn = 1;
-                memset(lfn_buf, 0, 64);
-            }
-            if (in_lfn) {
-                int seq = lfn->sequence & 0x3F;
-                if (seq >= 1 && seq <= 4)
-                    lfn_extract_chars(lfn, seq - 1, lfn_buf, 64);
-            }
+            lfn_part(&lfn, part);
             continue;
         }
         int is_match = 0;
-        if (in_lfn && lfn_buf[0]) {
-            const char *a = filename, *b = lfn_buf;
+        if (lfn_complete(&lfn, &entries[i])) {
+            const char *a = filename, *b = lfn.text;
             int match = 1;
             while (*a && *b) {
                 char ca = *a, cb = *b;
@@ -1249,22 +1233,24 @@ static int fat_delete_file_in_dir(uint32_t dir_cluster, const char *filename) {
             if (!*a && !*b)
                 is_match = match;
         }
-        if (!is_match && memcmp(entries[i].filename, fat_name, 11) == 0)
+        if (!is_match && fits_short_name(filename) && memcmp(entries[i].filename, fat_name, 11) == 0)
             is_match = 1;
         if (is_match) {
+            if ((entries[i].attributes & 0x18) ||
+                (lfn_seq_start >= 0 && !lfn_complete(&lfn, &entries[i])))
+                return -1;
             found_idx = (int)i;
             break;
         }
-        in_lfn = 0;
+        lfn.active = false;
         lfn_seq_start = -1;
-        memset(lfn_buf, 0, 64);
     }
     if (found_idx < 0)
         return -1;
     fat_dir_entry_t existing;
     memcpy(&existing, &entries[found_idx], sizeof(existing));
     uint32_t fc = entry_cluster(&existing);
-    int first_src = (lfn_seq_start >= 0 && in_lfn) ? lfn_seq_start : found_idx;
+    int first_src = (lfn_seq_start >= 0) ? lfn_seq_start : found_idx;
     for (int k = first_src; k <= found_idx; k++) {
         uint32_t slba = lba + ((uint32_t)k / 16);
         int sidx = k % 16;
@@ -1386,12 +1372,33 @@ static file_read_t *reserve_read(uint32_t size) {
     }
 }
 
-// Directory ID 0 is the root and 0xffff selects a path from the root.
-// Skip the reserved ID when mapping ext2 inode numbers to IPC handles.
+// Retire an exported directory ID on rmdir. Cached paths and in-flight
+// saves must not start referring to a later directory reusing that inode.
+typedef struct retired_dir {
+    uint32_t ino, handle;
+    struct retired_dir *next;
+} retired_dir_t;
+static retired_dir_t *retired[MAX_DISKS];
+static uint32_t next_handle = INT32_MAX;
+
+static uint32_t directory_handle(uint32_t ino) {
+    for (retired_dir_t *r = retired[current_disk_idx]; r; r = r->next)
+        if (r->ino == ino)
+            return r->handle;
+    return ino >= 0xffffu ? ino + 1 : ino;
+}
+
 static uint32_t ext2_directory(uint32_t id) {
     if (!id || id == 0xffffu)
         return EXT2_ROOT;
-    return id > 0xffffu ? id - 1 : id;
+    uint32_t ino = id > 0xffffu ? id - 1 : id;
+    for (retired_dir_t *r = retired[current_disk_idx]; r; r = r->next) {
+        if (r->handle == id)
+            return r->ino;
+        if (r->ino == ino)
+            return 0;
+    }
+    return ino <= ext2.inodes ? ino : 0;
 }
 
 typedef struct {
@@ -1402,10 +1409,13 @@ typedef struct {
 
 static int append_entry(void *ctx, bool directory, uint32_t id, const char *name) {
     directory_reply_t *out = ctx;
-    if (is_ext2 && id >= 0xffffu)
-        id++;
-    char line[80];
-    int len = snprintf(line, sizeof(line), "%d|%u|%.63s\n", directory, id, name);
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++)
+        if (*p < 32 || *p == 127 || *p == '/')
+            return 0;
+    if (is_ext2 && directory)
+        id = directory_handle(id);
+    char line[QK_NAME_SIZE + 16];
+    int len = snprintf(line, sizeof(line), "%d|%u|%s\n", directory, id, name);
     if (len < 0 || (size_t)len >= sizeof(line))
         return -1;
     if (out->used + len >= sizeof(out->reply.payload)) {
@@ -1495,6 +1505,13 @@ static int modify_ext2(ext2_operation_t op, uint32_t dir, const char *name,
                        const uint8_t *data, uint32_t size, uint32_t destination) {
     if (dir == 0xffffu)
         return -1;
+    // A streamed save follows its final link at SAVE_END. Keep that path
+    // stable until the sender finishes or the abandoned session expires.
+    if (op != EXT2_SAVE && save_session.active && save_session.disk_idx == current_disk_idx) {
+        if (qk_get_uptime() - save_session.last_activity < READ_LIFETIME_MS)
+            return -1;
+        reset_save_session();
+    }
     int result = ext2_modify(&ext2, op, ext2_directory(dir), name, data, size, destination);
     // A rollback failure must survive switching away from this disk and back.
     if (!ext2.writable)
@@ -1502,13 +1519,76 @@ static int modify_ext2(ext2_operation_t op, uint32_t dir, const char *name,
     return result;
 }
 
+static int remove_directory(uint32_t dir, const char *name) {
+    ext2_inode_t child;
+    uint32_t ino;
+    if (next_handle <= ext2.inodes + 1 || next_handle == 0xffffu ||
+        ext2_lookup(&ext2, ext2_directory(dir), name, &ino, &child))
+        return -1;
+    retired_dir_t **slot = &retired[current_disk_idx];
+    while (*slot && (*slot)->ino != ino)
+        slot = &(*slot)->next;
+    retired_dir_t *r = *slot ? *slot : malloc(sizeof(*r));
+    if (!r || modify_ext2(EXT2_RMDIR, dir, name, NULL, 0, 0)) {
+        if (!*slot)
+            free(r);
+        return -1;
+    }
+    if (!*slot) {
+        *slot = r;
+        r->ino = ino;
+        r->next = NULL;
+    }
+    r->handle = next_handle--;
+    return 0;
+}
+
+static int ext2_request(const message_t *msg, message_t *reply) {
+    int disk = (int)msg->data3;
+    uint32_t dir = msg->data1;
+    const char *name = (const char *)msg->payload;
+    const char *end = memchr(name, 0, QK_NAME_SIZE);
+    if (!end || !*name || dir == 0xffffu || switch_to_mounted_disk(disk) || !is_ext2)
+        return -1;
+    if (msg->type == MSG_FILE_READLINK)
+        return ext2_readlink(&ext2, ext2_directory(dir), name, (char *)reply->payload,
+                             sizeof(reply->payload));
+    if (!select_writable_disk(disk))
+        return -1;
+    if (msg->type == MSG_DIR_REMOVE)
+        return remove_directory(dir, name);
+    if (msg->type == MSG_FILE_UNLINK)
+        return modify_ext2(EXT2_UNLINK, dir, name, NULL, 0, 0);
+    const char *target = end + 1;
+    const char *limit = name + sizeof(msg->payload);
+    if (!*target || !memchr(target, 0, limit - target))
+        return -1;
+    if (msg->type == MSG_FILE_SYMLINK)
+        return modify_ext2(EXT2_SYMLINK, dir, name, (const uint8_t *)target, strlen(target), 0);
+    uint32_t other = ext2_directory(msg->data2);
+    if (!other || msg->data2 == 0xffffu)
+        return -1;
+    ext2_inode_t inode;
+    uint32_t ino;
+    if (msg->type == MSG_FILE_RENAME) {
+        if (other == ext2_directory(dir) && !strcmp(name, target))
+            return modify_ext2(EXT2_MOVE, dir, name, NULL, 0, other);
+        if (!ext2_lookup(&ext2, other, target, &ino, &inode) && inode.mode == EXT2_DIRECTORY)
+            return modify_ext2(EXT2_MOVE, dir, name, NULL, 0, ino);
+        return modify_ext2(EXT2_MOVE, dir, name, (const uint8_t *)target, 0, other);
+    }
+    if (ext2_lookup(&ext2, other, target, &ino, &inode))
+        return -1;
+    return modify_ext2(EXT2_LINK, dir, name, NULL, 0, ino);
+}
+
 static int modify_entry(const message_t *msg) {
     bool source = msg->type == MSG_FILE_MOVE || msg->type == MSG_FILE_DELETE;
     int disk = (int)(source ? msg->data1 : msg->data3);
     uint32_t dir = source ? msg->data2 : msg->data1;
     const char *name = (const char *)msg->payload;
-    const char *end = memchr(name, 0, sizeof(save_session.filename));
-    if (!end || !*name || !select_writable_disk(disk))
+    const char *end = memchr(name, 0, QK_NAME_SIZE);
+    if (!end || !*name || !select_writable_disk(disk) || (!is_ext2 && end - name > FAT_LONG_NAME_MAX))
         return -1;
     if (msg->type == MSG_FILE_MOVE) {
         const char *path = end + 1;
@@ -1674,9 +1754,7 @@ int main(void) {
                 int fat16_root = (!is_fat32 && cluster == 0);
                 if (is_fat32 && cluster == 0)
                     cluster = root_cluster;
-                char lfn_buf[64];
-                int lfn_valid = 0;
-                memset(lfn_buf, 0, 64);
+                fat_long_name_t lfn = {0};
                 int done = 0, send_failed = 0;
                 /* Follow the FAT chain across all clusters of the directory */
                 uint32_t cur_cluster = cluster;
@@ -1698,29 +1776,20 @@ int main(void) {
                             break;
                         }
                         if (first_char == 0xE5) {
-                            lfn_valid = 0;
-                            memset(lfn_buf, 0, 64);
+                            lfn.active = false;
                             continue;
                         }
-                        if (e[di].attributes & 0x08)
-                            continue;
-
                         if ((e[di].attributes & 0x0F) == 0x0F) {
-                            fat_lfn_entry_t *lfn = (fat_lfn_entry_t *)&e[di];
-                            int seq = lfn->sequence & 0x3F;
-                            if (lfn->sequence & 0x40) {
-                                memset(lfn_buf, 0, 64);
-                                lfn_valid = 1;
-                            }
-                            if (lfn_valid && seq >= 1 && seq <= 4)
-                                lfn_extract_chars(lfn, seq - 1, lfn_buf, 64);
+                            lfn_part(&lfn, (const fat_lfn_entry_t *)&e[di]);
                             continue;
                         }
-
+                        if (e[di].attributes & 0x08) {
+                            lfn.active = false;
+                            continue;
+                        }
                         char name[64];
-                        if (lfn_valid && lfn_buf[0]) {
-                            strncpy(name, lfn_buf, 63);
-                            name[63] = 0;
+                        if (lfn_complete(&lfn, &e[di])) {
+                            strcpy(name, lfn.text);
                         } else {
                             int j = 0;
                             for (int k = 0; k < 8 && e[di].filename[k] != ' '; k++) {
@@ -1741,8 +1810,7 @@ int main(void) {
                             }
                             name[j] = 0;
                         }
-                        lfn_valid = 0;
-                        memset(lfn_buf, 0, 64);
+                        lfn.active = false;
                         if (append_entry(&out, !!(e[di].attributes & 0x10), entry_cluster(&e[di]), name)) {
                             send_failed = 1;
                             break;
@@ -1764,6 +1832,12 @@ int main(void) {
             }
             out.reply.data1 = 0;
             send_directory_reply(msg.sender_pid, &out.reply);
+        } else if (msg.type == MSG_DIR_REMOVE || msg.type == MSG_FILE_LINK ||
+                   msg.type == MSG_FILE_SYMLINK || msg.type == MSG_FILE_READLINK ||
+                   msg.type == MSG_FILE_RENAME || msg.type == MSG_FILE_UNLINK) {
+            message_t r = {0};
+            r.type = !ext2_request(&msg, &r) ? MSG_OK : MSG_ERROR;
+            qk_sys_ipc_send(msg.sender_pid, &r);
         } else if (msg.type == MSG_FILE_MOVE || msg.type == MSG_FILE_DELETE ||
                    msg.type == MSG_DIR_CREATE || msg.type == MSG_FILE_TOUCH) {
             message_t r = {.type = modify_entry(&msg) == 0 ? MSG_OK : MSG_ERROR};
@@ -1776,7 +1850,7 @@ int main(void) {
                 reset_save_session();
             if (save_session.active || !msg.payload[0] ||
                 !memchr(msg.payload, 0, sizeof(save_session.filename)) || !select_writable_disk(save_disk) ||
-                (is_ext2 && msg.data2 > read_budget)) {
+                (is_ext2 ? msg.data2 > read_budget : strlen((char *)msg.payload) > FAT_LONG_NAME_MAX)) {
                 r.type = MSG_ERROR;
             } else {
                 uint32_t size = msg.data2;

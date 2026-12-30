@@ -37,9 +37,9 @@
 
 
 typedef struct {
-    char name[64];
+    char name[QK_NAME_SIZE];
     char desc[64];
-    char path[96];
+    char path[QK_PATH_SIZE];
     uint32_t    icon;
 } AppEntry;
 
@@ -72,8 +72,8 @@ static int sel      = 0;
 static int scroll   = 0;
 
 typedef struct {
-    char     name[64];
-    char     path[96];
+    char     name[QK_NAME_SIZE];
+    char     path[QK_PATH_SIZE];
     uint32_t cluster;
     bool     is_dir;
 } FileEntry;
@@ -104,21 +104,12 @@ static int find_directory(uint32_t parent, const char *name, uint32_t *cluster) 
         if (qk_ipc_recv(&resp) != 0 || qk_reap_child_exit(&resp) || resp.sender_pid != storage_pid ||
             resp.type != MSG_DIR_REPLY)
             continue;
-        char *p = (char *)resp.payload;
-        while (*p) {
-            int is_dir = (*p++ == '1');
-            while (*p && *p != '|') p++;
-            if (*p) p++;
-            uint32_t id = 0;
-            while (*p >= '0' && *p <= '9') id = id * 10 + (uint32_t)(*p++ - '0');
-            if (*p) p++;
-            char entry[64];
-            int n = 0;
-            while (*p && *p != '\n') { if (n < 63) entry[n++] = *p; p++; }
-            entry[n] = 0;
-            if (*p == '\n') p++;
-            if (is_dir && name_equal_folded(entry, name)) {
-                *cluster = id;
+        size_t offset = 0;
+        storage_entry_t e;
+        while (storage_next_entry(&resp, &offset, &e)) {
+            if (e.is_dir && ((resp.data3 & DIR_CASE_SENSITIVE)
+                                 ? !strcmp(e.name, name) : name_equal_folded(e.name, name))) {
+                *cluster = e.cluster;
                 return 0;
             }
         }
@@ -128,8 +119,12 @@ static int find_directory(uint32_t parent, const char *name, uint32_t *cluster) 
 
 static void load_installed_apps(void) {
     uint32_t program_dir;
-    if (find_directory(0, "PRG", &program_dir) != 0)
-        return;
+    const char *prefix = "/apps/";
+    if (find_directory(0, "apps", &program_dir) != 0) {
+        if (find_directory(0, "PRG", &program_dir) != 0)
+            return;
+        prefix = "/PRG/";
+    }
     message_t req, resp;
     memset(&req, 0, sizeof(req));
     req.type = MSG_DIR_REQ;
@@ -141,35 +136,18 @@ static void load_installed_apps(void) {
         if (qk_ipc_recv(&resp) != 0 || qk_reap_child_exit(&resp) || resp.sender_pid != storage_pid ||
             resp.type != MSG_DIR_REPLY)
             continue;
-        char *p = (char *)resp.payload;
-        while (*p && app_count < MAX_APPS) {
-            int is_dir = (*p++ == '1');
-            while (*p && *p != '|') p++;
-            if (*p) p++;
-            while (*p >= '0' && *p <= '9') p++;
-            if (*p) p++;
-            char filename[64];
-            int n = 0;
-            while (*p && *p != '\n') { if (n < 63) filename[n++] = *p; p++; }
-            filename[n] = 0;
-            if (*p == '\n') p++;
-            if (is_dir || n < 5 || !name_equal_folded(filename + n - 4, ".ELF"))
+        size_t offset = 0;
+        storage_entry_t e;
+        while (app_count < MAX_APPS && storage_next_entry(&resp, &offset, &e)) {
+            const char *filename = e.name;
+            size_t n = strlen(filename);
+            if (e.is_dir || n < 5 || !name_equal_folded(filename + n - 4, ".elf"))
                 continue;
             AppEntry *app = &apps[app_count];
-            int path_n = 0;
-            const char prefix[] = "/PRG/";
-            while (prefix[path_n]) { app->path[path_n] = prefix[path_n]; path_n++; }
-            for (int i = 0; i < n && path_n < (int)sizeof(app->path) - 1; i++)
-                app->path[path_n++] = filename[i];
-            app->path[path_n] = 0;
-            int stem = n - 4;
-            for (int i = 0; i < stem && i < (int)sizeof(app->name) - 1; i++) {
-                char c = filename[i];
-                if (c == '_' || c == '-') c = ' ';
-                if (c >= 'a' && c <= 'z') c -= 32;
-                app->name[i] = c;
-            }
-            app->name[stem < 63 ? stem : 63] = 0;
+            strcpy(app->path, prefix);
+            strcat(app->path, filename);
+            memcpy(app->name, filename, n - 4);
+            app->name[n - 4] = 0;
             app->desc[0] = 0;
             app->icon = ICON_BINARY;
             app_count++;
@@ -284,7 +262,7 @@ static void file_filter(void) {
 
 #define FS_BFS_MAX 64
     static uint32_t q_cls[FS_BFS_MAX];
-    static char     q_path[FS_BFS_MAX][96];
+    static char     q_path[FS_BFS_MAX][QK_PATH_SIZE];
     int qh = 0, qt = 0;
 
     q_cls[0]    = 0;
@@ -292,13 +270,11 @@ static void file_filter(void) {
     q_path[0][1] = 0;
     qt = 1;
 
-    while (qh != qt) {
+    while (qh < qt && nfile_results < MAX_FILE_RESULTS) {
         uint32_t cls = q_cls[qh];
-        char dir_path[96];
-        int dp = 0;
-        while (q_path[qh][dp] && dp < 95) { dir_path[dp] = q_path[qh][dp]; dp++; }
-        dir_path[dp] = 0;
-        qh = (qh + 1) % FS_BFS_MAX;
+        char dir_path[QK_PATH_SIZE];
+        strcpy(dir_path, q_path[qh]);
+        qh++;
 
         message_t req, resp;
         memset(&req, 0, sizeof(req));
@@ -311,44 +287,28 @@ static void file_filter(void) {
             qk_ipc_recv(&resp);
             qk_reap_child_exit(&resp);
             if (resp.type != MSG_DIR_REPLY) continue;
-            char *ptr = (char *)resp.payload;
-            while (*ptr) {
-                FileEntry e;
-                e.is_dir = (*ptr == '1');
-                while (*ptr && *ptr != '|') ptr++;
-                if (*ptr == '|') ptr++;
-                uint32_t cl = 0;
-                while (*ptr >= '0' && *ptr <= '9') { cl = cl * 10 + (uint32_t)(*ptr - '0'); ptr++; }
-                e.cluster = cl;
-                if (*ptr == '|') ptr++;
-                int ni = 0;
-                while (*ptr && *ptr != '\n' && ni < 63) e.name[ni++] = *ptr++;
-                e.name[ni] = 0;
-                if (*ptr == '\n') ptr++;
-                if (ni == 0 || (e.name[0] == '.' && (ni == 1 || (ni == 2 && e.name[1] == '.')))) continue;
+            size_t offset = 0;
+            storage_entry_t item;
+            while (nfile_results < MAX_FILE_RESULTS && storage_next_entry(&resp, &offset, &item)) {
+                FileEntry e = {.is_dir = item.is_dir, .cluster = item.cluster};
+                strcpy(e.name, item.name);
+                const char *separator = !strcmp(dir_path, "/") ? "" : "/";
+                if (strlen(dir_path) + strlen(separator) + strlen(e.name) >= sizeof(e.path))
+                    continue;
+                strcpy(e.path, dir_path);
+                strcat(e.path, separator);
+                strcat(e.path, e.name);
 
-
-                int pl = 0;
-                while (dir_path[pl] && pl < 94) { e.path[pl] = dir_path[pl]; pl++; }
-                if (pl > 1 && e.path[pl - 1] != '/') e.path[pl++] = '/';
-                for (int k = 0; e.name[k] && pl < 95; k++) e.path[pl++] = e.name[k];
-                e.path[pl] = 0;
-
-
-                if (e.is_dir) {
-                    int nq = (qt + 1) % FS_BFS_MAX;
-                    if (nq != qh) {
+                if (e.is_dir && qt < FS_BFS_MAX) {
+                    int i = 0;
+                    while (i < qt && q_cls[i] != e.cluster)
+                        i++;
+                    if (i == qt) {
                         q_cls[qt] = e.cluster;
-                        int dl = 0;
-                        while (e.path[dl] && dl < 95) { q_path[qt][dl] = e.path[dl]; dl++; }
-                        q_path[qt][dl] = 0;
-                        qt = nq;
+                        strcpy(q_path[qt++], e.path);
                     }
                 }
-
-
-                if (nfile_results < MAX_FILE_RESULTS &&
-                    (!needle[0] || icontains(e.name, needle)))
+                if (!needle[0] || icontains(e.name, needle))
                     file_results[nfile_results++] = e;
             }
             if (resp.data1 == 0) break;
@@ -556,41 +516,19 @@ static void launch(int app_idx) {
 }
 
 
-static bool ext_is(const char *name, int nl, const char *ext) {
-
-    if (nl < 5) return false;
-    if (name[nl-4] != '.') return false;
-    char a = name[nl-3], b = name[nl-2], c = name[nl-1];
-    if (a >= 'a' && a <= 'z') a -= 32;
-    if (b >= 'a' && b <= 'z') b -= 32;
-    if (c >= 'a' && c <= 'z') c -= 32;
-    return (a == ext[0] && b == ext[1] && c == ext[2]);
-}
-
 static void launch_file(int fi) {
     FileEntry *entry = &file_results[fi];
-    char app_path[96];
+    char app_path[QK_PATH_SIZE];
     const char *association_kind = entry->is_dir ? "DIRECTORY" : "OPEN";
-    char extension[8] = "DEFAULT";
+    const char *key = "";
     if (!entry->is_dir) {
-        int n = (int)strlen(entry->name);
-        int dot = n - 1;
-        while (dot >= 0 && entry->name[dot] != '.') dot--;
-        if (dot >= 0 && n - dot - 1 > 0 && n - dot - 1 < (int)sizeof(extension)) {
-            int j = 0;
-            for (int i = dot + 1; i < n; ++i) {
-                char c = entry->name[i];
-                if (c >= 'a' && c <= 'z') c -= 32;
-                extension[j++] = c;
-            }
-            extension[j] = 0;
-        }
-        if (ext_is(entry->name, n, "ELF")) {
+        const char *dot = strrchr(entry->name, '.');
+        key = dot && dot[1] ? dot + 1 : "DEFAULT";
+        if (name_equal_folded(key, "elf")) {
             storage_spawn(storage_pid, entry->path);
             return;
         }
     }
-    const char *key = entry->is_dir ? "" : extension;
     if (app_registry_resolve(storage_pid, association_kind, key, app_path, sizeof(app_path)) != 0)
         return;
     int pid = storage_spawn(storage_pid, app_path);
@@ -610,7 +548,7 @@ int main(void) {
 
     load_installed_apps();
 
-    font_atlas_load_from_disk("/SYS/DAT/PLEX.TTF");
+    font_atlas_load_from_disk("/system/data/IBMPlexMono-Regular.ttf");
 
     icon_font_load_from_disk(ICON_FONT_PATH);
 

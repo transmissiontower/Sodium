@@ -119,7 +119,24 @@ void font_atlas_init(uint8_t *raw_data) {
 
 static uint8_t *read_ttf(const char *path) {
     uint32_t size = 0;
-    uint8_t *data = storage_read_file(qk_get_server_pid(QK_SERVER_STORAGE), path, &size);
+    int storage = qk_get_server_pid(QK_SERVER_STORAGE);
+    uint8_t *data = storage_read_file(storage, path, &size);
+    // The embedded desktop can still boot from an older system image.
+    if (!data) {
+        static const struct { const char *path, *legacy; } fonts[] = {
+            {"/system/data/IBMPlexMono-Regular.ttf", "/SYS/DAT/PLEX.TTF"},
+            {"/system/data/IBMPlexMono-Medium.ttf", "/SYS/DAT/PLEXMED.TTF"},
+            {"/system/data/IBMPlexMono-Bold.ttf", "/SYS/DAT/PLEXBOLD.TTF"},
+            {"/system/data/JetBrainsMono-Regular.ttf", "/SYS/DAT/JETBRAI.TTF"},
+            {"/system/data/MaterialSymbolsSharp.ttf", "/SYS/DAT/ICONS.TTF"},
+        };
+        for (size_t i = 0; i < sizeof(fonts) / sizeof(fonts[0]); i++) {
+            if (!strcmp(path, fonts[i].path)) {
+                data = storage_read_file(storage, fonts[i].legacy, &size);
+                break;
+            }
+        }
+    }
     if (!data || size < 4 || data[0] != 0 || data[1] != 1 || data[2] != 0 || data[3] != 0) {
         free(data);
         return 0;

@@ -12,7 +12,7 @@
 #define C_BOLD "\033[1m"
 #define C_DIM "\033[2m"
 #define C_RED "\033[31m"
-#define CMD_BUF_SIZE 256
+#define CMD_BUF_SIZE 2048
 #define HISTORY_MAX 16
 #define MAX_PATH_DEPTH 16
 #define MAX_PIPELINE_COMMANDS 4
@@ -29,24 +29,22 @@ static message_t pipeline_launch_messages[MAX_PIPELINE_COMMANDS];
 static int pipeline_count;
 static uint32_t current_dir_cluster;
 static int current_disk;
-static char current_path[128] = "/";
+static char current_path[QK_PATH_SIZE] = "/";
 static uint32_t dir_stack[MAX_PATH_DEPTH];
-static char dir_names[MAX_PATH_DEPTH][64];
+static char dir_names[MAX_PATH_DEPTH][QK_NAME_SIZE];
 static int dir_depth;
 static char history[HISTORY_MAX][CMD_BUF_SIZE];
 static int history_count;
 static int history_pos = -1;
 
-typedef struct {
-    int is_dir;
-    uint32_t cluster;
-    char name[64];
-} dir_entry_info_t;
+static char parsed[CMD_BUF_SIZE];
+static bool quoted[CMD_BUF_SIZE];
+static bool legacy_layout;
+static uint32_t legacy_bin;
 
 typedef struct {
     char buf[CMD_BUF_SIZE];
     int len;
-
 } readline_t;
 
 static void tty_print(const char *text) {
@@ -79,10 +77,6 @@ static int equal_folded(const char *a, const char *b) {
     return *a == *b;
 }
 
-static char upcase(char c) {
-    return c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c;
-}
-
 static void rebuild_path(void) {
     int p = 0;
     if (current_disk < 0) {
@@ -90,26 +84,26 @@ static void rebuild_path(void) {
     }
     current_path[p++] = '/'; current_path[p++] = 's'; current_path[p++] = 'd';
     current_path[p++] = (char)('0' + current_disk);
-    for (int i = 1; i <= dir_depth && p < 120; i++) {
+    for (int i = 1; i <= dir_depth; i++) {
         current_path[p++] = '/';
-        for (int j = 0; dir_names[i][j] && p < 126; j++) current_path[p++] = dir_names[i][j];
+        for (int j = 0; dir_names[i][j]; j++) current_path[p++] = dir_names[i][j];
     }
     current_path[p] = 0;
-    char env[140] = "PWD=";
-    int n = strlen(env);
-    strncpy(env + n, current_path, sizeof(env) - n - 1);
-    qk_setenv(env);
+    char env[QK_PATH_SIZE + 4] = "PWD=";
+    strcpy(env + 4, current_path);
+    if (qk_setenv(env))
+        qk_setenv("PWD=");
 }
 
 static const char *display_path(void) {
-    static char shown[128];
+    static char shown[QK_PATH_SIZE];
     char home[64];
     if (qk_getenv("HOME", home, sizeof(home)) == 0) {
         int n = strlen(home);
-        if (n < (int)sizeof(shown) && equal_folded(current_path, home) && current_path[n] == 0) {
+        if (!strcmp(current_path, home)) {
             shown[0] = '~'; shown[1] = 0; return shown;
         }
-        if (n < (int)sizeof(shown) && equal_folded(current_path, home) && current_path[n] == '/') {
+        if (n && !strncmp(current_path, home, n) && current_path[n] == '/') {
             shown[0] = '~';
             strncpy(shown + 1, current_path + n, sizeof(shown) - 2);
             shown[sizeof(shown) - 1] = 0;
@@ -149,29 +143,18 @@ static int receive_directory_reply(uint32_t request_id, message_t *reply) {
     }
 }
 
-static int dir_lookup(int disk, uint32_t cluster, const char *target, dir_entry_info_t *out) {
+static int dir_lookup(int disk, uint32_t cluster, const char *target, storage_entry_t *out) {
     if (!target || !*target || disk < 0) return -1;
     uint32_t request_id;
     if (request_directory(disk, cluster, &request_id) != 0) return -1;
     int found = 0;
-    dir_entry_info_t match;
+    storage_entry_t match;
     for (;;) {
         message_t resp;
         if (receive_directory_reply(request_id, &resp) != 0) return -1;
-        char *p = (char *)resp.payload;
-        while (*p) {
-            dir_entry_info_t e;
-            e.is_dir = *p++ == '1';
-            while (*p && *p != '|') p++;
-            if (*p == '|') p++;
-            uint32_t c = 0;
-            while (*p >= '0' && *p <= '9') c = c * 10 + (uint32_t)(*p++ - '0');
-            e.cluster = c;
-            if (*p == '|') p++;
-            int n = 0;
-            while (*p && *p != '\n' && n < (int)sizeof(e.name) - 1) e.name[n++] = *p++;
-            e.name[n] = 0;
-            if (*p == '\n') p++;
+        size_t offset = 0;
+        storage_entry_t e;
+        while (storage_next_entry(&resp, &offset, &e)) {
             if (!found && ((resp.data3 & DIR_CASE_SENSITIVE) ? !strcmp(e.name, target)
                                                            : equal_folded(e.name, target))) {
                 match = e;
@@ -187,16 +170,17 @@ static int dir_lookup(int disk, uint32_t cluster, const char *target, dir_entry_
 static int search_path_dir(int disk, const char *path, uint32_t *cluster_out) {
     if (!path || !cluster_out || disk < 0) return -1;
     uint32_t cluster = 0;
-    char component[64];
+    char component[QK_NAME_SIZE];
     while (*path == '/') path++;
     while (*path) {
         int n = 0;
         while (*path && *path != '/' && n < (int)sizeof(component) - 1)
             component[n++] = *path++;
+        if (*path && *path != '/') return -1;
         component[n] = 0;
         while (*path == '/') path++;
         if (!n) continue;
-        dir_entry_info_t entry;
+        storage_entry_t entry;
         if (dir_lookup(disk, cluster, component, &entry) != 0 || !entry.is_dir) return -1;
         cluster = entry.cluster;
     }
@@ -218,7 +202,7 @@ static void cd_one(const char *target) {
     int depth = dir_depth;
     uint32_t cluster = current_dir_cluster;
     uint32_t stack[MAX_PATH_DEPTH];
-    char names[MAX_PATH_DEPTH][64];
+    char names[MAX_PATH_DEPTH][QK_NAME_SIZE];
     memcpy(stack, dir_stack, sizeof(stack));
     memcpy(names, dir_names, sizeof(names));
     int absolute = target[0] == '/';
@@ -230,7 +214,7 @@ static void cd_one(const char *target) {
     }
     int failed = 0;
     while (*p) {
-        char part[64]; int n = 0;
+        char part[QK_NAME_SIZE]; int n = 0;
         while (*p && *p != '/' && n < (int)sizeof(part) - 1) part[n++] = *p++;
         if (*p && *p != '/') { failed = 1; break; }
         while (*p == '/') p++;
@@ -249,7 +233,7 @@ static void cd_one(const char *target) {
             continue;
         }
         if (disk < 0) { failed = 1; break; }
-        dir_entry_info_t entry;
+        storage_entry_t entry;
         if (depth >= MAX_PATH_DEPTH - 1 ||
             dir_lookup(disk, cluster, part, &entry) != 0 || !entry.is_dir) {
             failed = 1; break;
@@ -259,49 +243,48 @@ static void cd_one(const char *target) {
         names[depth][sizeof(names[depth]) - 1] = 0;
         cluster = entry.cluster;
     }
+    size_t path_size = 4;
+    for (int i = 1; i <= depth; i++)
+        path_size += strlen(names[i]) + 1;
+    if (path_size >= sizeof(current_path)) {
+        tty_print("cd: path too long\n");
+        return;
+    }
     if (failed) { tty_print("cd: not a directory\n"); return; }
     current_disk = disk; current_dir_cluster = cluster; dir_depth = depth;
     memcpy(dir_stack, stack, sizeof(stack)); memcpy(dir_names, names, sizeof(names));
     rebuild_path();
 }
 
-static int command_name_matches(const char *entry, const char *command) {
-    int i = 0;
-    while (command[i] && entry[i] && upcase(command[i]) == upcase(entry[i])) i++;
-    return !command[i] && !entry[i];
-}
-
-static int executable_name_matches(const char *entry, const char *command) {
-    if (command_name_matches(entry, command)) return 1;
-    int n = strlen(command);
-    if (n + 4 >= 64) return 0;
-    char elf_name[64];
-    memcpy(elf_name, command, n);
-    memcpy(elf_name + n, ".ELF", 5);
-    return command_name_matches(entry, elf_name);
-}
-
 static int start_binary_in_dir(const char *name, const char *args,
                                int disk, uint32_t dir_cluster) {
+    size_t args_len = strlen(args);
+    size_t mask_offset = args_len + strlen(current_path) + 2;
+    if (mask_offset + (args_len + 7) / 8 > sizeof(staged_launch_message.payload))
+        return -1;
     uint32_t request_id;
     if (request_directory(disk, dir_cluster, &request_id) != 0) return -1;
-    char executable[64] = {0};
+    char executable[QK_NAME_SIZE] = {0};
+    char with_suffix[QK_NAME_SIZE] = {0};
+    if (strlen(name) + 4 < sizeof(with_suffix)) {
+        strcpy(with_suffix, name);
+        strcat(with_suffix, ".elf");
+    }
+    bool exact = false;
     for (;;) {
         message_t resp;
         if (receive_directory_reply(request_id, &resp) != 0) return -1;
-        char *p = (char *)resp.payload;
-        while (*p) {
-            int is_dir = *p++ == '1';
-            while (*p && *p != '|') p++;
-            if (*p == '|') p++;
-            while (*p >= '0' && *p <= '9') p++;
-            if (*p == '|') p++;
-            char entry[64]; int n = 0;
-            while (*p && *p != '\n' && n < (int)sizeof(entry) - 1) entry[n++] = *p++;
-            entry[n] = 0;
-            if (*p == '\n') p++;
-            if (!executable[0] && !is_dir && executable_name_matches(entry, name))
-                strcpy(executable, entry);
+        bool fold = !(resp.data3 & DIR_CASE_SENSITIVE) ||
+                    (legacy_layout && disk == 0 && dir_cluster == legacy_bin);
+        size_t offset = 0;
+        storage_entry_t entry;
+        while (!exact && storage_next_entry(&resp, &offset, &entry)) {
+            if (entry.is_dir)
+                continue;
+            exact = fold ? equal_folded(entry.name, name) : !strcmp(entry.name, name);
+            if (exact || (fold ? equal_folded(entry.name, with_suffix)
+                               : !strcmp(entry.name, with_suffix)))
+                strcpy(executable, entry.name);
         }
         if (!resp.data1) break;
     }
@@ -325,8 +308,15 @@ static int start_binary_in_dir(const char *name, const char *args,
     launch.type = MSG_CLI_START;
     launch.data1 = current_dir_cluster;
     launch.data2 = (uint32_t)current_disk;
-    launch.data3 = 0;
-    strncpy((char *)launch.payload, args, sizeof(launch.payload) - 1);
+    // PWD may not fit the inherited environment. Pass the full path after the arguments.
+    launch.data3 = args_len + 1;
+    memcpy(launch.payload, args, launch.data3);
+    strcpy((char *)launch.payload + launch.data3, current_path);
+    // Preserve the flat string for old commands and mark quoted whitespace
+    // so multi-operand commands cannot split a filename at an embedded space.
+    for (size_t i = 0; i < args_len; i++)
+        if (quoted[args - parsed + i])
+            launch.payload[mask_offset + i / 8] |= 1u << (i % 8);
     if (defer_launch_message) {
         staged_launch_message = launch;
     } else if (qk_sys_ipc_send(pid, &launch) != 0) {
@@ -339,20 +329,18 @@ static int start_binary_in_dir(const char *name, const char *args,
 
 static int start_binary(const char *name, const char *args) {
     if (current_disk < 0) return -1;
-    char path_list[128];
+    char path_list[256];
     if (qk_getenv("PATH", path_list, sizeof(path_list)) != 0 || !path_list[0])
-        strncpy(path_list, "/BIN", sizeof(path_list));
+        strcpy(path_list, legacy_layout ? "/BIN" : "/bin");
     const char *p = path_list;
     while (*p) {
-        char dir[64];
+        char dir[QK_PATH_SIZE];
         int n = 0;
         while (*p && *p != ':' && n < (int)sizeof(dir) - 1) dir[n++] = *p++;
         while (*p && *p != ':') p++;
         dir[n] = 0;
         if (*p == ':') p++;
         if (!n) {
-            strncpy(dir, current_path, sizeof(dir) - 1);
-            dir[sizeof(dir) - 1] = 0;
             if (start_binary_in_dir(name, args, current_disk, current_dir_cluster) >= 0)
                 return active_command_pid;
             continue;
@@ -368,15 +356,21 @@ static int start_binary(const char *name, const char *args) {
     return -1;
 }
 
+static bool unquoted_space(const char *p) {
+    return (*p == ' ' || *p == '\t') && !quoted[p - parsed];
+}
+
 static int launch_line_command(const char *line, int input_pipe, int output_pipe,
                                message_t *launch_message) {
-    while (*line == ' ' || *line == '\t') line++;
+    while (unquoted_space(line)) line++;
     if (!*line) return -1;
-    char name[64]; int n = 0;
-    while (line[n] && line[n] != ' ' && line[n] != '\t' && n < (int)sizeof(name) - 1) n++;
+    char name[QK_NAME_SIZE]; int n = 0;
+    while (line[n] && !unquoted_space(line + n) && n < (int)sizeof(name) - 1)
+        n++;
+    if (line[n] && !unquoted_space(line + n)) return -1;
     memcpy(name, line, n); name[n] = 0;
     const char *args = line + n;
-    while (*args == ' ' || *args == '\t') args++;
+    while (unquoted_space(args)) args++;
     launch_input_pipe = input_pipe;
     launch_output_pipe = output_pipe;
     defer_launch_message = launch_message != 0;
@@ -434,7 +428,6 @@ static void run_pipeline(char *commands[], int count) {
 }
 
 static int run_command(const char *line) {
-    char parsed[CMD_BUF_SIZE];
     int out = 0;
     char quote = 0;
     int pipe_positions[MAX_PIPELINE_COMMANDS - 1], pipe_count = 0;
@@ -448,6 +441,7 @@ static int run_command(const char *line) {
             if (pipe_count < MAX_PIPELINE_COMMANDS - 1) pipe_positions[pipe_count++] = out;
             else { tty_print("syntax error: pipeline has too many commands\n"); return 0; }
         }
+        quoted[out] = quote || escaped;
         parsed[out++] = c;
     }
     if (quote) { tty_print("syntax error: unmatched quote\n"); return 0; }
@@ -459,9 +453,10 @@ static int run_command(const char *line) {
             int end = i < pipe_count ? pipe_positions[i] : out;
             if (i < pipe_count) parsed[end] = 0;
             char *part = parsed + start;
-            while (*part == ' ' || *part == '\t') part++;
+            while (unquoted_space(part)) part++;
             int len = strlen(part);
-            while (len && (part[len - 1] == ' ' || part[len - 1] == '\t')) part[--len] = 0;
+            while (len && unquoted_space(part + len - 1))
+                part[--len] = 0;
             if (!*part) { tty_print("syntax error: incomplete pipeline\n"); return 0; }
             commands[i] = part;
             start = end + 1;
@@ -471,17 +466,19 @@ static int run_command(const char *line) {
         return 1;
     }
     line = parsed;
-    while (*line == ' ' || *line == '\t') line++;
+    while (unquoted_space(line)) line++;
     if (!*line) return 0;
-    char name[64]; int n = 0;
-    while (line[n] && line[n] != ' ' && line[n] != '\t' && n < (int)sizeof(name) - 1) n++;
+    char name[QK_NAME_SIZE]; int n = 0;
+    while (line[n] && !unquoted_space(line + n) && n < (int)sizeof(name) - 1)
+        n++;
+    if (line[n] && !unquoted_space(line + n)) return 0;
     memcpy(name, line, n); name[n] = 0;
     const char *args = line + n;
-    while (*args == ' ' || *args == '\t') args++;
+    while (unquoted_space(args)) args++;
     if (equal_folded(name, "cd")) {
         if (!*args) {
             current_disk = 0; current_dir_cluster = 0; dir_depth = 0; dir_stack[0] = 0;
-            cd_one("USR"); cd_one("DEFAULT");
+            cd_one(legacy_layout ? "USR/DEFAULT" : "home/default");
         } else cd_one(args);
         return 0;
     }
@@ -552,8 +549,8 @@ static int readline_feed(readline_t *rl, uint32_t code, uint32_t mods, int *ctrl
 static void start_home(void) {
     current_disk = 0; current_dir_cluster = 0; dir_depth = 0; dir_stack[0] = 0;
     rebuild_path();
-    cd_one("USR"); cd_one("DEFAULT");
-    qk_setenv("HOME=/sd0/USR/DEFAULT");
+    cd_one(legacy_layout ? "USR/DEFAULT" : "home/default");
+    qk_setenv(legacy_layout ? "HOME=/sd0/USR/DEFAULT" : "HOME=/sd0/home/default");
 }
 
 int main(void) {
@@ -565,8 +562,14 @@ int main(void) {
         if (msg.type == MSG_TERM_ATTACH && terminal_pid > 0 && msg.sender_pid == terminal_pid)
             master_pid = msg.sender_pid;
     }
+    uint32_t home;
+    legacy_layout = search_path_dir(0, "/home/default", &home) &&
+                    !search_path_dir(0, "/USR/DEFAULT", &home);
+    if (legacy_layout && search_path_dir(0, "/BIN", &legacy_bin))
+        legacy_bin = UINT32_MAX;
     start_home();
-    qk_setenv("PATH=/BIN"); qk_setenv("SHELL=reactty");
+    qk_setenv(legacy_layout ? "PATH=/BIN" : "PATH=/bin");
+    qk_setenv("SHELL=reactty");
     show_prompt();
     readline_t rl; readline_reset(&rl);
     for (;;) {

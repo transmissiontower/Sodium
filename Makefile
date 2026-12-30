@@ -36,8 +36,6 @@ LIBGCC  = $(shell $(CC) -mcpu=cortex-a57 -print-libgcc-file-name)
 KERNEL_LINKER_SCRIPT = build/kernel.ld
 LDFLAGS = -T $(KERNEL_LINKER_SCRIPT) --gc-sections -nostdlib
 
-ASSETS_DESK := $(wildcard assets/desk/*)
-ASSETS_SYS  := $(filter-out assets/images/wallpaper.png,$(wildcard assets/images/*)) $(wildcard assets/apps/*)
 
 KERNEL_C = src/kernel/core/kernel.c src/kernel/core/tick.c src/kernel/lib/util.c \
  src/drivers/timer.c src/kernel/mm/kmalloc.c src/kernel/mm/shared_buffer.c src/drivers/video/framebuffer.c \
@@ -78,7 +76,7 @@ USER_SERVICES := servers/display/display_server servers/input/input_server serve
 USER_APP_ELFS := $(addprefix $(MLIBC_USER)/,$(addsuffix .elf,$(USER_APPS) $(USER_SERVICES)))
 USER_CLIENTS := $(addprefix $(MLIBC_USER)/,runtime/path.o clients/storage_client.o \
                  clients/app_registry.o libui/gfx.o libui/window.o libui/font_atlas.o)
-USER_COMMAND_NAMES := help guide ls list cat beam hex dump touch spawn mkdir hatch exec run procs uptime clear purge kill env setenv getenv echo pwd quill nano mnt mount unmnt unmount
+USER_COMMAND_NAMES := help guide ls list cat beam hex dump touch spawn mkdir hatch ln readlink rm rmdir mv exec run procs uptime clear purge kill env setenv getenv echo pwd quill nano mnt mount unmnt unmount
 COMMAND_IMPL_guide := help
 COMMAND_IMPL_list := ls
 COMMAND_IMPL_beam := cat
@@ -132,30 +130,19 @@ $(DISK_FORMATTER): tools/format_disk.c src/abi/partition.h
 
 # Build updated binaries without replacing saved guest data. Only an explicit
 # disk or image build recreates an existing disk.
-upper_name = $(shell echo $(notdir $(1)) | tr '[:lower:]' '[:upper:]')
 disk $(DISK): | $(KERNEL_BIN) $(BOOT_SCRIPT) user_bin $(DISK_FORMATTER)
 	@set -eu; \
 	stage=$$(mktemp -d "$(dir $(DISK)).sodium.XXXXXX"); \
 	trap 'rm -rf "$$stage"' EXIT; \
 	root="$$stage/root"; \
-	mkdir -p "$$root/PRG" "$$root/BIN" "$$root/TMP" "$$root/SYS/BIN" "$$root/SYS/DAT" "$$root/SYS/LOG"; \
-	for dir in DESK DOCS DOWNLOAD PICTURES; do mkdir -p "$$root/USR/DEFAULT/$$dir"; done; \
-	$(foreach n,$(USER_APPS),cp "$(MLIBC_USER)/$(n).elf" "$$root/PRG/$(call upper_name,$(n)).ELF";) \
-	$(foreach n,$(filter-out init/init,$(USER_APPS)),cp "$$root/PRG/$(call upper_name,$(n)).ELF" "$$root/BIN/";) \
-	$(foreach n,$(USER_COMMAND_NAMES),cp "$(call command_elf,$(n))" "$$root/BIN/$(call upper_name,$(n)).ELF";) \
-	cp "assets/images/wallpaper.png" "$$root/SYS/DAT/BG.PNG"; \
-	cp "assets/fonts/IBMPlexMono-Regular.ttf" "$$root/SYS/DAT/PLEX.TTF"; \
-	cp "assets/fonts/IBMPlexMono-Medium.ttf" "$$root/SYS/DAT/PLEXMED.TTF"; \
-	cp "assets/fonts/IBMPlexMono-Bold.ttf" "$$root/SYS/DAT/PLEXBOLD.TTF"; \
-	cp "assets/fonts/JetBrainsMono-Regular.ttf" "$$root/SYS/DAT/JETBRAI.TTF"; \
-	cp "assets/fonts/MaterialSymbolsSharp.ttf" "$$root/SYS/DAT/ICONS.TTF"; \
-	cp "assets/licenses/IBM-Plex-OFL.txt" "$$root/SYS/DAT/PLEX-OFL.TXT"; \
-	cp "assets/licenses/JetBrains-Mono-OFL.txt" "$$root/SYS/DAT/JET-OFL.TXT"; \
-	cp "assets/licenses/Material-Symbols-Apache-2.0.txt" "$$root/SYS/DAT/ICONS.TXT"; \
-	cp "$(MLIBC_ROOT)/usr/MLIBC-LICENSE" "$$root/SYS/DAT/MLIBC.TXT"; \
-	cp "assets/licenses/NOTICE.txt" "$$root/SYS/DAT/NOTICE.TXT"; \
-	$(foreach f,$(ASSETS_SYS),cp "$(f)" "$$root/SYS/DAT/$(call upper_name,$(f))";) \
-	$(foreach f,$(ASSETS_DESK),cp "$(f)" "$$root/USR/DEFAULT/DESK/$(call upper_name,$(f))";) \
+	mkdir -p "$$root/apps" "$$root/bin" "$$root/tmp" "$$root/system/bin" "$$root/system/data" "$$root/system/log"; \
+	for dir in Desktop Documents Downloads Pictures; do mkdir -p "$$root/home/default/$$dir"; done; \
+	$(foreach n,$(USER_APPS),cp "$(MLIBC_USER)/$(n).elf" "$$root/apps/$(notdir $(n)).elf";) \
+	$(foreach n,$(filter-out init/init,$(USER_APPS)),cp "$$root/apps/$(notdir $(n)).elf" "$$root/bin/";) \
+	$(foreach n,$(USER_COMMAND_NAMES),cp "$(call command_elf,$(n))" "$$root/bin/$(n).elf";) \
+	cp assets/fonts/*.ttf assets/licenses/*.txt "$(MLIBC_ROOT)/usr/MLIBC-LICENSE" "$$root/system/data/"; \
+	cp assets/images/* assets/apps/* "$$root/system/data/"; \
+	for f in assets/desk/*; do if [ -f "$$f" ]; then cp "$$f" "$$root/home/default/Desktop/"; fi; done; \
 	"$(MKE2FS)" -q -t ext2 -b 4096 -I 256 -O none,filetype,sparse_super,large_file \
 		-E no_copy_xattrs -L Sodium -d "$$root" "$$stage/root.img" 64M; \
 	$(DISK_FORMATTER) "$(MKFS_FAT)" "$$stage/disk.img" 32 112 \

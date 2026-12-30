@@ -27,6 +27,9 @@ typedef struct {
 #define MSG_FILE_SAVE 304
 #define MSG_DIR_REQ 305
 #define MSG_DIR_REPLY 306
+// Buffer sizes include the terminating NUL. The ext2 name field is one byte.
+#define QK_NAME_SIZE 256
+#define QK_PATH_SIZE 1024
 #define DIR_CASE_SENSITIVE 1u // MSG_DIR_REPLY data3
 #define MSG_DIR_CREATE 307
 #define MSG_FILE_SAVE_BEGIN 308
@@ -81,6 +84,8 @@ typedef struct {
 #define MSG_ALARM 500
 #define MSG_SIGNAL 501
 #define MSG_TERM_ATTACH 600
+// Payload contains arguments, NUL, cwd, NUL, then a quoted-byte bitmap.
+// data3 points at cwd, or is zero for legacy senders.
 #define MSG_CLI_START 601
 #define MSG_TTY_OUTPUT 603
 #define MSG_PICKER_OPEN 700
@@ -90,6 +95,12 @@ typedef struct {
 #define MSG_CLIP_DATA 712
 #define MSG_FILE_MOVE 330
 #define MSG_FILE_DELETE 331
+#define MSG_DIR_REMOVE 332
+#define MSG_FILE_LINK 333
+#define MSG_FILE_SYMLINK 334
+#define MSG_FILE_READLINK 335
+#define MSG_FILE_RENAME 336
+#define MSG_FILE_UNLINK 337
 #define MSG_DISK_LIST 320
 #define MSG_DISK_LIST_REPLY 321
 #define MSG_DISK_EJECT 322
