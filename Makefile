@@ -94,7 +94,7 @@ USER_COMMAND_ELFS := $(sort $(foreach n,$(USER_COMMAND_NAMES),$(call command_elf
 USER_COMMAND_RUNTIME := $(addprefix $(MLIBC_USER)/,bin/runtime.o runtime/path.o clients/storage_client.o)
 USER_ELFS := $(USER_APP_ELFS) $(USER_COMMAND_ELFS)
 USER_FRAME := $(MLIBC_USER)/servers/display/frame.o
-USER_EXT2 := $(MLIBC_USER)/servers/storage/ext2.o
+USER_EXT2 := $(addprefix $(MLIBC_USER)/servers/storage/,ext2.o ext2_write.o)
 USER_OBJS := $(USER_EXT2) $(USER_ELFS:.elf=.o) $(USER_CLIENTS) $(USER_FRAME) $(USER_COMMAND_RUNTIME)
 -include $(sort $(USER_OBJS:.o=.d))
 

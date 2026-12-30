@@ -45,6 +45,7 @@ static uint32_t current_partition_size;
 static int is_fat32 = 0;
 static uint32_t root_cluster = 0;
 #define MAX_DISKS 8
+static bool write_failed[MAX_DISKS];
 static int disk_mounted[MAX_DISKS] = {1, 1, 1, 1, 1, 1, 1, 1};
 #define FAT_EOC_VAL (is_fat32 ? 0x0FFFFFFFu : 0xFFFFu)
 #define FAT_IS_EOC(c) (is_fat32 ? ((c) >= 0x0FFFFFF8u) : ((c) >= 0xFFF8u))
@@ -60,6 +61,7 @@ static inline uint32_t entry_cluster(const fat_dir_entry_t *e) {
 typedef struct {
     int active;
     int sender_pid;
+    uint64_t last_activity;
     int disk_idx;
     uint32_t dir_cluster;
     uint32_t expected_size;
@@ -1286,7 +1288,6 @@ static int switch_to_disk(int idx) {
 
     if (fat_cache_flush() != 0)
         return -1;
-    reset_save_session();
 
     current_disk_idx = idx;
     is_ext2 = use_ext2;
@@ -1444,10 +1445,66 @@ static void read_chunk(const message_t *msg, message_t *reply) {
     }
 }
 
-static bool select_writable_fat(int idx) {
+static bool select_writable_disk(int idx) {
     disk_info_t info;
-    return switch_to_mounted_disk(idx) == 0 && !is_ext2 &&
-           qk_disk_info(idx, &info) == 0 && !info.read_only;
+    return switch_to_mounted_disk(idx) == 0 && !write_failed[idx] &&
+           (!is_ext2 || ext2.writable) && qk_disk_info(idx, &info) == 0 && !info.read_only;
+}
+
+static int modify_ext2(ext2_operation_t op, uint32_t dir, const char *name,
+                       const uint8_t *data, uint32_t size, uint32_t destination) {
+    if (dir == 0xffffu)
+        return -1;
+    int result = ext2_modify(&ext2, op, ext2_directory(dir), name, data, size, destination);
+    // A rollback failure must survive switching away from this disk and back.
+    if (!ext2.writable)
+        write_failed[current_disk_idx] = true;
+    return result;
+}
+
+static int modify_entry(const message_t *msg) {
+    bool source = msg->type == MSG_FILE_MOVE || msg->type == MSG_FILE_DELETE;
+    int disk = (int)(source ? msg->data1 : msg->data3);
+    uint32_t dir = source ? msg->data2 : msg->data1;
+    const char *name = (const char *)msg->payload;
+    const char *end = memchr(name, 0, sizeof(save_session.filename));
+    if (!end || !*name || !select_writable_disk(disk))
+        return -1;
+    if (msg->type == MSG_FILE_MOVE) {
+        const char *path = end + 1;
+        if (!*path || !memchr(path, 0, sizeof(msg->payload) - (path - name)))
+            return -1;
+        if (is_ext2) {
+            uint32_t dest;
+            if (ext2_resolve_dir(&ext2, path, &dest))
+                return -1;
+            return modify_ext2(EXT2_MOVE, dir, name, NULL, 0, dest);
+        }
+        uint32_t dest = fat_resolve_dir_cluster(path);
+        return dest == FAT_BAD_CLUSTER ? -1 : fat_move_file_in_dir(dir, dest, name);
+    }
+    if (msg->type == MSG_FILE_DELETE)
+        return is_ext2 ? modify_ext2(EXT2_UNLINK, dir, name, NULL, 0, 0)
+                       : fat_delete_file_in_dir(dir, name);
+    if (msg->type == MSG_DIR_CREATE)
+        return is_ext2 ? modify_ext2(EXT2_MKDIR, dir, name, NULL, 0, 0)
+                       : fat_create_directory_entry(dir, name);
+    if (is_ext2)
+        return modify_ext2(EXT2_TOUCH, dir, name, NULL, 0, 0);
+    fat_dir_entry_t entry;
+    int found = fat_find_entry_lfn(dir, name, &entry, NULL, NULL);
+    if (found == -1)
+        return fat_save_file_to_dir(dir, name, NULL, 0);
+    return !found && !(entry.attributes & 0x10) ? 0 : -1;
+}
+
+static int finish_save(void) {
+    save_session_t *s = &save_session;
+    if (s->received_size != s->expected_size || !select_writable_disk(s->disk_idx))
+        return -1;
+    if (is_ext2)
+        return modify_ext2(EXT2_SAVE, s->dir_cluster, s->filename, s->buffer, s->expected_size, 0);
+    return fat_save_file_to_dir(s->dir_cluster, s->filename, s->buffer, s->expected_size);
 }
 
 #define MAX_DISK_SUBSCRIBERS 4
@@ -1505,6 +1562,8 @@ int main(void) {
                 for (int i = 0; i < MAX_FILE_READS; ++i)
                     if (reads[i].data && reads[i].disk == idx)
                         close_read(&reads[i]);
+                if (save_session.active && save_session.disk_idx == idx)
+                    reset_save_session();
                 disk_mounted[idx] = 0;
                 r.type = MSG_OK;
                 notify_disk_changed(idx, 0);
@@ -1666,55 +1725,19 @@ int main(void) {
             }
             out.reply.data1 = 0;
             send_directory_reply(msg.sender_pid, &out.reply);
-        } else if (msg.type == MSG_FILE_MOVE) {
-            int disk = (int)msg.data1;
-            uint32_t src_dir_cluster = msg.data2;
-            const char *src_filename = (const char *)msg.payload;
-            const char *end = (const char *)msg.payload + sizeof(msg.payload);
-            const char *sep = memchr(src_filename, 0, sizeof(msg.payload));
-            const char *dst_path = sep ? sep + 1 : end;
-            message_t r;
-            memset(&r, 0, sizeof(r));
-            if (src_filename[0] && dst_path < end && dst_path[0] &&
-                memchr(dst_path, 0, end - dst_path) && select_writable_fat(disk)) {
-                uint32_t dst_cluster = fat_resolve_dir_cluster(dst_path);
-                if (dst_cluster == FAT_BAD_CLUSTER) {
-                    r.type = MSG_ERROR;
-                } else {
-                    int res = fat_move_file_in_dir(src_dir_cluster, dst_cluster, src_filename);
-                    r.type = (res == 0) ? MSG_OK : MSG_ERROR;
-                }
-            } else {
-                r.type = MSG_ERROR;
-            }
-            qk_sys_ipc_send(msg.sender_pid, &r);
-        } else if (msg.type == MSG_FILE_DELETE) {
-            int disk = (int)msg.data1;
-            uint32_t dir_cluster = msg.data2;
-            const char *filename = (const char *)msg.payload;
-            message_t r;
-            memset(&r, 0, sizeof(r));
-            if (filename[0] && memchr(filename, 0, sizeof(msg.payload)) && select_writable_fat(disk)) {
-                int res = fat_delete_file_in_dir(dir_cluster, filename);
-                r.type = (res == 0) ? MSG_OK : MSG_ERROR;
-            } else {
-                r.type = MSG_ERROR;
-            }
-            qk_sys_ipc_send(msg.sender_pid, &r);
-        } else if (msg.type == MSG_DIR_CREATE) {
-            const char *name = (const char *)msg.payload;
-            int res = name[0] && memchr(name, 0, sizeof(msg.payload)) && select_writable_fat((int)msg.data3)
-                          ? fat_create_directory_entry(msg.data1, name) : -1;
-            message_t r;
-            memset(&r, 0, sizeof(r));
-            r.type = (res == 0) ? MSG_OK : MSG_ERROR;
+        } else if (msg.type == MSG_FILE_MOVE || msg.type == MSG_FILE_DELETE ||
+                   msg.type == MSG_DIR_CREATE || msg.type == MSG_FILE_TOUCH) {
+            message_t r = {.type = modify_entry(&msg) == 0 ? MSG_OK : MSG_ERROR};
             qk_sys_ipc_send(msg.sender_pid, &r);
         } else if (msg.type == MSG_FILE_SAVE_BEGIN) {
             int save_disk = (int)msg.data3;
             message_t r;
             memset(&r, 0, sizeof(r));
+            if (save_session.active && qk_get_uptime() - save_session.last_activity >= READ_LIFETIME_MS)
+                reset_save_session();
             if (save_session.active || !msg.payload[0] ||
-                !memchr(msg.payload, 0, sizeof(save_session.filename)) || !select_writable_fat(save_disk)) {
+                !memchr(msg.payload, 0, sizeof(save_session.filename)) || !select_writable_disk(save_disk) ||
+                (is_ext2 && msg.data2 > read_budget)) {
                 r.type = MSG_ERROR;
             } else {
                 uint32_t size = msg.data2;
@@ -1724,6 +1747,7 @@ int main(void) {
                 } else {
                     memset(&save_session, 0, sizeof(save_session));
                     save_session.active = 1;
+                    save_session.last_activity = qk_get_uptime();
                     save_session.disk_idx = save_disk;
                     save_session.sender_pid = msg.sender_pid;
                     save_session.dir_cluster = msg.data1;
@@ -1754,6 +1778,7 @@ int main(void) {
                     memcpy(save_session.buffer + save_session.received_size, msg.payload, chunk);
                 }
                 save_session.received_size += chunk;
+                save_session.last_activity = qk_get_uptime();
                 r.type = MSG_OK;
             }
             qk_sys_ipc_send(msg.sender_pid, &r);
@@ -1762,10 +1787,7 @@ int main(void) {
             memset(&r, 0, sizeof(r));
             r.type = MSG_ERROR;
             if (save_session.active && msg.sender_pid == save_session.sender_pid) {
-                if (save_session.received_size == save_session.expected_size &&
-                    select_writable_fat(save_session.disk_idx) &&
-                    fat_save_file_to_dir(save_session.dir_cluster, save_session.filename,
-                                         save_session.buffer, save_session.expected_size) == 0)
+                if (finish_save() == 0)
                     r.type = MSG_OK;
                 reset_save_session();
             }

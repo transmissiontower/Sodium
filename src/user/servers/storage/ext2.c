@@ -1,27 +1,6 @@
-#include "ext2.h"
+#include "ext2_internal.h"
 #include "user/runtime/libapi.h"
 #include <stdlib.h>
-#include <string.h>
-
-#define SECTOR 512u
-#define MAX_BLOCK 4096u
-#define TYPE_MASK 0xf000u
-#define DIRECTORY 0x4000u
-#define REGULAR 0x8000u
-#define FEATURE_FILETYPE 0x02u
-
-// Sodium targets little-endian AArch64. On-disk fields may be unaligned.
-static uint16_t u16(const uint8_t *p) {
-    uint16_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-static uint32_t u32(const uint8_t *p) {
-    uint32_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
 
 static int read_block(const ext2_volume_t *fs, uint32_t block, uint8_t *buf) {
     if (!block || block >= fs->blocks)
@@ -84,6 +63,14 @@ int ext2_mount(int disk, ext2_volume_t *fs) {
         fs->inodes < EXT2_ROOT || fs->inodes >= INT32_MAX ||
         (fs->inodes - 1) / fs->inodes_per_group != (fs->blocks - first - 1) / fs->blocks_per_group)
         return -1;
+    // The writer handles classic Linux ext2 layouts only. Other readable
+    // volumes remain available for browsing.
+    fs->writable = !info.read_only && rev == 1 && u32(sb + 72) == 0 &&
+                   u32(sb + 84) == 11 && !u32(sb + 232) &&
+                   fs->inodes_per_group >= 11 && !(fs->inodes % fs->inodes_per_group) &&
+                   !(fs->inodes_per_group % (fs->block_size / fs->inode_size)) &&
+                   fs->blocks_per_group >= 8 && !(fs->blocks_per_group % 8) &&
+                   u32(sb + 36) == fs->blocks_per_group;
     ext2_inode_t root;
     return read_inode(fs, EXT2_ROOT, &root) == 0 && root.mode == DIRECTORY ? 0 : -1;
 }
@@ -142,16 +129,6 @@ uint8_t *ext2_read(const ext2_volume_t *fs, const ext2_inode_t *file) {
     return data;
 }
 
-// MSG_DIR_REPLY contains newline-separated entries with 64-byte name buffers.
-static bool visible_name(const uint8_t *name, uint32_t len) {
-    if (!len || len > 63 || (name[0] == '.' && (len == 1 || (len == 2 && name[1] == '.'))))
-        return false;
-    for (uint32_t i = 0; i < len; i++)
-        if (name[i] < 32 || name[i] == '/' || name[i] == 127)
-            return false;
-    return true;
-}
-
 int ext2_list(const ext2_volume_t *fs, uint32_t dir, ext2_emit_t emit, void *ctx) {
     ext2_inode_t inode;
     if (read_inode(fs, dir, &inode) || inode.mode != DIRECTORY || !inode.size ||
@@ -163,13 +140,10 @@ int ext2_list(const ext2_volume_t *fs, uint32_t dir, ext2_emit_t emit, void *ctx
             return -1;
         for (uint32_t off = 0; off < fs->block_size;) {
             const uint8_t *p = buf + off;
-            if (fs->block_size - off < 8)
+            int rec = dir_record(fs, p, fs->block_size - off);
+            if (rec < 0)
                 return -1;
-            uint32_t ino = u32(p), rec = u16(p + 4);
-            uint32_t len = fs->filetype ? p[6] : u16(p + 6);
-            if (rec < 8 || rec % 4 || rec > fs->block_size - off || len > rec - 8 ||
-                len > 255 || ino > fs->inodes)
-                return -1;
+            uint32_t ino = u32(p), len = p[6];
             off += rec;
             if (!ino || !visible_name(p + 8, len))
                 continue;
@@ -208,22 +182,40 @@ static int match_name(void *ctx, bool directory, uint32_t ino, const char *name)
     return 1;
 }
 
-int ext2_open(const ext2_volume_t *fs, uint32_t dir, const char *path, ext2_inode_t *file) {
+static int resolve(const ext2_volume_t *fs, uint32_t dir, const char *path, uint32_t *ino) {
     if (*path == '/')
         dir = EXT2_ROOT;
     while (*path == '/')
         path++;
-    for (unsigned depth = 0; *path && depth < 64; depth++) {
+    for (unsigned depth = 0; *path; depth++) {
+        if (depth == 64)
+            return -1;
         const char *end = strchr(path, '/');
         lookup_t lookup = {.name = path, .len = end ? (size_t)(end - path) : strlen(path)};
         if (ext2_list(fs, dir, match_name, &lookup) != 1)
             return -1;
-        if (!end)
-            return read_inode(fs, lookup.ino, file) == 0 && file->mode == REGULAR ? 0 : -1;
         dir = lookup.ino;
+        if (!end)
+            break;
         path = end;
         while (*path == '/')
             path++;
     }
-    return -1;
+    *ino = dir;
+    return 0;
+}
+
+int ext2_open(const ext2_volume_t *fs, uint32_t dir, const char *path, ext2_inode_t *file) {
+    uint32_t ino;
+    size_t len = strlen(path);
+    if (!len || path[len - 1] == '/' || resolve(fs, dir, path, &ino))
+        return -1;
+    return read_inode(fs, ino, file) == 0 && file->mode == REGULAR ? 0 : -1;
+}
+
+int ext2_resolve_dir(const ext2_volume_t *fs, const char *path, uint32_t *ino) {
+    ext2_inode_t dir;
+    if (*path != '/' || resolve(fs, EXT2_ROOT, path, ino))
+        return -1;
+    return read_inode(fs, *ino, &dir) == 0 && dir.mode == DIRECTORY ? 0 : -1;
 }

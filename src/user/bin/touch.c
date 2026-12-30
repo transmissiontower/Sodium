@@ -11,7 +11,10 @@ void command_main(const char *path) {
         tty_print("touch: bad path.\n");
         return;
     }
-    if (storage_send_file(storage_pid, dc, en, 0, 0, current_disk) == 0)
+    message_t msg = {.type = MSG_FILE_TOUCH, .data1 = dc, .data3 = (uint32_t)current_disk};
+    message_t reply;
+    strcpy((char *)msg.payload, en);
+    if (!qk_ipc_send_recv(storage_pid, &msg, &reply) && reply.type == MSG_OK)
         tty_print("touch: done.\n");
     else
         tty_print("touch: failed.\n");

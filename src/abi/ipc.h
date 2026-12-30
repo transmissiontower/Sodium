@@ -34,6 +34,7 @@ typedef struct {
 #define MSG_FILE_SAVE_END 310
 #define MSG_FILE_READ 311
 #define MSG_FILE_PEEK 312
+#define MSG_FILE_TOUCH 313
 #define MSG_WIN_SET_PIXEL 55
 #define MSG_WIN_DRAW_LINE 56
 #define MSG_WIN_DRAW_RECT 57
