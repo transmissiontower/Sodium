@@ -1,4 +1,5 @@
 #include "user/servers/storage/fat.h"
+#include "ext2.h"
 #include "abi/ipc.h"
 #include <stdbool.h>
 #include <stdlib.h>
@@ -36,7 +37,9 @@ static uint32_t fat_cached_sector = 0xFFFFFFFFu;
 static uint8_t fat_cache_buf[512];
 static int fat_cache_dirty = 0;
 static uint32_t fat_next_free_hint = 2;
-static int current_disk_idx = 0;
+static int current_disk_idx = -1;
+static bool is_ext2;
+static ext2_volume_t ext2;
 static uint32_t current_partition_lba;
 static uint32_t current_partition_size;
 static int is_fat32 = 0;
@@ -1276,7 +1279,9 @@ static int switch_to_disk(int idx) {
 
     uint8_t boot_buf[512];
     fat_volume_t volume;
-    if (read_current_boot_sector(idx, boot_buf, &volume) != 0)
+    ext2_volume_t next_ext2;
+    bool use_ext2 = read_current_boot_sector(idx, boot_buf, &volume) != 0;
+    if (use_ext2 && (idx == 0 || ext2_mount(idx, &next_ext2) != 0))
         return -1;
 
     if (fat_cache_flush() != 0)
@@ -1284,7 +1289,13 @@ static int switch_to_disk(int idx) {
     reset_save_session();
 
     current_disk_idx = idx;
-    load_fat_volume(boot_buf, &volume);
+    is_ext2 = use_ext2;
+    if (is_ext2) {
+        ext2 = next_ext2;
+        current_partition_size = 0;
+    } else {
+        load_fat_volume(boot_buf, &volume);
+    }
     return 0;
 }
 
@@ -1334,6 +1345,40 @@ static file_read_t *reserve_read(uint32_t size) {
     }
 }
 
+// Directory ID 0 is the root and 0xffff selects a path from the root.
+// Skip the reserved ID when mapping ext2 inode numbers to IPC handles.
+static uint32_t ext2_directory(uint32_t id) {
+    if (!id || id == 0xffffu)
+        return EXT2_ROOT;
+    return id > 0xffffu ? id - 1 : id;
+}
+
+typedef struct {
+    int pid;
+    message_t reply;
+    size_t used;
+} directory_reply_t;
+
+static int append_entry(void *ctx, bool directory, uint32_t id, const char *name) {
+    directory_reply_t *out = ctx;
+    if (is_ext2 && id >= 0xffffu)
+        id++;
+    char line[80];
+    int len = snprintf(line, sizeof(line), "%d|%u|%.63s\n", directory, id, name);
+    if (len < 0 || (size_t)len >= sizeof(line))
+        return -1;
+    if (out->used + len >= sizeof(out->reply.payload)) {
+        out->reply.data1 = 1;
+        if (send_directory_reply(out->pid, &out->reply) != 0)
+            return -1;
+        out->used = 0;
+        memset(out->reply.payload, 0, sizeof(out->reply.payload));
+    }
+    memcpy(out->reply.payload + out->used, line, len);
+    out->used += len;
+    return 0;
+}
+
 static void open_file(const message_t *msg, message_t *reply) {
     reply->type = MSG_ERROR;
     uint64_t now = qk_get_uptime();
@@ -1345,23 +1390,34 @@ static void open_file(const message_t *msg, message_t *reply) {
         return;
     uint32_t dir = msg->data1;
     const char *leaf = (const char *)msg->payload;
-    if (dir == 0xFFFFu && fat_resolve_path(leaf, &dir, &leaf) != 0)
+    if (!memchr(leaf, 0, sizeof(msg->payload)))
         return;
     fat_dir_entry_t entry;
-    if (fat_find_entry_lfn(dir, leaf, &entry, 0, 0) != 0 || (entry.attributes & 0x10))
-        return;
-    if (entry.file_size) {
-        file_read_t *file = reserve_read(entry.file_size);
+    ext2_inode_t inode;
+    uint32_t size;
+    if (is_ext2) {
+        if (ext2_open(&ext2, ext2_directory(dir), leaf, &inode))
+            return;
+        size = inode.size;
+    } else {
+        if (dir == 0xFFFFu && fat_resolve_path(leaf, &dir, &leaf) != 0)
+            return;
+        if (fat_find_entry_lfn(dir, leaf, &entry, 0, 0) != 0 || (entry.attributes & 0x10))
+            return;
+        size = entry.file_size;
+    }
+    if (size) {
+        file_read_t *file = reserve_read(size);
         if (!file)
             return;
-        uint8_t *data = fat_read_file_server(entry_cluster(&entry), entry.file_size);
+        uint8_t *data = is_ext2 ? ext2_read(&ext2, &inode) : fat_read_file_server(entry_cluster(&entry), size);
         if (!data)
             return;
         *file = (file_read_t){.pid = msg->sender_pid, .disk = disk, .data = data,
-                              .size = entry.file_size, .opened = qk_get_uptime()};
+                              .size = size, .opened = qk_get_uptime()};
     }
     reply->type = MSG_FILE_SIZE;
-    reply->data1 = entry.file_size;
+    reply->data1 = size;
 }
 
 static void read_chunk(const message_t *msg, message_t *reply) {
@@ -1388,9 +1444,10 @@ static void read_chunk(const message_t *msg, message_t *reply) {
     }
 }
 
-static bool disk_is_writable(int idx) {
+static bool select_writable_fat(int idx) {
     disk_info_t info;
-    return qk_disk_info(idx, &info) == 0 && !info.read_only;
+    return switch_to_mounted_disk(idx) == 0 && !is_ext2 &&
+           qk_disk_info(idx, &info) == 0 && !info.read_only;
 }
 
 #define MAX_DISK_SUBSCRIBERS 4
@@ -1414,9 +1471,7 @@ int main(void) {
     // Leave space for client copies, executable loading and display surfaces.
     read_budget = total / 8;
     qk_set_proc_name(-1, "storage");
-    uint8_t boot_buf[512];
-    fat_volume_t volume;
-    if (read_current_boot_sector(current_disk_idx, boot_buf, &volume) != 0) {
+    if (switch_to_disk(0) != 0) {
         message_t msg;
         while (1) {
             qk_ipc_recv(&msg);
@@ -1424,7 +1479,6 @@ int main(void) {
             qk_sys_ipc_send(msg.sender_pid, &resp);
         }
     }
-    load_fat_volume(boot_buf, &volume);
     message_t msg;
     while (1) {
         qk_ipc_recv(&msg);
@@ -1507,18 +1561,21 @@ int main(void) {
             qk_sys_ipc_send(msg.sender_pid, &reply);
         } else if (msg.type == MSG_DIR_REQ) {
             int req_disk = (int)msg.data3;
+            directory_reply_t out = {.pid = msg.sender_pid,
+                                     .reply = {.type = MSG_DIR_REPLY, .data2 = msg.data2}};
             if (switch_to_mounted_disk(req_disk) != 0) {
-                message_t r = {.type = MSG_DIR_REPLY, .data1 = 0, .data2 = msg.data2};
-                send_directory_reply(msg.sender_pid, &r);
+                send_directory_reply(msg.sender_pid, &out.reply);
+                continue;
+            }
+            if (is_ext2) {
+                out.reply.data3 = DIR_CASE_SENSITIVE;
+                if (ext2_list(&ext2, ext2_directory(msg.data1), append_entry, &out))
+                    memset(out.reply.payload, 0, sizeof(out.reply.payload));
             } else {
                 uint32_t cluster = msg.data1;
                 int fat16_root = (!is_fat32 && cluster == 0);
                 if (is_fat32 && cluster == 0)
                     cluster = root_cluster;
-                message_t r = {.type = MSG_DIR_REPLY, .data2 = msg.data2};
-                int lp = 0;
-                char lb[128];
-                memset(lb, 0, sizeof(lb));
                 char lfn_buf[64];
                 int lfn_valid = 0;
                 memset(lfn_buf, 0, 64);
@@ -1588,26 +1645,10 @@ int main(void) {
                         }
                         lfn_valid = 0;
                         memset(lfn_buf, 0, 64);
-                        char info[80];
-                        int ilen = snprintf(info, sizeof(info), "%d|%u|%.63s",
-                                            !!(e[di].attributes & 0x10), entry_cluster(&e[di]), name);
-                        if (ilen < 0 || (size_t)ilen >= sizeof(info)) {
+                        if (append_entry(&out, !!(e[di].attributes & 0x10), entry_cluster(&e[di]), name)) {
                             send_failed = 1;
                             break;
                         }
-                        if (lp + ilen + 2 > 127) {
-                            memcpy(r.payload, lb, 128);
-                            r.data1 = 1;
-                            if (send_directory_reply(msg.sender_pid, &r) != 0) {
-                                send_failed = 1;
-                                break;
-                            }
-                            lp = 0;
-                            memset(lb, 0, sizeof(lb));
-                        }
-                        memcpy(lb + lp, info, ilen);
-                        lp += ilen;
-                        lb[lp++] = '\n';
                     }
                     if (send_failed) break;
                     if (!done && !fat16_root) {
@@ -1621,18 +1662,21 @@ int main(void) {
                         done = 1;
                     }
                 }
-                memcpy(r.payload, lb, 128);
-                r.data1 = 0;
-                if (!send_failed) send_directory_reply(msg.sender_pid, &r);
+                if (send_failed) continue;
             }
+            out.reply.data1 = 0;
+            send_directory_reply(msg.sender_pid, &out.reply);
         } else if (msg.type == MSG_FILE_MOVE) {
             int disk = (int)msg.data1;
             uint32_t src_dir_cluster = msg.data2;
             const char *src_filename = (const char *)msg.payload;
-            const char *dst_path = src_filename + strlen(src_filename) + 1;
+            const char *end = (const char *)msg.payload + sizeof(msg.payload);
+            const char *sep = memchr(src_filename, 0, sizeof(msg.payload));
+            const char *dst_path = sep ? sep + 1 : end;
             message_t r;
             memset(&r, 0, sizeof(r));
-            if (disk_is_writable(disk) && switch_to_mounted_disk(disk) == 0 && src_filename[0] && dst_path[0]) {
+            if (src_filename[0] && dst_path < end && dst_path[0] &&
+                memchr(dst_path, 0, end - dst_path) && select_writable_fat(disk)) {
                 uint32_t dst_cluster = fat_resolve_dir_cluster(dst_path);
                 if (dst_cluster == FAT_BAD_CLUSTER) {
                     r.type = MSG_ERROR;
@@ -1650,7 +1694,7 @@ int main(void) {
             const char *filename = (const char *)msg.payload;
             message_t r;
             memset(&r, 0, sizeof(r));
-            if (disk_is_writable(disk) && switch_to_mounted_disk(disk) == 0 && filename[0]) {
+            if (filename[0] && memchr(filename, 0, sizeof(msg.payload)) && select_writable_fat(disk)) {
                 int res = fat_delete_file_in_dir(dir_cluster, filename);
                 r.type = (res == 0) ? MSG_OK : MSG_ERROR;
             } else {
@@ -1659,7 +1703,8 @@ int main(void) {
             qk_sys_ipc_send(msg.sender_pid, &r);
         } else if (msg.type == MSG_DIR_CREATE) {
             const char *name = (const char *)msg.payload;
-            int res = disk_is_writable(current_disk_idx) ? fat_create_directory_entry(msg.data1, name) : -1;
+            int res = name[0] && memchr(name, 0, sizeof(msg.payload)) && select_writable_fat((int)msg.data3)
+                          ? fat_create_directory_entry(msg.data1, name) : -1;
             message_t r;
             memset(&r, 0, sizeof(r));
             r.type = (res == 0) ? MSG_OK : MSG_ERROR;
@@ -1668,8 +1713,8 @@ int main(void) {
             int save_disk = (int)msg.data3;
             message_t r;
             memset(&r, 0, sizeof(r));
-            if (save_session.active || !disk_is_writable(save_disk) ||
-                switch_to_mounted_disk(save_disk) != 0) {
+            if (save_session.active || !msg.payload[0] ||
+                !memchr(msg.payload, 0, sizeof(save_session.filename)) || !select_writable_fat(save_disk)) {
                 r.type = MSG_ERROR;
             } else {
                 uint32_t size = msg.data2;
@@ -1718,8 +1763,7 @@ int main(void) {
             r.type = MSG_ERROR;
             if (save_session.active && msg.sender_pid == save_session.sender_pid) {
                 if (save_session.received_size == save_session.expected_size &&
-                    disk_is_writable(save_session.disk_idx) &&
-                    switch_to_mounted_disk(save_session.disk_idx) == 0 &&
+                    select_writable_fat(save_session.disk_idx) &&
                     fat_save_file_to_dir(save_session.dir_cluster, save_session.filename,
                                          save_session.buffer, save_session.expected_size) == 0)
                     r.type = MSG_OK;

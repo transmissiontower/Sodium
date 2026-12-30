@@ -52,7 +52,7 @@ static int gfx_h = 0;
 static int win_id = -1;
 #define MAX_DEPTH 12
 static uint32_t dir_stack[MAX_DEPTH];
-static char dir_names[MAX_DEPTH][16];
+static char dir_names[MAX_DEPTH][64];
 static int dir_depth = 0;
 static int forward_depth;
 static uint32_t cur_cluster = 0;
@@ -342,17 +342,17 @@ static int navigate_to_path(const char *path) {
         return 0;
     int depth = 0;
     uint32_t clusters[MAX_DEPTH] = {0};
-    char names[MAX_DEPTH][16] = {{0}};
+    char names[MAX_DEPTH][64] = {{0}};
     const char *p = path + 1;
     while (*p) {
-        char seg[16];
+        char seg[64];
         int si = 0;
-        while (*p && *p != '/' && si < 15)
+        while (*p && *p != '/' && si < 63)
             seg[si++] = *p++;
         seg[si] = 0;
         if (*p && *p != '/')
             return 0;
-        if (*p == '/')
+        while (*p == '/')
             p++;
         if (si == 0)
             continue;
@@ -395,7 +395,8 @@ static int navigate_to_path(const char *path) {
                 nm[ni] = 0;
                 if (*rp == '\n')
                     rp++;
-                if (is_d && ni > 0 && str_eq_ci(seg, nm)) {
+                if (is_d && ni > 0 && ((resp.data3 & DIR_CASE_SENSITIVE)
+                                           ? !strcmp(seg, nm) : str_eq_ci(seg, nm))) {
                     found = 1;
                     fc = (uint32_t)cl;
                 }
@@ -1217,21 +1218,25 @@ static int open_associated(const char *filename, const char *file_path) {
     return 1;
 }
 
-static void picker_build_path(char *out, int outsz, const char *name) {
-    strncpy(out, cur_path, outsz - 20);
-    int plen = strlen(out);
-    if (plen > 0 && out[plen - 1] != '/')
-        out[plen++] = '/';
-    strncpy(out + plen, name, outsz - plen - 1);
-    out[outsz - 1] = 0;
+static void build_file_path(char *out, size_t size, const char *name) {
+    size_t len = strlen(cur_path);
+    const char *separator = len && cur_path[len - 1] != '/' ? "/" : "";
+    if (len + strlen(separator) + strlen(name) >= size) {
+        out[0] = 0;
+        return;
+    }
+    strcpy(out, cur_path);
+    strcat(out, separator);
+    strcat(out, name);
 }
 static void picker_send_result(const char *path) {
+    if (!path || !*path) return;
     message_t r;
     memset(&r, 0, sizeof(r));
     r.type = MSG_PICKER_RESULT;
     r.data1 = 1;
-    if (path)
-        strncpy((char *)r.payload, path, sizeof(r.payload) - 1);
+    r.data3 = (uint32_t)fm_disk_idx;
+    strncpy((char *)r.payload, path, sizeof(r.payload) - 1);
     qk_sys_ipc_send(requester_pid, &r);
     qk_sys_exit(0);
 }
@@ -1254,7 +1259,7 @@ static void launch_entry(int idx) {
         if (search_active)
             search_path(fp, matches[idx]);
         else
-            picker_build_path(fp, sizeof(fp), e->name);
+            build_file_path(fp, sizeof(fp), e->name);
         picker_send_result(fp);
         return;
     }
@@ -1274,6 +1279,10 @@ static void launch_entry(int idx) {
         render();
         return;
     }
+
+    // storage_spawn resolves paths on disk 0. Keep ELF launches local to that disk.
+    if (fm_disk_idx != 0 && !e->is_dir && str_ends_ext(e->name, "ELF"))
+        return;
 
     if (search_active) {
         char fp[96];
@@ -1296,12 +1305,11 @@ static void launch_entry(int idx) {
         return;
     }
     if (e->is_dir) {
-        if (dir_depth < MAX_DEPTH - 1) {
+        if (dir_depth < MAX_DEPTH - 1 && strlen(cur_path) + strlen(e->name) + 1 <= 126) {
             dir_depth++;
             forward_depth = dir_depth;
             dir_stack[dir_depth] = e->cluster;
-            strncpy(dir_names[dir_depth], e->name, 15);
-            dir_names[dir_depth][15] = 0;
+            strcpy(dir_names[dir_depth], e->name);
             cur_cluster = e->cluster;
         }
         rebuild_path();
@@ -1310,12 +1318,8 @@ static void launch_entry(int idx) {
         return;
     }
     char full_path[128];
-    strncpy(full_path, cur_path, sizeof(full_path) - 20);
-    int plen = strlen(full_path);
-    if (plen > 0 && full_path[plen - 1] != '/')
-        full_path[plen++] = '/';
-    strncpy(full_path + plen, e->name, sizeof(full_path) - plen - 1);
-    full_path[sizeof(full_path) - 1] = 0;
+    build_file_path(full_path, sizeof(full_path), e->name);
+    if (!full_path[0]) return;
     if (open_associated(e->name, full_path))
         return;
     if (str_ends_ext(e->name, "ELF")) {
@@ -1572,7 +1576,7 @@ int main(void) {
                                 launch_entry(selected);
                             } else if (picker_mode == 2 && picker_filename[0]) {
                                 char fp[128];
-                                picker_build_path(fp, sizeof(fp), picker_filename);
+                                build_file_path(fp, sizeof(fp), picker_filename);
                                 picker_send_result(fp);
                             }
                         } else if (picker_mode == 2 && !search_active && cx >= picker_field_x() &&
@@ -1648,7 +1652,7 @@ int main(void) {
                         } else if (sc == KEY_ENTER) {
                             if (picker_filename[0]) {
                                 char fp[128];
-                                picker_build_path(fp, sizeof(fp), picker_filename);
+                                build_file_path(fp, sizeof(fp), picker_filename);
                                 picker_send_result(fp);
                             }
                         } else if (sc == KEY_BACKSPACE) {
@@ -1821,7 +1825,8 @@ int main(void) {
                 const char *drop_fn = (const char *)(msg.payload + 8);
                 int drop_src_pid = (int)msg.data3;
                 if (drop_fn[0]) {
-                    if ((int)src_disk == fm_disk_idx) {
+                    bool same_disk = (int)src_disk == fm_disk_idx;
+                    if (same_disk) {
 
                         message_t mv;
                         memset(&mv, 0, sizeof(mv));
@@ -1839,7 +1844,11 @@ int main(void) {
                         message_t reply;
                         qk_ipc_recv(&reply);
                         qk_reap_child_exit(&reply);
-                    } else {
+                        load_dir();
+                    }
+                    /* Cross-disk moves disabled until copies handle name conflicts
+                       and the source can be removed safely.
+                    else {
                         uint32_t size;
                         void *data = storage_read_file_at(storage_pid, src_disk, src_cluster2,
                                                           drop_fn, &size);
@@ -1852,13 +1861,12 @@ int main(void) {
                         }
                         free(data);
                     }
-                    load_dir();
-
+                    */
                     if (drop_src_pid > 0) {
                         message_t reload;
                         memset(&reload, 0, sizeof(reload));
                         reload.type = MSG_DRAG_CANCEL;
-                        reload.data1 = 1;
+                        reload.data1 = same_disk;
                         qk_sys_ipc_send(drop_src_pid, &reload);
                     }
                 }

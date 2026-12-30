@@ -17,26 +17,15 @@ int resolve_target(const char *input, uint32_t *out_dir, char *out_name) {
     if (!input || !*input)
         return -1;
     char tmp[128];
-    strncpy(tmp, input, 127);
-    tmp[127] = 0;
-    int len = strlen(tmp);
+    size_t len = strlen(input);
+    if (len >= sizeof(tmp))
+        return -1;
+    memcpy(tmp, input, len + 1);
     while (len > 1 && tmp[len - 1] == '/')
         tmp[--len] = 0;
-    if (!tmp[0] || (tmp[0] == '/' && !tmp[1]))
+    if (!strcmp(tmp, "/") ||
+        qk_path_resolve_ext(current_disk, current_dir_cluster, tmp, out_dir, out_name))
         return -1;
-    if (strstr(tmp, "/")) {
-        if (qk_path_resolve_ext(current_dir_cluster, tmp, out_dir, out_name) != 0)
-            return -1;
-        if (out_name)
-            out_name[15] = 0;
-    } else {
-        if (out_dir)
-            *out_dir = current_dir_cluster;
-        if (out_name) {
-            strncpy(out_name, tmp, 15);
-            out_name[15] = 0;
-        }
-    }
     return 0;
 }
 
@@ -46,7 +35,7 @@ void *read_file(const char *filename, uint32_t *out_size) {
     if (filename[0] == '/') {
         dir = 0xFFFFu;
     } else if (strchr(filename, '/')) {
-        if (qk_path_resolve_ext(current_dir_cluster, filename, &dir, name) != 0)
+        if (qk_path_resolve_ext(current_disk, current_dir_cluster, filename, &dir, name) != 0)
             return 0;
         filename = name;
     }
@@ -58,7 +47,7 @@ int save_file(const char *path, const char *data, uint32_t size) {
     char en[64];
     if (resolve_target(path, &dc, en) != 0)
         return -1;
-    return storage_send_file(storage_pid, dc, en, (const uint8_t *)data, size, 0);
+    return storage_send_file(storage_pid, dc, en, (const uint8_t *)data, size, current_disk);
 }
 
 int read_line_blocking(char *out, int max_len) {

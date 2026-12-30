@@ -23,7 +23,7 @@ static int name_equals(const char *a, const char *b) {
     }
     return (*a == 0 && *b == 0);
 }
-static int dir_lookup(int storage_pid, uint32_t dir_cluster, const char *target,
+static int dir_lookup(int storage_pid, int disk, uint32_t dir_cluster, const char *target,
                       dir_entry_info_t *out_entry) {
     if (!target || !*target)
         return -1;
@@ -31,6 +31,7 @@ static int dir_lookup(int storage_pid, uint32_t dir_cluster, const char *target,
     memset(&req, 0, sizeof(req));
     req.type = MSG_DIR_REQ;
     req.data1 = dir_cluster;
+    req.data3 = (uint32_t)disk;
     qk_sys_ipc_send(storage_pid, &req);
     int found = 0;
     while (1) {
@@ -61,7 +62,8 @@ static int dir_lookup(int storage_pid, uint32_t dir_cluster, const char *target,
             entry.name[ni] = 0;
             if (*ptr == '\n')
                 ptr++;
-            if (!found && name_equals(entry.name, target)) {
+            if (!found && ((resp.data3 & DIR_CASE_SENSITIVE) ? !strcmp(entry.name, target)
+                                                           : name_equals(entry.name, target))) {
                 if (out_entry)
                     *out_entry = entry;
                 found = 1;
@@ -72,7 +74,7 @@ static int dir_lookup(int storage_pid, uint32_t dir_cluster, const char *target,
     }
     return found ? 0 : -1;
 }
-int qk_path_resolve_ext(uint32_t start_cluster, const char *path, uint32_t *out_dir_cluster,
+int qk_path_resolve_ext(int disk, uint32_t start_cluster, const char *path, uint32_t *out_dir_cluster,
                         char *out_name) {
     int storage_pid = qk_get_server_pid(QK_SERVER_STORAGE);
     if (storage_pid < 0)
@@ -96,14 +98,14 @@ int qk_path_resolve_ext(uint32_t start_cluster, const char *path, uint32_t *out_
     while (*p) {
         si = 0;
         while (*p && *p != '/') {
-            if (si < 63)
-                segment[si++] = *p;
-            p++;
+            if (si == 63)
+                return -1;
+            segment[si++] = *p++;
         }
         segment[si] = 0;
         if (*p == '/') {
             dir_entry_info_t entry;
-            if (dir_lookup(storage_pid, current_cluster, segment, &entry) != 0 || !entry.is_dir) {
+            if (dir_lookup(storage_pid, disk, current_cluster, segment, &entry) != 0 || !entry.is_dir) {
                 return -1;
             }
             current_cluster = entry.cluster;
@@ -120,7 +122,4 @@ int qk_path_resolve_ext(uint32_t start_cluster, const char *path, uint32_t *out_
         }
     }
     return -1;
-}
-int qk_path_resolve(const char *path, uint32_t *out_dir_cluster, char *out_name) {
-    return qk_path_resolve_ext(0, path, out_dir_cluster, out_name);
 }

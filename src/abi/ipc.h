@@ -27,6 +27,7 @@ typedef struct {
 #define MSG_FILE_SAVE 304
 #define MSG_DIR_REQ 305
 #define MSG_DIR_REPLY 306
+#define DIR_CASE_SENSITIVE 1u // MSG_DIR_REPLY data3
 #define MSG_DIR_CREATE 307
 #define MSG_FILE_SAVE_BEGIN 308
 #define MSG_FILE_SAVE_CHUNK 309

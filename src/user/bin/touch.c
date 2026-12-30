@@ -11,7 +11,7 @@ void command_main(const char *path) {
         tty_print("touch: bad path.\n");
         return;
     }
-    if (storage_send_file(storage_pid, dc, en, 0, 0, 0) == 0)
+    if (storage_send_file(storage_pid, dc, en, 0, 0, current_disk) == 0)
         tty_print("touch: done.\n");
     else
         tty_print("touch: failed.\n");

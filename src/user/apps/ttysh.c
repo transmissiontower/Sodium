@@ -1,5 +1,6 @@
 #include "abi/ipc.h"
 #include <stdbool.h>
+#include <stdlib.h>
 #include "user/clients/storage_client.h"
 #include <string.h>
 #include "user/runtime/libapi.h"
@@ -30,7 +31,7 @@ static uint32_t current_dir_cluster;
 static int current_disk;
 static char current_path[128] = "/";
 static uint32_t dir_stack[MAX_PATH_DEPTH];
-static char dir_names[MAX_PATH_DEPTH][16];
+static char dir_names[MAX_PATH_DEPTH][64];
 static int dir_depth;
 static char history[HISTORY_MAX][CMD_BUF_SIZE];
 static int history_count;
@@ -120,14 +121,14 @@ static const char *display_path(void) {
 
 static uint32_t directory_request_id;
 
-static int request_directory(uint32_t cluster, uint32_t *request_id) {
+static int request_directory(int disk, uint32_t cluster, uint32_t *request_id) {
     message_t req;
     memset(&req, 0, sizeof(req));
     req.type = MSG_DIR_REQ;
     req.data1 = cluster;
     req.data2 = ++directory_request_id;
     if (!req.data2) req.data2 = ++directory_request_id;
-    req.data3 = (uint32_t)current_disk;
+    req.data3 = (uint32_t)disk;
     if (qk_sys_ipc_send(storage_pid, &req) != 0) return -1;
     *request_id = req.data2;
     return 0;
@@ -148,10 +149,10 @@ static int receive_directory_reply(uint32_t request_id, message_t *reply) {
     }
 }
 
-static int dir_lookup(uint32_t cluster, const char *target, dir_entry_info_t *out) {
-    if (!target || !*target || current_disk < 0) return -1;
+static int dir_lookup(int disk, uint32_t cluster, const char *target, dir_entry_info_t *out) {
+    if (!target || !*target || disk < 0) return -1;
     uint32_t request_id;
-    if (request_directory(cluster, &request_id) != 0) return -1;
+    if (request_directory(disk, cluster, &request_id) != 0) return -1;
     int found = 0;
     dir_entry_info_t match;
     for (;;) {
@@ -171,7 +172,11 @@ static int dir_lookup(uint32_t cluster, const char *target, dir_entry_info_t *ou
             while (*p && *p != '\n' && n < (int)sizeof(e.name) - 1) e.name[n++] = *p++;
             e.name[n] = 0;
             if (*p == '\n') p++;
-            if (!found && equal_folded(e.name, target)) { match = e; found = 1; }
+            if (!found && ((resp.data3 & DIR_CASE_SENSITIVE) ? !strcmp(e.name, target)
+                                                           : equal_folded(e.name, target))) {
+                match = e;
+                found = 1;
+            }
         }
         if (!resp.data1) break;
     }
@@ -179,8 +184,8 @@ static int dir_lookup(uint32_t cluster, const char *target, dir_entry_info_t *ou
     return found ? 0 : -1;
 }
 
-static int search_path_dir(const char *path, uint32_t *cluster_out) {
-    if (!path || !cluster_out || current_disk < 0) return -1;
+static int search_path_dir(int disk, const char *path, uint32_t *cluster_out) {
+    if (!path || !cluster_out || disk < 0) return -1;
     uint32_t cluster = 0;
     char component[64];
     while (*path == '/') path++;
@@ -192,7 +197,7 @@ static int search_path_dir(const char *path, uint32_t *cluster_out) {
         while (*path == '/') path++;
         if (!n) continue;
         dir_entry_info_t entry;
-        if (dir_lookup(cluster, component, &entry) != 0 || !entry.is_dir) return -1;
+        if (dir_lookup(disk, cluster, component, &entry) != 0 || !entry.is_dir) return -1;
         cluster = entry.cluster;
     }
     *cluster_out = cluster;
@@ -209,12 +214,11 @@ static void cd_one(const char *target) {
         memset(dir_stack, 0, sizeof(dir_stack)); memset(dir_names, 0, sizeof(dir_names));
         rebuild_path(); return;
     }
-    int old_disk = current_disk;
     int disk = current_disk;
     int depth = dir_depth;
     uint32_t cluster = current_dir_cluster;
     uint32_t stack[MAX_PATH_DEPTH];
-    char names[MAX_PATH_DEPTH][16];
+    char names[MAX_PATH_DEPTH][64];
     memcpy(stack, dir_stack, sizeof(stack));
     memcpy(names, dir_names, sizeof(names));
     int absolute = target[0] == '/';
@@ -228,7 +232,7 @@ static void cd_one(const char *target) {
     while (*p) {
         char part[64]; int n = 0;
         while (*p && *p != '/' && n < (int)sizeof(part) - 1) part[n++] = *p++;
-        while (*p && *p != '/') p++;
+        if (*p && *p != '/') { failed = 1; break; }
         while (*p == '/') p++;
         part[n] = 0;
         if (!n || equal_folded(part, ".")) continue;
@@ -245,10 +249,9 @@ static void cd_one(const char *target) {
             continue;
         }
         if (disk < 0) { failed = 1; break; }
-        current_disk = disk;
         dir_entry_info_t entry;
         if (depth >= MAX_PATH_DEPTH - 1 ||
-            dir_lookup(cluster, part, &entry) != 0 || !entry.is_dir) {
+            dir_lookup(disk, cluster, part, &entry) != 0 || !entry.is_dir) {
             failed = 1; break;
         }
         stack[++depth] = cluster;
@@ -256,36 +259,10 @@ static void cd_one(const char *target) {
         names[depth][sizeof(names[depth]) - 1] = 0;
         cluster = entry.cluster;
     }
-    current_disk = failed ? old_disk : disk;
     if (failed) { tty_print("cd: not a directory\n"); return; }
-    current_dir_cluster = cluster; dir_depth = depth;
+    current_disk = disk; current_dir_cluster = cluster; dir_depth = depth;
     memcpy(dir_stack, stack, sizeof(stack)); memcpy(dir_names, names, sizeof(names));
     rebuild_path();
-}
-
-static void *read_file(const char *path, uint32_t *size_out) {
-    message_t req, resp;
-    memset(&req, 0, sizeof(req));
-    req.type = MSG_FILE_OPEN;
-    req.data3 = (uint32_t)current_disk;
-    if (path[0] == '/') {
-        req.data1 = 0xFFFF;
-        strncpy((char *)req.payload, path, sizeof(req.payload) - 1);
-    } else {
-        req.data1 = current_dir_cluster;
-        strncpy((char *)req.payload, path, 12);
-    }
-    if (qk_ipc_send_recv(storage_pid, &req, &resp) || resp.type != MSG_FILE_SIZE) return 0;
-    uint32_t size = resp.data1;
-    if (!size || size > 0x4000000U - 8 * 1024 * 1024 - 20) return 0;
-    uint8_t *buf = qk_map_anon(size);
-    if (!buf) return 0;
-    if (storage_read_data(storage_pid, buf, size) != 0) {
-        qk_unmap_anon(buf, size);
-        return 0;
-    }
-    *size_out = size;
-    return buf;
 }
 
 static int command_name_matches(const char *entry, const char *command) {
@@ -305,10 +282,10 @@ static int executable_name_matches(const char *entry, const char *command) {
 }
 
 static int start_binary_in_dir(const char *name, const char *args,
-                               const char *dir_path, uint32_t dir_cluster) {
+                               int disk, uint32_t dir_cluster) {
     uint32_t request_id;
-    if (request_directory(dir_cluster, &request_id) != 0) return -1;
-    char path[128] = {0};
+    if (request_directory(disk, dir_cluster, &request_id) != 0) return -1;
+    char executable[64] = {0};
     for (;;) {
         message_t resp;
         if (receive_directory_reply(request_id, &resp) != 0) return -1;
@@ -323,33 +300,18 @@ static int start_binary_in_dir(const char *name, const char *args,
             while (*p && *p != '\n' && n < (int)sizeof(entry) - 1) entry[n++] = *p++;
             entry[n] = 0;
             if (*p == '\n') p++;
-            if (path[0] || is_dir || !executable_name_matches(entry, name)) continue;
-            int plen = 0, base_len = strlen(dir_path), elen = strlen(entry);
-            int prefix_len = dir_path[0] == '/' ? (int)base_len :
-                             (int)strlen(current_path) + 1 + (int)base_len;
-            if (prefix_len + 1 + elen >= (int)sizeof(path)) continue;
-            if (dir_path[0] == '/') {
-                memcpy(path, dir_path, base_len); plen = base_len;
-            } else {
-                plen = strlen(current_path);
-                memcpy(path, current_path, plen);
-                if (plen < (int)sizeof(path) - 1 && path[plen - 1] != '/') path[plen++] = '/';
-                memcpy(path + plen, dir_path, base_len); plen += base_len;
-            }
-            if (plen && path[plen - 1] != '/') path[plen++] = '/';
-            if (elen > (int)sizeof(path) - plen - 1) elen = sizeof(path) - plen - 1;
-            memcpy(path + plen, entry, elen); path[plen + elen] = 0;
-            break;
+            if (!executable[0] && !is_dir && executable_name_matches(entry, name))
+                strcpy(executable, entry);
         }
         if (!resp.data1) break;
     }
-    if (!path[0]) return -1;
+    if (!executable[0]) return -1;
     uint32_t size = 0;
-    uint8_t *binary = read_file(path, &size);
+    uint8_t *binary = storage_read_file_at(storage_pid, disk, dir_cluster, executable, &size);
     if (!binary) return -1;
 
     int pid = launch_input_pipe < 0 ? qk_spawn_foreground(binary, size) : qk_spawn(binary, size);
-    qk_unmap_anon(binary, size);
+    free(binary);
     if (pid < 0) return -1;
     if ((launch_input_pipe >= 0 &&
          qk_fd_set(pid, STDIN_FILENO, launch_input_pipe, QK_FD_PIPE_READ) != 0) ||
@@ -391,13 +353,15 @@ static int start_binary(const char *name, const char *args) {
         if (!n) {
             strncpy(dir, current_path, sizeof(dir) - 1);
             dir[sizeof(dir) - 1] = 0;
-            if (start_binary_in_dir(name, args, dir, current_dir_cluster) >= 0)
+            if (start_binary_in_dir(name, args, current_disk, current_dir_cluster) >= 0)
                 return active_command_pid;
             continue;
         }
         uint32_t cluster;
-        if (search_path_dir(dir, &cluster) == 0) {
-            int pid = start_binary_in_dir(name, args, dir, cluster);
+        // Absolute PATH entries belong to the system disk, even after cd sd1.
+        int disk = dir[0] == '/' ? 0 : current_disk;
+        if (search_path_dir(disk, dir, &cluster) == 0) {
+            int pid = start_binary_in_dir(name, args, disk, cluster);
             if (pid >= 0) return pid;
         }
     }

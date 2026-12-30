@@ -43,7 +43,7 @@ static int storage_pid = -1;
 static char tbuf[BUF_SIZE];
 static int tcursor = 0;
 static int scroll_ln = 0;
-static char tfile[64] = "untitled.txt";
+static char tfile[128] = "untitled.txt";
 static bool tmod = false;
 static bool confirm_close;
 static uint32_t *gfx = 0;
@@ -370,13 +370,15 @@ static void render(void) {
 }
 static void render(void);
 
-static void load_file(const char *path) {
+static void load_file(int disk, const char *path) {
+    if (strlen(path) >= sizeof(tfile)) return;
     uint32_t size;
-    char *data = storage_read_file_at(storage_pid, file_disk, 0xFFFFu, path, &size);
+    char *data = storage_read_file_at(storage_pid, disk, 0xFFFFu, path, &size);
     if (!data)
         return;
     if (size >= BUF_SIZE)
         size = BUF_SIZE - 1;
+    file_disk = disk;
     if (path != tfile) {
         strncpy(tfile, path, sizeof(tfile) - 1);
         tfile[sizeof(tfile) - 1] = 0;
@@ -391,24 +393,17 @@ static void load_file(const char *path) {
     tmod = false;
 }
 
-static void save_file_to(const char *path) {
-    uint32_t dir_cluster = 0;
+static void save_file_to(int disk, const char *path) {
+    uint32_t dir_cluster;
     char fname[64];
-    if (qk_path_resolve(path, &dir_cluster, fname) != 0) {
-        const char *slash = path;
-        for (const char *p = path; *p; p++)
-            if (*p == '/')
-                slash = p + 1;
-        if (storage_send_file(storage_pid, 0, slash, (const uint8_t *)tbuf,
-                              (uint32_t)strlen(tbuf), file_disk) != 0)
-            return;
-    } else {
-        if (storage_send_file(storage_pid, dir_cluster, fname, (const uint8_t *)tbuf,
-                              (uint32_t)strlen(tbuf), file_disk) != 0)
-            return;
-    }
-    strncpy(tfile, path, 63);
-    tfile[63] = 0;
+    if (strlen(path) >= sizeof(tfile) ||
+        qk_path_resolve_ext(disk, 0, path, &dir_cluster, fname) != 0 ||
+        storage_send_file(storage_pid, dir_cluster, fname, (const uint8_t *)tbuf,
+                          (uint32_t)strlen(tbuf), disk) != 0)
+        return;
+    file_disk = disk;
+    if (path != tfile)
+        strcpy(tfile, path);
     tmod = false;
 }
 
@@ -428,7 +423,7 @@ static void save_file(void) {
             return;
         }
     }
-    save_file_to(tfile);
+    save_file_to(file_disk, tfile);
 }
 
 static void spawn_picker(int save_mode) {
@@ -473,9 +468,10 @@ int main(void) {
         message_t probe;
         while (qk_ipc_recv_nb(&probe) == 0) {
             qk_reap_child_exit(&probe);
-            if (probe.type == MSG_FILE_OPEN && probe.payload[0] != '\0') {
-                strncpy(tfile, (char *)probe.payload, 63);
-                tfile[63] = 0;
+            if (probe.type == MSG_FILE_OPEN && probe.payload[0] &&
+                memchr(probe.payload, 0, sizeof(tfile))) {
+                strncpy(tfile, (char *)probe.payload, sizeof(tfile) - 1);
+                tfile[sizeof(tfile) - 1] = 0;
                 file_disk = (int)probe.data3;
                 break;
             }
@@ -483,7 +479,7 @@ int main(void) {
     }
     memset(tbuf, 0, BUF_SIZE);
     if (tfile[0] == '/') {
-        load_file(tfile);
+        load_file(file_disk, tfile);
     } else {
         const char *init = "# Welcome to Notepad\n\n";
         strncpy(tbuf, init, BUF_SIZE - 1);
@@ -496,11 +492,11 @@ int main(void) {
         qk_reap_child_exit(&msg);
 
         if (msg.type == MSG_PICKER_RESULT && msg.sender_pid == picker_pid) {
-            if (msg.data1 == 1 && msg.payload[0]) {
+            if (msg.data1 == 1 && msg.payload[0] && memchr(msg.payload, 0, sizeof(tfile))) {
                 if (picker_save)
-                    save_file_to((char *)msg.payload);
+                    save_file_to((int)msg.data3, (char *)msg.payload);
                 else
-                    load_file((char *)msg.payload);
+                    load_file((int)msg.data3, (char *)msg.payload);
             }
             picker_pid = -1;
             picker_save = 0;

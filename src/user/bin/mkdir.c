@@ -15,6 +15,7 @@ void command_main(const char *path) {
     memset(&msg, 0, sizeof(msg));
     msg.type = MSG_DIR_CREATE;
     msg.data1 = dc;
+    msg.data3 = (uint32_t)current_disk;
     strncpy((char *)msg.payload, en, 63);
     msg.payload[63] = 0;
     qk_sys_ipc_send(storage_pid, &msg);

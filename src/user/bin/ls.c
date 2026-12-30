@@ -59,7 +59,7 @@ void command_main(const char *args) {
                 tty_print("  " C_CYAN "d" C_RESET "  ");
             else
                 tty_print(C_DIM "  -  " C_RESET);
-            tty_print(lname);
+            tty_print(resp.data3 & DIR_CASE_SENSITIVE ? name : lname);
             tty_print("\n");
         }
         if (resp.data1 == 0)
