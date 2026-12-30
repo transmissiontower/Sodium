@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _FILE_OFFSET_BITS 64
 
+#include "../src/abi/partition.h"
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -79,7 +80,18 @@ static void random_guid(FILE *random, uint8_t guid[16]) {
     guid[8] = (guid[8] & 0x3Fu) | 0x80u;
 }
 
-static void write_gpt(FILE *image, uint32_t sectors, uint32_t start, uint32_t volume) {
+static void partition(FILE *random, uint8_t *entry, const uint8_t type[16],
+                      uint32_t start, uint32_t count, const char *name) {
+    memcpy(entry, type, 16);
+    random_guid(random, entry + 16);
+    put_le(entry + 32, start, 8);
+    put_le(entry + 40, start + count - 1, 8);
+    for (size_t i = 0; name[i] && i < 36; ++i)
+        entry[56 + i * 2] = (uint8_t)name[i];
+}
+
+static void write_gpt(FILE *image, uint32_t sectors, uint32_t start, uint32_t volume,
+                      uint32_t root_start, uint32_t root_size) {
     static const uint8_t basic_data_guid[16] = {
         0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44,
         0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7
@@ -98,16 +110,11 @@ static void write_gpt(FILE *image, uint32_t sectors, uint32_t start, uint32_t vo
     uint8_t header[SECTOR_SIZE] = "EFI PART";
     FILE *random = fopen("/dev/urandom", "rb");
     require(random != NULL, "open /dev/urandom");
-    memcpy(entries, basic_data_guid, sizeof(basic_data_guid));
-    random_guid(random, entries + 16);
+    partition(random, entries, basic_data_guid, start, volume, root_size ? "Sodium Boot" : "Sodium");
+    if (root_size)
+        partition(random, entries + GPT_ENTRY_SIZE, gpt_arm64_root, root_start, root_size, "Sodium Root");
     random_guid(random, header + 56);
     require(fclose(random) == 0, "close /dev/urandom");
-
-    put_le(entries + 32, start, 8);
-    put_le(entries + 40, start + volume - 1, 8);
-    static const char name[] = "Sodium";
-    for (size_t i = 0; i < sizeof(name) - 1; ++i)
-        entries[56 + i * 2] = (uint8_t)name[i];
 
     uint32_t last = sectors - 1;
     put_le(header + 8, 0x10000, 4);
@@ -181,13 +188,15 @@ static void run_mkfs(const char *mkfs, const char *path, uint32_t fat_bits, uint
 }
 
 int main(int argc, char **argv) {
-    if (argc != 5 && (argc != 7 || strcmp(argv[5], "--partition-start") != 0))
-        fail("usage: format_disk MKFS IMAGE FAT_BITS SIZE_MIB [--partition-start LBA]");
+    if ((argc != 5 && argc != 7 && argc != 9) ||
+        (argc >= 7 && strcmp(argv[5], "--partition-start")) ||
+        (argc == 9 && strcmp(argv[7], "--root-image")))
+        fail("usage: format_disk MKFS IMAGE FAT_BITS SIZE_MIB [--partition-start LBA [--root-image FILE]]");
 
     const char *path = argv[2];
     uint32_t fat_bits = number(argv[3]);
     uint32_t size_mib = number(argv[4]);
-    uint32_t start = argc == 7 ? number(argv[6]) : 0;
+    uint32_t start = argc >= 7 ? number(argv[6]) : 0;
     if ((fat_bits != 16 && fat_bits != 32) || !size_mib || size_mib > UINT32_MAX / SECTORS_PER_MIB)
         fail("invalid FAT type or image size");
     uint32_t sectors = size_mib * SECTORS_PER_MIB;
@@ -198,8 +207,27 @@ int main(int argc, char **argv) {
             fail("partition start is outside the GPT usable area");
     }
 
+    FILE *root = NULL;
+    uint32_t root_start = 0, root_size = 0;
+    if (argc == 9) {
+        root = fopen(argv[8], "rb");
+        require(root != NULL, "open root image");
+        require(fseeko(root, 0, SEEK_END) == 0, "seek root image");
+        off_t bytes = ftello(root);
+        if (!start || bytes <= 0 || bytes % SECTOR_SIZE || bytes / SECTOR_SIZE >= end - start)
+            fail("invalid root image size");
+        root_size = (uint32_t)(bytes / SECTOR_SIZE);
+        root_start = (end + 1 - root_size) / SECTORS_PER_MIB * SECTORS_PER_MIB;
+        if (root_start <= start)
+            fail("no room for the boot partition");
+        end = root_start - 1;
+        require(fseeko(root, 0, SEEK_SET) == 0, "rewind root image");
+    }
+
     uint32_t volume = (end - start + 1) & ~1u;
-    FILE *image = fopen(path, "wb");
+    // A split image is always assembled at a fresh staging path. Exclusive
+    // creation also rejects aliases of the input before anything is truncated.
+    FILE *image = fopen(path, root ? "wbx" : "wb");
     require(image != NULL, "create image");
     require(ftruncate(fileno(image), (off_t)(start + volume) * SECTOR_SIZE) == 0, "size FAT image");
     require(fclose(image) == 0, "close image");
@@ -212,7 +240,20 @@ int main(int argc, char **argv) {
     if (start) {
         require(fflush(image) == 0, "flush FAT sector");
         require(ftruncate(fileno(image), (off_t)sectors * SECTOR_SIZE) == 0, "size GPT image");
-        write_gpt(image, sectors, start, volume);
+        if (root) {
+            uint8_t buf[64 * 1024];
+            for (uint32_t copied = 0; copied < root_size;) {
+                uint32_t count = root_size - copied;
+                if (count > sizeof(buf) / SECTOR_SIZE)
+                    count = sizeof(buf) / SECTOR_SIZE;
+                if (fread(buf, SECTOR_SIZE, count, root) != count)
+                    fail("short read from root image");
+                write_at(image, root_start + copied, 0, buf, count * SECTOR_SIZE);
+                copied += count;
+            }
+            require(fclose(root) == 0, "close root image");
+        }
+        write_gpt(image, sectors, start, volume, root_start, root_size);
     }
     require(fclose(image) == 0, "close image");
     return 0;

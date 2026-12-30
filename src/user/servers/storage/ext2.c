@@ -6,7 +6,7 @@ static int read_block(const ext2_volume_t *fs, uint32_t block, uint8_t *buf) {
     if (!block || block >= fs->blocks)
         return -1;
     uint32_t sectors = fs->block_size / SECTOR;
-    return qk_disk_read(fs->disk, block * sectors, sectors, buf);
+    return qk_disk_read(fs->disk, block_lba(fs, block), sectors, buf);
 }
 
 static int read_inode(const ext2_volume_t *fs, uint32_t ino, ext2_inode_t *out) {
@@ -35,11 +35,12 @@ static int read_inode(const ext2_volume_t *fs, uint32_t ino, ext2_inode_t *out) 
     return 0;
 }
 
-int ext2_mount(int disk, ext2_volume_t *fs) {
+int ext2_mount(int disk, uint32_t start, uint32_t sectors, ext2_volume_t *fs) {
     disk_info_t info;
     uint8_t sb[SECTOR];
     if (qk_disk_info(disk, &info) || info.sector_size != SECTOR || info.capacity_hi ||
-        info.capacity_lo < 4 || qk_disk_read(disk, 2, 1, sb))
+        start >= info.capacity_lo || sectors < 4 || sectors > info.capacity_lo - start ||
+        qk_disk_read(disk, start + 2, 1, sb))
         return -1;
     uint32_t rev = u32(sb + 76), log_size = u32(sb + 24);
     // Clean ext2 only. Allow ext_attr, resize_inode, dir_index, filetype,
@@ -49,18 +50,22 @@ int ext2_mount(int disk, ext2_volume_t *fs) {
         (u32(sb + 96) & ~FEATURE_FILETYPE) || (u32(sb + 100) & ~0x03u))
         return -1;
     *fs = (ext2_volume_t){
-        .disk = disk, .blocks = u32(sb + 4), .block_size = 1024u << log_size,
+        .disk = disk, .start_lba = start,
+        .blocks = u32(sb + 4), .block_size = 1024u << log_size,
         .blocks_per_group = u32(sb + 32), .inodes = u32(sb),
         .inode_size = rev ? u16(sb + 88) : 128, .inodes_per_group = u32(sb + 40),
         .filetype = (u32(sb + 96) & FEATURE_FILETYPE) != 0,
     };
     uint32_t first = fs->block_size == 1024;
     if (u32(sb + 20) != first || fs->blocks <= first + 1 ||
-        fs->blocks > info.capacity_lo / (fs->block_size / SECTOR) ||
+        (rev && (u32(sb + 84) < 11 || u32(sb + 84) > fs->inodes)) ||
+        u32(sb + 36) != fs->blocks_per_group ||
+        fs->blocks > sectors / (fs->block_size / SECTOR) ||
         !fs->blocks_per_group || fs->blocks_per_group > fs->block_size * 8 ||
         !fs->inodes_per_group || fs->inodes_per_group > fs->block_size * 8 ||
         fs->inode_size < 128 || fs->block_size % fs->inode_size ||
-        fs->inodes < EXT2_ROOT || fs->inodes >= INT32_MAX ||
+        fs->inodes_per_group % (fs->block_size / fs->inode_size) ||
+        fs->inodes < 11 || fs->inodes >= INT32_MAX ||
         (fs->inodes - 1) / fs->inodes_per_group != (fs->blocks - first - 1) / fs->blocks_per_group)
         return -1;
     // The writer handles classic Linux ext2 layouts only. Other readable
@@ -68,9 +73,8 @@ int ext2_mount(int disk, ext2_volume_t *fs) {
     fs->writable = !info.read_only && rev == 1 && u32(sb + 72) == 0 &&
                    u32(sb + 84) == 11 && !u32(sb + 232) &&
                    fs->inodes_per_group >= 11 && !(fs->inodes % fs->inodes_per_group) &&
-                   !(fs->inodes_per_group % (fs->block_size / fs->inode_size)) &&
                    fs->blocks_per_group >= 8 && !(fs->blocks_per_group % 8) &&
-                   u32(sb + 36) == fs->blocks_per_group;
+                   !u16(sb + 90) && ((u32(sb + 92) & 0x10u) || !u16(sb + 206));
     ext2_inode_t root;
     return read_inode(fs, EXT2_ROOT, &root) == 0 && root.mode == DIRECTORY ? 0 : -1;
 }

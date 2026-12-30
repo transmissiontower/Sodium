@@ -1,6 +1,7 @@
 #include "user/servers/storage/fat.h"
 #include "ext2.h"
 #include "abi/ipc.h"
+#include "abi/partition.h"
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +40,7 @@ static int fat_cache_dirty = 0;
 static uint32_t fat_next_free_hint = 2;
 static int current_disk_idx = -1;
 static bool is_ext2;
+static bool partition_read_only;
 static ext2_volume_t ext2;
 static uint32_t current_partition_lba;
 static uint32_t current_partition_size;
@@ -121,7 +123,9 @@ static int storage_write_sectors(uint32_t lba, uint8_t count, const uint8_t *buf
 typedef struct {
     uint32_t start;
     uint32_t size;
-} fat_volume_t;
+    bool ext2;
+    bool read_only;
+} volume_t;
 
 static uint32_t read_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
@@ -179,18 +183,18 @@ static uint32_t fat_volume_sectors(const uint8_t *sector, uint32_t *clusters_out
     return total;
 }
 
-static int read_partition_bpb(int disk_idx, uint8_t *sector, fat_volume_t *volume,
+static int read_partition_bpb(int disk_idx, uint8_t *sector, volume_t *volume,
                               uint32_t start, uint64_t limit) {
     if (qk_disk_read(disk_idx, start, 1, sector) != 0)
         return -1;
     uint32_t size = fat_volume_sectors(sector, 0);
     if (!size || size > limit)
         return -1;
-    *volume = (fat_volume_t){.start = start, .size = size};
+    *volume = (volume_t){.start = start, .size = size};
     return 0;
 }
 
-static int read_gpt_volume(int disk_idx, uint8_t *sector, fat_volume_t *volume,
+static int read_gpt_volume(int disk_idx, uint8_t *sector, volume_t *volume,
                            uint32_t header_lba, uint64_t capacity) {
     if (qk_disk_read(disk_idx, header_lba, 1, sector) != 0 || memcmp(sector, "EFI PART", 8) != 0)
         return -1;
@@ -229,8 +233,11 @@ static int read_gpt_volume(int disk_idx, uint8_t *sector, fat_volume_t *volume,
                                            0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7};
     static const uint8_t efi_system[16] = {0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11,
                                            0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b};
-    fat_volume_t candidates[GPT_MAX_ENTRIES];
-    uint32_t candidate_count = 0;
+    static const uint8_t unused[16] = {0};
+    volume_t partitions[GPT_MAX_ENTRIES];
+    bool fat_candidate[GPT_MAX_ENTRIES];
+    uint32_t count = 0;
+    int root = -1;
     uint32_t crc = UINT32_MAX;
     for (uint32_t index = 0; index < entry_count;) {
         if (qk_disk_read(disk_idx, (uint32_t)(entries_lba + index / entries_per_sector), 1, sector) != 0)
@@ -239,46 +246,69 @@ static int read_gpt_volume(int disk_idx, uint8_t *sector, fat_volume_t *volume,
              index++, offset += GPT_ENTRY_SIZE) {
             const uint8_t *entry = sector + offset;
             crc = gpt_crc32(crc, entry, GPT_ENTRY_SIZE);
-            if (memcmp(entry, basic_data, 16) != 0 && memcmp(entry, efi_system, 16) != 0)
+            if (!memcmp(entry, unused, 16))
                 continue;
             uint64_t start = read_le64(entry + 32);
             uint64_t end = read_le64(entry + 40);
-            if (start >= first_usable && start <= end && end <= last_usable)
-                candidates[candidate_count++] = (fat_volume_t){(uint32_t)start,
-                                                                 (uint32_t)(end - start + 1)};
+            if (start < first_usable || end < start || end > last_usable)
+                return -1;
+            for (uint32_t i = 0; i < count; ++i) {
+                const volume_t *p = &partitions[i];
+                if (start < (uint64_t)p->start + p->size && end >= p->start)
+                    return -1;
+            }
+            bool system = !memcmp(entry, gpt_arm64_root, 16);
+            if (system) {
+                if (root >= 0)
+                    return -1;
+                root = (int)count;
+            }
+            partitions[count] = (volume_t){.start = (uint32_t)start,
+                                           .size = (uint32_t)(end - start + 1),
+                                           .ext2 = system,
+                                           .read_only = (read_le64(entry + 48) >> 60) & 1};
+            fat_candidate[count++] = !memcmp(entry, basic_data, 16) || !memcmp(entry, efi_system, 16);
         }
     }
     if (~crc != entries_crc)
         return -1;
-    for (uint32_t i = 0; i < candidate_count; i++) {
-        if (read_partition_bpb(disk_idx, sector, volume, candidates[i].start, candidates[i].size) == 0)
+    // If a root is declared, never expose the boot FAT as a writable fallback.
+    if (root >= 0) {
+        *volume = partitions[root];
+        return 0;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        const volume_t *p = &partitions[i];
+        if (fat_candidate[i] && !read_partition_bpb(disk_idx, sector, volume, p->start, p->size)) {
+            volume->read_only = p->read_only;
             return 0;
+        }
     }
     return -1;
 }
 
-static int read_current_boot_sector(int disk_idx, uint8_t *sector, fat_volume_t *volume) {
+static int find_volume(int disk_idx, uint8_t *sector, volume_t *volume) {
     disk_info_t info;
     if (qk_disk_info(disk_idx, &info) != 0 || info.sector_size != DISK_SECTOR_SIZE)
         return -1;
     uint64_t capacity = ((uint64_t)info.capacity_hi << 32) | info.capacity_lo;
     if (!capacity || capacity > (uint64_t)UINT32_MAX + 1 ||
-        qk_disk_read(disk_idx, 0, 1, sector) != 0 || sector[510] != 0x55 || sector[511] != 0xAA)
+        qk_disk_read(disk_idx, 0, 1, sector) != 0)
         return -1;
-
-    uint32_t size = fat_volume_sectors(sector, 0);
-    if (size && size <= capacity) {
-        *volume = (fat_volume_t){.start = 0, .size = size};
+    if (sector[510] != 0x55 || sector[511] != 0xAA) {
+        if (!disk_idx || info.capacity_hi)
+            return -1;
+        *volume = (volume_t){.size = info.capacity_lo, .ext2 = true};
         return 0;
     }
 
     // Accept existing DOS-partitioned FAT images alongside GPT and whole-disk FAT.
-    fat_volume_t legacy[4];
+    volume_t legacy[4];
     uint32_t legacy_count = 0;
     for (unsigned i = 0; i < 4; i++) {
         const uint8_t *entry = sector + 446 + i * 16;
         uint8_t type = entry[4];
-        if (type == 0xEE) {
+        if (type == 0xEE && read_le32(entry + 8) == 1 && read_le32(entry + 12)) {
             if (capacity > 2 && read_gpt_volume(disk_idx, sector, volume, 1, capacity) == 0)
                 return 0;
             if (capacity > 2)
@@ -291,11 +321,22 @@ static int read_current_boot_sector(int disk_idx, uint8_t *sector, fat_volume_t 
         uint32_t start = read_le32(entry + 8);
         uint32_t count = read_le32(entry + 12);
         if (start && start < capacity && count && count <= capacity - start)
-            legacy[legacy_count++] = (fat_volume_t){.start = start, .size = count};
+            legacy[legacy_count++] = (volume_t){.start = start, .size = count};
     }
+    // A protective MBR takes precedence even if its boot code looks like a FAT BPB.
+    uint32_t size = fat_volume_sectors(sector, 0);
+    if (size && size <= capacity) {
+        *volume = (volume_t){.start = 0, .size = size};
+        return 0;
+    }
+
     for (uint32_t i = 0; i < legacy_count; i++) {
         if (read_partition_bpb(disk_idx, sector, volume, legacy[i].start, legacy[i].size) == 0)
             return 0;
+    }
+    if (disk_idx && !legacy_count && !info.capacity_hi) {
+        *volume = (volume_t){.size = info.capacity_lo, .ext2 = true};
+        return 0;
     }
     return -1;
 }
@@ -1236,7 +1277,7 @@ static int fat_delete_file_in_dir(uint32_t dir_cluster, const char *filename) {
     }
     return fat_free_chain(fc);
 }
-static void load_fat_volume(const uint8_t *boot_buf, const fat_volume_t *volume) {
+static void load_fat_volume(const uint8_t *boot_buf, const volume_t *volume) {
     const fat_boot_sector_t *bs = (const fat_boot_sector_t *)boot_buf;
     current_partition_lba = volume->start;
     current_partition_size = volume->size;
@@ -1280,17 +1321,18 @@ static int switch_to_disk(int idx) {
         return -1;
 
     uint8_t boot_buf[512];
-    fat_volume_t volume;
+    volume_t volume;
     ext2_volume_t next_ext2;
-    bool use_ext2 = read_current_boot_sector(idx, boot_buf, &volume) != 0;
-    if (use_ext2 && (idx == 0 || ext2_mount(idx, &next_ext2) != 0))
+    if (find_volume(idx, boot_buf, &volume) ||
+        (volume.ext2 && ext2_mount(idx, volume.start, volume.size, &next_ext2)))
         return -1;
 
     if (fat_cache_flush() != 0)
         return -1;
 
     current_disk_idx = idx;
-    is_ext2 = use_ext2;
+    is_ext2 = volume.ext2;
+    partition_read_only = volume.read_only;
     if (is_ext2) {
         ext2 = next_ext2;
         current_partition_size = 0;
@@ -1306,7 +1348,6 @@ static int switch_to_mounted_disk(int idx) {
     return switch_to_disk(idx);
 }
 
-// One snapshot per reader. Never export pages owned by the libc allocator.
 typedef struct {
     int pid, disk;
     uint8_t *data;
@@ -1323,7 +1364,6 @@ static void close_read(file_read_t *file) {
     *file = (file_read_t){0};
 }
 
-// Bound retained file bytes and evict the oldest unfinished transfer under pressure.
 static file_read_t *reserve_read(uint32_t size) {
     if (size > read_budget)
         return NULL;
@@ -1447,7 +1487,7 @@ static void read_chunk(const message_t *msg, message_t *reply) {
 
 static bool select_writable_disk(int idx) {
     disk_info_t info;
-    return switch_to_mounted_disk(idx) == 0 && !write_failed[idx] &&
+    return switch_to_mounted_disk(idx) == 0 && !partition_read_only && !write_failed[idx] &&
            (!is_ext2 || ext2.writable) && qk_disk_info(idx, &info) == 0 && !info.read_only;
 }
 
@@ -1525,7 +1565,6 @@ int main(void) {
     uint32_t used, total, cpu;
     if (qk_get_stats(&used, &total, &cpu) != 0)
         return 1;
-    // Leave space for client copies, executable loading and display surfaces.
     read_budget = total / 8;
     qk_set_proc_name(-1, "storage");
     if (switch_to_disk(0) != 0) {

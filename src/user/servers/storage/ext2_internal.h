@@ -11,6 +11,11 @@
 #define REGULAR 0x8000u
 #define FEATURE_FILETYPE 0x02u
 
+// Mount checks the entire filesystem fits the partition and 32-bit disk ABI.
+static inline uint32_t block_lba(const ext2_volume_t *fs, uint32_t block) {
+    return fs->start_lba + block * (fs->block_size / SECTOR);
+}
+
 // Sodium targets little-endian AArch64. On-disk fields may be unaligned.
 static inline uint16_t u16(const uint8_t *p) {
     uint16_t v;
@@ -38,7 +43,10 @@ static inline int dir_record(const ext2_volume_t *fs, const uint8_t *p, uint32_t
     if (left < 8)
         return -1;
     uint32_t rec = u16(p + 4), len = fs->filetype ? p[6] : u16(p + 6);
-    if (rec < 8 || rec % 4 || rec > left || len > rec - 8 || len > 255 || u32(p) > fs->inodes)
+    if (rec < 12 || rec % 4 || rec > left || len > rec - 8 || len > 255 || u32(p) > fs->inodes)
+        return -1;
+    if (u32(p) && (!len || (fs->filetype && p[7] >= 8) ||
+                   memchr(p + 8, 0, len) || memchr(p + 8, '/', len)))
         return -1;
     return (int)rec;
 }

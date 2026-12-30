@@ -5,6 +5,7 @@ LD      = $(CROSS)ld
 OBJCOPY = $(CROSS)objcopy
 ELFEDIT = $(CROSS)elfedit
 MCOPY   = mcopy
+MKE2FS  ?= mke2fs
 KERNEL  = sodium.elf
 KERNEL_BIN = build/sodium.bin
 DISK    = sodium.img
@@ -51,7 +52,7 @@ DEPS := $(KERNEL_OBJ:.o=.d)
 -include $(DEPS)
 
 .DEFAULT_GOAL := all
-all: image
+all: $(DISK)
 
 $(UBOOT):
 	@mkdir -p $(dir $@) $(dir $(UBOOT_SRC))
@@ -125,53 +126,54 @@ $(BOOT_SCRIPT): boot/uboot/boot.cmd
 	@mkdir -p build
 	$(MKIMAGE) -A arm64 -T script -C none -n "Sodium U-Boot boot" -d $< $@
 
-$(DISK_FORMATTER): tools/format_disk.c
+$(DISK_FORMATTER): tools/format_disk.c src/abi/partition.h
 	@mkdir -p build
 	$(HOSTCC) -std=c11 -O2 -Wall -Wextra $< -o $@
 
-disk: $(KERNEL_BIN) $(BOOT_SCRIPT) user_bin $(DISK_FORMATTER)
-	$(DISK_FORMATTER) "$(MKFS_FAT)" "$(DISK)" 32 64 --partition-start $(DISK_FAT_OFFSET_SECTORS)
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(KERNEL_BIN) ::SODIUM.BIN
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(BOOT_SCRIPT) ::BOOT.SCR
-	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::PRG
-	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::BIN
-	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::SYS
-	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::SYS/BIN
-	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::SYS/DAT
-	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::SYS/LOG
-	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::USR
-	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::USR/DEFAULT
-	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::USR/DEFAULT/DESK
-	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::USR/DEFAULT/DOCS ::USR/DEFAULT/DOWNLOAD ::USR/DEFAULT/PICTURES
-	mmd -i $(DISK)@@$(DISK_FAT_OFFSET) ::TMP
-	set -e; $(foreach n,$(USER_APPS),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(MLIBC_USER)/$(n).elf ::PRG/$(shell echo $(notdir $(n)) | tr '[:lower:]' '[:upper:]').ELF ;)
-	set -e; $(foreach n,$(filter-out init/init,$(USER_APPS)),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(MLIBC_USER)/$(n).elf ::BIN/$(shell echo $(notdir $(n)) | tr '[:lower:]' '[:upper:]').ELF ;)
-	set -e; $(foreach n,$(USER_COMMAND_NAMES),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(call command_elf,$(n)) ::BIN/$(shell echo $(notdir $(n)) | tr '[:lower:]' '[:upper:]').ELF ;)
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/images/wallpaper.png ::SYS/DAT/BG.PNG
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/IBMPlexMono-Regular.ttf ::SYS/DAT/PLEX.TTF
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/IBMPlexMono-Medium.ttf ::SYS/DAT/PLEXMED.TTF
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/IBMPlexMono-Bold.ttf ::SYS/DAT/PLEXBOLD.TTF
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/JetBrainsMono-Regular.ttf ::SYS/DAT/JETBRAI.TTF
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/fonts/MaterialSymbolsSharp.ttf ::SYS/DAT/ICONS.TTF
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/IBM-Plex-OFL.txt ::SYS/DAT/PLEX-OFL.TXT
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/JetBrains-Mono-OFL.txt ::SYS/DAT/JET-OFL.TXT
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/Material-Symbols-Apache-2.0.txt ::SYS/DAT/ICONS.TXT
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(MLIBC_ROOT)/usr/MLIBC-LICENSE ::SYS/DAT/MLIBC.TXT
-	$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) assets/licenses/NOTICE.txt ::SYS/DAT/NOTICE.TXT
-	$(foreach f,$(ASSETS_SYS),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(f) ::SYS/DAT/$(shell echo $(notdir $(f)) | tr '[:lower:]' '[:upper:]') ;)
-	$(foreach f,$(ASSETS_DESK),$(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) $(f) ::USR/DEFAULT/DESK/$(shell echo $(notdir $(f)) | tr '[:lower:]' '[:upper:]') ;)
-	touch empty.tmp && $(MCOPY) -i $(DISK)@@$(DISK_FAT_OFFSET) empty.tmp ::TMP/.KEEP
+# Build updated binaries without replacing saved guest data. Only an explicit
+# disk or image build recreates an existing disk.
+upper_name = $(shell echo $(notdir $(1)) | tr '[:lower:]' '[:upper:]')
+disk $(DISK): | $(KERNEL_BIN) $(BOOT_SCRIPT) user_bin $(DISK_FORMATTER)
+	@set -eu; \
+	stage=$$(mktemp -d "$(dir $(DISK)).sodium.XXXXXX"); \
+	trap 'rm -rf "$$stage"' EXIT; \
+	root="$$stage/root"; \
+	mkdir -p "$$root/PRG" "$$root/BIN" "$$root/TMP" "$$root/SYS/BIN" "$$root/SYS/DAT" "$$root/SYS/LOG"; \
+	for dir in DESK DOCS DOWNLOAD PICTURES; do mkdir -p "$$root/USR/DEFAULT/$$dir"; done; \
+	$(foreach n,$(USER_APPS),cp "$(MLIBC_USER)/$(n).elf" "$$root/PRG/$(call upper_name,$(n)).ELF";) \
+	$(foreach n,$(filter-out init/init,$(USER_APPS)),cp "$$root/PRG/$(call upper_name,$(n)).ELF" "$$root/BIN/";) \
+	$(foreach n,$(USER_COMMAND_NAMES),cp "$(call command_elf,$(n))" "$$root/BIN/$(call upper_name,$(n)).ELF";) \
+	cp "assets/images/wallpaper.png" "$$root/SYS/DAT/BG.PNG"; \
+	cp "assets/fonts/IBMPlexMono-Regular.ttf" "$$root/SYS/DAT/PLEX.TTF"; \
+	cp "assets/fonts/IBMPlexMono-Medium.ttf" "$$root/SYS/DAT/PLEXMED.TTF"; \
+	cp "assets/fonts/IBMPlexMono-Bold.ttf" "$$root/SYS/DAT/PLEXBOLD.TTF"; \
+	cp "assets/fonts/JetBrainsMono-Regular.ttf" "$$root/SYS/DAT/JETBRAI.TTF"; \
+	cp "assets/fonts/MaterialSymbolsSharp.ttf" "$$root/SYS/DAT/ICONS.TTF"; \
+	cp "assets/licenses/IBM-Plex-OFL.txt" "$$root/SYS/DAT/PLEX-OFL.TXT"; \
+	cp "assets/licenses/JetBrains-Mono-OFL.txt" "$$root/SYS/DAT/JET-OFL.TXT"; \
+	cp "assets/licenses/Material-Symbols-Apache-2.0.txt" "$$root/SYS/DAT/ICONS.TXT"; \
+	cp "$(MLIBC_ROOT)/usr/MLIBC-LICENSE" "$$root/SYS/DAT/MLIBC.TXT"; \
+	cp "assets/licenses/NOTICE.txt" "$$root/SYS/DAT/NOTICE.TXT"; \
+	$(foreach f,$(ASSETS_SYS),cp "$(f)" "$$root/SYS/DAT/$(call upper_name,$(f))";) \
+	$(foreach f,$(ASSETS_DESK),cp "$(f)" "$$root/USR/DEFAULT/DESK/$(call upper_name,$(f))";) \
+	"$(MKE2FS)" -q -t ext2 -b 4096 -I 256 -O none,filetype,sparse_super,large_file \
+		-E no_copy_xattrs -L Sodium -d "$$root" "$$stage/root.img" 64M; \
+	$(DISK_FORMATTER) "$(MKFS_FAT)" "$$stage/disk.img" 32 112 \
+		--partition-start $(DISK_FAT_OFFSET_SECTORS) --root-image "$$stage/root.img"; \
+	$(MCOPY) -i "$$stage/disk.img@@$(DISK_FAT_OFFSET)" $(KERNEL_BIN) ::SODIUM.BIN; \
+	$(MCOPY) -i "$$stage/disk.img@@$(DISK_FAT_OFFSET)" $(BOOT_SCRIPT) ::BOOT.SCR; \
+	mv "$$stage/disk.img" "$(DISK)"
 
 image: disk
 
-run: $(UBOOT) disk
+run: $(UBOOT) $(DISK)
 	qemu-system-aarch64 \
 		-M virt,gic-version=3 \
 		-cpu cortex-a57 \
 		-m 512M \
 		-rtc base=localtime \
 		-bios $(UBOOT) \
-		-drive if=none,file=$(DISK),format=raw,readonly=on,snapshot=on,id=vd0 \
+		-drive if=none,file=$(DISK),format=raw,cache=directsync,id=vd0 \
 		-device virtio-blk-device,drive=vd0 \
 		-device virtio-gpu-device \
 		-device virtio-keyboard-device \
@@ -179,13 +181,13 @@ run: $(UBOOT) disk
 		-nographic \
 		-serial mon:stdio
 
-run-gui: $(UBOOT) disk
+run-gui: $(UBOOT) $(DISK)
 	qemu-system-aarch64 \
 		-M virt,gic-version=3 \
 		-cpu cortex-a57 \
 		-m 512M \
 		-bios $(UBOOT) \
-		-drive if=none,file=$(DISK),format=raw,readonly=on,snapshot=on,id=vd0 \
+		-drive if=none,file=$(DISK),format=raw,cache=directsync,id=vd0 \
 		-device virtio-blk-device,drive=vd0 \
 		-device virtio-gpu-device \
 		-device virtio-keyboard-device \
@@ -199,12 +201,12 @@ DATA_DISKS = build/data-small.img build/data-readonly.img build/data-large.img
 build/data-small.img: DATA_SIZE_MIB = 12
 build/data-readonly.img: DATA_SIZE_MIB = 16
 build/data-large.img: DATA_SIZE_MIB = 50
-$(DATA_DISKS): $(DISK_FORMATTER)
+$(DATA_DISKS): | $(DISK_FORMATTER)
 	@mkdir -p build
 	$(DISK_FORMATTER) "$(MKFS_FAT)" "$@.tmp" 16 $(DATA_SIZE_MIB)
 	mv "$@.tmp" "$@"
 
-run-hvf: disk
+run-hvf: $(KERNEL_BIN) $(DISK)
 	qemu-system-aarch64 \
 		-M virt,gic-version=3 \
 		-cpu host \
@@ -212,7 +214,7 @@ run-hvf: disk
 		-m 512M \
 		-rtc base=localtime \
 		-kernel $(KERNEL_BIN) \
-		-drive if=none,file=$(DISK),format=raw,id=vd0 \
+		-drive if=none,file=$(DISK),format=raw,cache=directsync,id=vd0 \
 		-device virtio-blk-device,drive=vd0 \
 		-device virtio-gpu-device \
 		-device virtio-keyboard-device \
@@ -220,7 +222,7 @@ run-hvf: disk
 		-serial stdio \
 		-display cocoa,zoom-to-fit=on,zoom-interpolation=on
 
-run-hvf-multi: disk $(DATA_DISKS)
+run-hvf-multi: $(KERNEL_BIN) $(DISK) $(DATA_DISKS)
 	qemu-system-aarch64 \
 		-M virt,gic-version=3 \
 		-cpu host \
@@ -228,7 +230,7 @@ run-hvf-multi: disk $(DATA_DISKS)
 		-m 128M \
 		-rtc base=localtime \
 		-kernel $(KERNEL_BIN) \
-		-drive if=none,file=$(DISK),format=raw,id=vd0 \
+		-drive if=none,file=$(DISK),format=raw,cache=directsync,id=vd0 \
 		-device virtio-blk-device,drive=vd0 \
 		-drive if=none,file=build/data-small.img,format=raw,id=vd1 \
 		-device virtio-blk-device,drive=vd1 \
@@ -242,7 +244,7 @@ run-hvf-multi: disk $(DATA_DISKS)
 		-serial stdio \
 		-display cocoa,zoom-to-fit=on,zoom-interpolation=on
 
-run-tcg: $(UBOOT) disk
+run-tcg: $(UBOOT) $(DISK)
 	qemu-system-aarch64 \
 		-M virt,gic-version=3 \
 		-cpu cortex-a57 \
@@ -250,7 +252,7 @@ run-tcg: $(UBOOT) disk
 		-m 512M \
 		-rtc base=localtime \
 		-bios $(UBOOT) \
-		-drive if=none,file=$(DISK),format=raw,id=vd0 \
+		-drive if=none,file=$(DISK),format=raw,cache=directsync,id=vd0 \
 		-device virtio-blk-device,drive=vd0 \
 		-device virtio-gpu-device,xres=1920,yres=1080 \
 		-device virtio-keyboard-device \
@@ -261,9 +263,8 @@ run-tcg: $(UBOOT) disk
 clean:
 	find src -name "*.d" -delete
 	find src -name "*.o" -delete
-	rm -f $(KERNEL) $(DISK)
-	rm -f boot.log empty.tmp
-	rm -f $(DATA_DISKS)
+	rm -f $(KERNEL)
+	rm -f boot.log
 	rm -f $(DISK_FORMATTER)
 	rm -rf $(MLIBC_USER)
 	rm -f build/*.bin build/*.elf build/logo.bmp $(KERNEL_LINKER_SCRIPT)

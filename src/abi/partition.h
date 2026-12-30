@@ -1,0 +1,12 @@
+#ifndef SODIUM_PARTITION_H
+#define SODIUM_PARTITION_H
+
+#include <stdint.h>
+
+// Discoverable Partitions Specification, ARM64 root, in GPT byte order.
+static const uint8_t gpt_arm64_root[16] = {
+    0x45, 0xb0, 0x21, 0xb9, 0xf0, 0x1d, 0xc3, 0x41,
+    0xaf, 0x44, 0x4c, 0x6f, 0x28, 0x0d, 0x3f, 0xae
+};
+
+#endif

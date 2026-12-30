@@ -35,7 +35,7 @@ static uint8_t *edit(transaction_t *tx, uint32_t block) {
     if (!c)
         return NULL;
     uint32_t sectors = size / SECTOR;
-    if (qk_disk_read(tx->fs->disk, block * sectors, sectors, c->bytes)) {
+    if (qk_disk_read(tx->fs->disk, block_lba(tx->fs, block), sectors, c->bytes)) {
         free(c);
         return NULL;
     }
@@ -52,7 +52,7 @@ static int write_block(const ext2_volume_t *fs, uint32_t block, const uint8_t *b
     uint32_t sectors = fs->block_size / SECTOR;
     if (block >= fs->blocks)
         return -1;
-    return qk_disk_write(fs->disk, block * sectors, sectors, bytes);
+    return qk_disk_write(fs->disk, block_lba(fs, block), sectors, bytes);
 }
 
 static int commit(transaction_t *tx, const uint8_t *data, uint32_t len) {
@@ -128,7 +128,8 @@ static int group_info(transaction_t *tx, uint32_t index, group_t *g) {
         power_of(index, 5) || power_of(index, 7))
         bitmap += 1 + (tx->groups + per_block - 1) / per_block + u16(tx->sb + 206);
     g->data_start = bitmap + 2 + fs->inodes_per_group / (fs->block_size / fs->inode_size);
-    if (u32(g->desc) != bitmap || u32(g->desc + 4) != bitmap + 1 ||
+    if ((u16(g->desc + 18) & ~0x0004u) ||
+        u32(g->desc) != bitmap || u32(g->desc + 4) != bitmap + 1 ||
         u32(g->desc + 8) != bitmap + 2 || g->data_start > g->start + g->length ||
         u16(g->desc + 12) > g->start + g->length - g->data_start ||
         u16(g->desc + 14) > fs->inodes_per_group || u16(g->desc + 16) > fs->inodes_per_group)
@@ -212,6 +213,11 @@ static uint8_t *inode_at(transaction_t *tx, uint32_t ino, bool fresh) {
     if (!table)
         return NULL;
     uint8_t *inode = table + (index % per_block) * fs->inode_size;
+    if (!fresh && fs->inode_size > 128) {
+        uint16_t extra = u16(inode + 128);
+        if (extra % 4 || extra > fs->inode_size - 128)
+            return NULL;
+    }
     if (fresh) {
         memset(inode, 0, fs->inode_size);
         put32(inode + 8, tx->now);
@@ -224,7 +230,7 @@ static uint8_t *inode_at(transaction_t *tx, uint32_t ino, bool fresh) {
 
 typedef struct {
     uint32_t ino;
-    uint8_t *inode, *entry, *space;
+    uint8_t *inode, *entry, *previous, *space;
 } directory_t;
 
 static uint32_t record_size(uint32_t len) {
@@ -257,23 +263,28 @@ static int scan(transaction_t *tx, directory_t *dir, uint32_t ino, const char *n
         uint8_t *buf = edit(tx, block);
         if (!buf)
             return -1;
+        uint8_t *previous = NULL;
         for (uint32_t off = 0; off < fs->block_size;) {
             uint8_t *p = buf + off;
             int rec = dir_record(fs, p, fs->block_size - off);
-            if (rec < 0 || (u32(p) && !p[6]))
+            if (rec < 0)
                 return -1;
-            if (!i && !off && (u32(p) != ino || p[6] != 1 || p[8] != '.' || rec != 12))
+            if (!i && !off && (u32(p) != ino || p[6] != 1 || p[8] != '.' || rec != 12 ||
+                              (p[7] && p[7] != 2)))
                 return -1;
-            if (!i && off == 12 && (!u32(p) || p[6] != 2 || memcmp(p + 8, "..", 2)))
+            if (!i && off == 12 && (!u32(p) || p[6] != 2 || memcmp(p + 8, "..", 2) ||
+                                    (p[7] && p[7] != 2) || (ino == EXT2_ROOT && u32(p) != ino)))
                 return -1;
             if (u32(p) && p[6] == len && !memcmp(p + 8, name, len)) {
                 if (dir->entry)
                     return -1;
                 dir->entry = p;
+                dir->previous = previous;
             }
             uint32_t occupied = u32(p) ? record_size(p[6]) : 0;
             if (!dir->space && rec - occupied >= record_size(len))
                 dir->space = p;
+            previous = p;
             off += rec;
         }
     }
@@ -417,9 +428,15 @@ static int release_map(transaction_t *tx, const uint8_t *old) {
     return remaining ? -1 : 0;
 }
 
-static void modified(uint8_t *inode, uint32_t now) {
-    put32(inode + 12, now);
-    put32(inode + 16, now);
+static void inode_time(const transaction_t *tx, uint8_t *inode, uint32_t field, uint32_t extra) {
+    put32(inode + field, tx->now);
+    if (tx->fs->inode_size > 128 && 128u + u16(inode + 128) >= extra + 4)
+        put32(inode + extra, 0);
+}
+
+static void modified(const transaction_t *tx, uint8_t *inode) {
+    inode_time(tx, inode, 12, 132);
+    inode_time(tx, inode, 16, 136);
 }
 
 static int prepare(transaction_t *tx, ext2_operation_t op, uint32_t dir, const char *name,
@@ -442,7 +459,7 @@ static int prepare(transaction_t *tx, ext2_operation_t op, uint32_t dir, const c
         if (!ino || !(inode = inode_at(tx, ino, true)) ||
             insert(tx, &parent, name, ino, op == EXT2_MKDIR))
             return -1;
-        modified(parent.inode, tx->now);
+        modified(tx, parent.inode);
         put16(inode, REGULAR | 0644);
         put16(inode + 26, 1);
     }
@@ -453,8 +470,8 @@ static int prepare(transaction_t *tx, ext2_operation_t op, uint32_t dir, const c
             if (dir == destination || scan(tx, &dest, destination, name) || dest.entry ||
                 insert(tx, &dest, name, ino, false))
                 return -1;
-            modified(dest.inode, tx->now);
-            put32(inode + 12, tx->now);
+            modified(tx, dest.inode);
+            inode_time(tx, inode, 12, 132);
         } else {
             group_t g;
             uint32_t per_group = tx->fs->inodes_per_group;
@@ -462,18 +479,27 @@ static int prepare(transaction_t *tx, ext2_operation_t op, uint32_t dir, const c
                 mark(tx, &g, true, (ino - 1) % per_group, false))
                 return -1;
             put16(inode + 26, 0);
-            put32(inode + 20, tx->now);
+            put32(inode + 20, tx->now < tx->fs->inodes ? tx->fs->inodes : tx->now);
         }
-        put32(parent.entry, 0);
-        modified(parent.inode, tx->now);
+        uint16_t rec = u16(parent.entry + 4);
+        if (parent.previous) {
+            put16(parent.previous + 4, u16(parent.previous + 4) + rec);
+            memset(parent.entry, 0, rec);
+        } else {
+            memset(parent.entry, 0, rec);
+            put16(parent.entry + 4, rec);
+        }
+        modified(tx, parent.inode);
         return 0;
     }
 
-    modified(inode, tx->now);
+    modified(tx, inode);
     if (op == EXT2_MKDIR)
         return new_directory(tx, &parent, ino, inode);
-    if (op == EXT2_TOUCH)
+    if (op == EXT2_TOUCH) {
+        inode_time(tx, inode, 8, 140);
         return 0;
+    }
     uint8_t old[100];
     memcpy(old, inode, sizeof(old));
     if (build_map(tx, inode, size))
@@ -491,8 +517,12 @@ int ext2_modify(ext2_volume_t *fs, ext2_operation_t op, uint32_t dir, const char
         return -1;
     struct tm tm = {.tm_year = now.year - 1900, .tm_mon = now.month - 1, .tm_mday = now.day,
                     .tm_hour = now.hour, .tm_min = now.minute, .tm_sec = now.second};
+    time_t seconds = timegm(&tm);
+    if (seconds < 0)
+        return -1;
     transaction_t tx = {.fs = fs, .first = fs->block_size == 1024,
-                        .groups = fs->inodes / fs->inodes_per_group, .now = timegm(&tm)};
+                        .groups = fs->inodes / fs->inodes_per_group,
+                        .now = seconds > INT32_MAX ? INT32_MAX : (uint32_t)seconds};
     tx.next_block = tx.first;
     int result = -1;
     uint8_t *super = edit(&tx, tx.first);
